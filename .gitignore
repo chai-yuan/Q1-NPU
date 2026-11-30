@@ -1,9 +1,10 @@
 data/
 local-notes/
 
-bnn-infer-v2
+sw/q1-infer
 tools/precision/dump-logits
 build/
+sw/build/
 *.o
 *.out
 *.bin

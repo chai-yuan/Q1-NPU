@@ -4,8 +4,6 @@
 
 Q1-NPU 从量化算术契约、可综合 SystemVerilog RTL、Verilator 协同仿真、55nm 综合/STA 评估到零第三方依赖的 C11 推理引擎构建了完整闭环，当前以 **1-bit 大语言模型（如 `Qwen3-Bonsai-1.7B-Q1_0`）** 推理为首要验证目标，并面向通用推理场景持续演进。
 
-> **命名说明**：本仓库原名为 `BNN-train-infer`，现已更名为 **Q1-NPU**。为保持开发连续性，内部目录、构建目标与 C/RTL 符号目前暂保留历史 `bnn-*` / `BNN_*` 命名，将在后续架构迭代中逐步统一迁移。
-
 ---
 
 ## 为什么 Q1-NPU 不是传统 BNN？
@@ -35,9 +33,9 @@ Q1-NPU 从量化算术契约、可综合 SystemVerilog RTL、Verilator 协同仿
     - 典型 corner (`typ_tt_1p2_25`)：**230.4 MHz**
     - 最差 corner (`ss_cworst_1p08_m40`)：**122.4 MHz**
     - 纯逻辑面积：**227,054 µm²**（约 0.227 mm²，96,370 个标准单元，12,959 个 DFF）
-- **C11 推理引擎与后端抽象（[`bnn-sw-v2/`](bnn-sw-v2/) & [`bnn-accelerator/`](bnn-accelerator/)）**
-  - 统一 Accelerator API v2，支持 `ACCE=soft`（C 软件参考）与 `ACCE=remote`（RTL 协同仿真）无缝切换；
-  - 完整打通两条推理闭环：`llm`（Qwen3 GGUF `Q1_0` 文本生成）与 `classify`（`bnn-mlp` 分类）。
+- **新一代零拷贝 C11 软件栈（[`sw/`](sw/)）**
+  - **双微层硬件抽象**：底层 [`q1-driver.h`](sw/accel/q1-driver.h) 暴露纯 DMA 连续内存与二进制指令流提交端口（面向 VTA 式解耦指令流演进）；上层 [`q1-accel.h`](sw/accel/q1-accel.h) 提供 `Q1_0` 18B 原始权重直装、零拷贝共享缓冲区、流式后处理融合（`Q1_Epilogue`）与命令录制重放（`Q1_Cmd`），消除主机侧多余拆装与动态拼指令开销；
+  - **Qwen3 专属极简推理（[`q1-qwen3.h`](sw/qwen3/q1-qwen3.h)）**：支持 `M > 1` 批量 `GEMM` Prefill、`Q1_Cmd` 预编译 Decode、`F32 / BF16 / F16` 精度切换，以及算子级耗时与硬件周期细分剖析（`--stats`）。
 - **调试与分析工具链（[`tools/`](tools/)）**
   - 独立 NumPy 参考与逐位置 logits/KL/PPL 精度比对、纯前端 GGUF 结构检视器 `gguf-lens` 与 RTL 波形辅助工具 `wave-deck`。
 
@@ -46,12 +44,10 @@ Q1-NPU 从量化算术契约、可综合 SystemVerilog RTL、Verilator 协同仿
 ## 目录结构
 
 ```text
+sw/                    Q1-NPU 软件栈：裸指令流驱动 (q1-driver)、算子/命令录制层 (q1-accel)、
+                       通用 GGUF/BPE 积木 (util/)、Qwen3 专属零拷贝推理层 (qwen3/) 与 CLI (q1-infer)
 bnn-hw-v2/             Q1-NPU 硬件部分：可综合 RTL (bnn_core/)、Verilator 离线回归 (simple_test/)、
                        TCP 协同仿真 (remote_sim/)、Yosys+OpenSTA 流程 (sta/)
-bnn-sw-v2/             C11 推理引擎：公共 API、GGUF 加载、BPE Tokenizer、Qwen3 与 MLP 模型实现
-bnn-accelerator/       Accelerator API v2 接口定义、soft 参考后端与 remote RTL 后端
-bnn-infer-v2.c         推理命令行入口（llm / classify）
-tests/accelerator/     加速器 API 与软件参考数值边界回归测试
 tools/                 Qwen3 NumPy 参考、精度分析 (precision/)、gguf-lens、wave-deck、Unicode 表生成
 train/                 训练与模型导出脚本（Qwen3 / MNIST-MLP）
 references/            参考开源加速器项目（Git Submodules：`tvm-vta`、`redmule`、`gemmini`）
@@ -61,36 +57,36 @@ references/            参考开源加速器项目（Git Submodules：`tvm-vta`�
 
 ## 快速开始
 
-### 1. 构建推理引擎与 CLI
+### 1. 构建新一代 Q1 软件栈与 CLI（推荐）
 
-依赖 C11 编译器、Make、`ar` 与 POSIX 单调时钟；数值编译选项固定为 `-fno-fast-math -ffp-contract=off`。
+仅依赖 C11 编译器、Make、`ar` 与 POSIX 单调时钟：
 
 ```bash
-# 方式一：C 软件参考后端（默认）
-make ACCE=soft
+# 方式一：高速纯软件后端（默认，支持 F32 / BF16 / F16）
+make -C sw ACCE=soft
 
 # 方式二：连接 bnn-hw-v2/remote_sim 的 RTL 协同仿真后端
-make ACCE=remote
+make -C sw ACCE=remote
 ```
 
-产物为根目录 `bnn-infer-v2` 与 `build/<ACCE>/libbnn-engine.a`。
+产物为 `sw/q1-infer` 与 `sw/build/<ACCE>/libq1.a`。
 
-### 2. 运行 Qwen3 (`Q1_0` GGUF) 推理
+### 2. 运行 Qwen3 (`Q1_0` GGUF) 推理与性能剖析
 
 ```bash
-# 原始文本续写
-./bnn-infer-v2 llm Qwen3-Bonsai-1.7B-Q1_0.gguf \
-    --prompt "The capital of France is" --steps 4
+# 原始文本续写 + 打印 NPU/CPU 算子耗时拆解统计
+./sw/q1-infer Qwen3-Bonsai-1.7B-Q1_0.gguf \
+    --prompt "The capital of France is" --steps 8 --stats
 
-# Qwen3 单轮对话模板
-./bnn-infer-v2 llm Qwen3-Bonsai-1.7B-Q1_0.gguf \
-    --chat --prompt "你好" --steps 40
+# Qwen3 单轮对话模板（可切换 --dtype bf16 或 --temp 采样温度）
+./sw/q1-infer Qwen3-Bonsai-1.7B-Q1_0.gguf \
+    --chat --prompt "你好" --dtype bf16 --steps 40 --stats
 
 # 按 token ID 文件输入（空白分隔十进制整数）
-./bnn-infer-v2 llm Qwen3-Bonsai-1.7B-Q1_0.gguf --ids ids.txt --ctx 1024
+./sw/q1-infer Qwen3-Bonsai-1.7B-Q1_0.gguf --ids ids.txt --ctx 1024
 ```
 
-常用参数：`--prompt TEXT` / `--ids FILE`（默认提示词 `春天`）、`--steps N`（默认 40）、`--ctx N`（默认 1024，对应 KV Cache 约 235 MB）、`--chat`（启用单用户模板）。当前采用贪心解码，遇 `<|im_end|>` / `<|endoftext|>` 停止。
+常用参数：`--prompt TEXT` / `--ids FILE`（默认提示词 `春天`）、`--steps N`（默认 40）、`--ctx N`（默认 1024）、`--batch N`（Prefill `GEMM` 最大批大小，默认自动对齐硬件 `tile_m`）、`--dtype f32|bf16|f16`、`--temp FLOAT`（`0` 为贪心解码）、`--chat`、`--stats`。
 
 ### 3. 运行 RTL 协同仿真推理（端到端）
 
@@ -98,32 +94,21 @@ make ACCE=remote
 # 终端 1：启动 Verilator TCP 仿真服务器（默认监听 127.0.0.1:12345）
 make -C bnn-hw-v2/remote_sim run
 
-# 终端 2：编译 remote 后端并驱动 RTL 执行推理
-make ACCE=remote
-./bnn-infer-v2 llm qwen3-zh-5k.gguf --ids ids.txt --steps 1 --ctx 8
+# 终端 2：编译 remote 后端并驱动 RTL 执行推理与硬件周期计数
+make -C sw ACCE=remote
+./sw/q1-infer qwen3-zh-5k.gguf --prompt "春天" --steps 3 --ctx 16 --stats
 ```
 
-支持通过环境变量 `BNN_REMOTE_ADDR` 与 `BNN_REMOTE_MEM_BYTES`（默认 `512 MiB`）配置连接地址与设备内存容量。
-
-### 4. 运行分类闭环（`bnn-mlp`）
-
-```bash
-# 训练并导出 Q1_0 GGUF 模型与测试集（需要 Python 3、NumPy、CPU 版 PyTorch）
-python3 train/MNIST-MLP/train_mnist_mlp.py
-
-# 执行推理与精度评估（当前默认配置导出模型测试集准确率 ~98.3%）
-./bnn-infer-v2 classify train/MNIST-MLP/out/mnist_mlp.gguf \
-    --input train/MNIST-MLP/out/test-inputs.f32 \
-    --labels train/MNIST-MLP/out/test-labels.u8 --batch 64
-```
+支持通过环境变量 `Q1_REMOTE_ADDR`（兼容 `BNN_REMOTE_ADDR`）与 `Q1_REMOTE_MEM_BYTES`（兼容 `BNN_REMOTE_MEM_BYTES`，默认 `512 MiB`）配置连接地址与设备内存容量。
 
 ---
 
 ## 测试与硬件分析
 
 ```bash
-# 1. Accelerator API v2 与软件参考边界测试（不依赖 Verilator）
-make -C tests/accelerator test
+# 1. sw/ 软件栈自检（soft 后端 / 自动拉起 Verilator 的 remote 硬件回归）
+make -C sw test
+make -C sw test-remote
 
 # 2. RTL 离线固定用例回归（Qwen3 真实权重，需 Verilator + C++ 工具链）
 make -C bnn-hw-v2/simple_test test
@@ -139,8 +124,8 @@ make -C bnn-hw-v2/sta
 
 ## 架构与文档导航
 
+- **软件栈分层、指令录制重放与零拷贝设计**：详见 [`sw/README.md`](sw/README.md)
 - **硬件微架构、ISA、算术契约与仿真协议**：详见 [`bnn-hw-v2/README.md`](bnn-hw-v2/README.md)
-- **Accelerator API v2、内存视图、量化语义与 GGUF 布局取舍**：详见 [`bnn-accelerator/README.md`](bnn-accelerator/README.md)
 - **55nm 综合流程、Corner 选择与 STA 限制说明**：详见 [`bnn-hw-v2/sta/README.md`](bnn-hw-v2/sta/README.md)
 - **精度对比与检视工具**：[`tools/precision/README.md`](tools/precision/README.md)、[`tools/gguf-lens/README.md`](tools/gguf-lens/README.md)、[`tools/wave-deck/README.md`](tools/wave-deck/README.md)、[`tools/arch-atlas/README.md`](tools/arch-atlas/README.md)
 

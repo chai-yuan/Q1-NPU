@@ -1,5 +1,5 @@
 /*
- * q1-driver-remote.c —— 对接 bnn-hw-v2/remote_sim TCP 协同仿真的 q1-driver 实现。
+ * q1-driver-remote.c —— 对接 hw/sim/remote_sim TCP 协同仿真的 q1-driver 实现。
  *
  * 相比旧版 remote-bnn-accelerator.c 的改进：
  * 1. 纯粹实现 q1-driver.h 的物理内存 + 指令流提交接口，与算子分块/Epilogue 完全解耦；
@@ -37,7 +37,7 @@
 #define REMOTE_MIN_MEM       (8ull << 20)
 #define REMOTE_MAX_MEM       (3ull << 30)
 
-/* TCP RPC 协议常量（对应 bnn-hw-v2/remote_sim） */
+/* TCP RPC 协议常量（对应 hw/sim/remote_sim） */
 #define REMOTE_MAGIC         0x424E4E53u
 #define TYPE_READ            0x02u
 #define TYPE_WRITE           0x03u

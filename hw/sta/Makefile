@@ -1,34 +1,34 @@
-# Post-synthesis timing and area analysis for the BNN v2 core.
+# Post-synthesis timing and area analysis for Q1-NPU RTL.
 #
 # Tool chain:
 #   sv2v    SystemVerilog -> Verilog-2005 (Yosys cannot parse the SV package)
-#   yosys   synthesis + ABC mapping with ICS55 standard cells
+#   yosys   synthesis + ABC mapping with ICS55 standard cells (+ real SRAM macros)
 #   sta     OpenSTA static timing analysis
 #   python3 report generation
 #
 # Usage:
-#   make                      # synth + all corners + Markdown report
+#   make                      # synth + all corners + Markdown report (real SRAMs)
+#   make SRAM_MODE=stub       # evaluate logic-only with placeholder register SRAMs
 #   make synth                # sv2v + Yosys mapping + netlist + area log
 #   make sta                  # OpenSTA for $(CORNERS)
 #   make summarize            # build reports/<run>/report.md
 #   make clean                # remove build/
 #   make distclean            # remove build/ and reports/
-#
-# Typical overrides:
-#   make FAMILY=H7CL
-#   make CORNERS="ss_rcworst_1p08_125 ss_cworst_1p08_m40"
-#   make CLK_PERIOD=80 CLK_UNC=0.2 TOP_N=10
-#   make RUN=my-run
-#
-# Reports are written to reports/<RUN>/; generated netlists/logs go to build/.
 
 SHELL := /bin/bash
 
-PDK        ?= /home/charain/project/icsprout55-pdk
+PDK        ?= $(abspath ../icsprout55-pdk)
+HW         ?= v2
+RTL_DIR    ?= ../$(HW)/rtl
 TOP        ?= bnn_core_top
 FAMILY     ?= H7CR
+SRAM_MODE  ?= real
 MAP_CORNER ?= ss_rcworst_1p08_125
+ifeq ($(SRAM_MODE),real)
+CORNERS    ?= typ_tt_1p2_25 ss_cworst_1p08_m40 ss_rcworst_1p08_125
+else
 CORNERS    ?= typ_tt_1p2_25 ss_cworst_1p08_m40 ss_rcworst_1p08_125 ss_rcworst_1p2_m40
+endif
 CLK_PORT   ?= clock
 CLK_PERIOD ?= 100.0
 CLK_UNC    ?= 0.1
@@ -52,8 +52,35 @@ MAP_LIB    := $(STD_DIR)/liberty/$(LIB_PREFIX)_$(MAP_CORNER)_nldm.lib
 FAM_SUFFIX := $(patsubst H7C%,%,$(FAMILY))
 BUF_CELL   := BUFX2H7$(FAM_SUFFIX)
 
-CORE_SV    := $(sort $(wildcard ../bnn_core/*.sv))
-SV2V_DEFS  ?= -D SYNTHESIS -D TARGET_ASIC
+# Real ICS55 SRAM macros (used when SRAM_MODE=real)
+SRAM_ROOT  := $(PDK)/IP/SRAM
+SRAM_MACROS ?= ics55_ecos_sram_128x144_m4_ww ics55_ecos_sram_4096x128_m4
+
+# Map standard-cell corner names to SRAM Liberty corner suffixes:
+#   typ_tt_1p2_25       -> tt1p2v25cctyp
+#   ss_cworst_1p08_m40  -> ss1p08vm40ccmax
+#   ss_rcworst_1p08_125 -> ss1p08v125ccmax
+#   ss_rcworst_1p2_m40  -> ss1p08vm40ccmax (conservative 1.08V -40C fallback)
+sram_corner_for = $(if $(filter typ_tt_1p2_25,$(1)),tt1p2v25cctyp,$(if $(filter ss_rcworst_1p08_125,$(1)),ss1p08v125ccmax,$(if $(filter ss_cworst_1p08_m40 ss_rcworst_1p2_m40,$(1)),ss1p08vm40ccmax,$(error No SRAM corner mapping for '$(1)'))))
+sram_libs_for   = $(foreach m,$(SRAM_MACROS),$(SRAM_ROOT)/$(m)/lib/$(m)_$(call sram_corner_for,$(1)).lib)
+
+ifeq ($(SRAM_MODE),real)
+SV2V_DEFS      ?= -D SYNTHESIS -D TARGET_ASIC
+SRAM_STUBS     := $(foreach m,$(SRAM_MACROS),$(SRAM_ROOT)/$(m)/verilog/$(m)_stub.v)
+SRAM_MAP_LIBS  := $(call sram_libs_for,$(MAP_CORNER))
+YOSYS_READ_LIB := $(foreach s,$(SRAM_STUBS),read_verilog -lib $(s);)
+YOSYS_STAT_LIB := $(foreach l,$(SRAM_MAP_LIBS),-liberty $(l))
+else ifeq ($(SRAM_MODE),stub)
+SV2V_DEFS      ?= -D SYNTHESIS -D TARGET_ASIC_STUB
+SRAM_STUBS     :=
+SRAM_MAP_LIBS  :=
+YOSYS_READ_LIB :=
+YOSYS_STAT_LIB :=
+else
+$(error Unsupported SRAM_MODE '$(SRAM_MODE)'; use 'real' or 'stub')
+endif
+
+CORE_SV    := $(sort $(wildcard $(RTL_DIR)/*.sv))
 CONV_V     := $(BUILD)/$(TOP)_conv.v
 RAW_NET    := $(BUILD)/$(TOP)_raw.v
 NETLIST    := $(BUILD)/$(TOP)_sta.v
@@ -63,7 +90,6 @@ CONFIG     := $(BUILD)/config.mk
 
 .PHONY: all report synth sta summarize tools-check clean distclean help print-config force
 
-# report builds STA first and then summarizes; keep prerequisite order stable.
 .NOTPARALLEL: report
 
 all: report
@@ -76,12 +102,14 @@ $(BUILD):
 $(ABC_CONSTR): Makefile | $(BUILD)
 	@printf 'set_driving_cell %s\nset_load 0.01\n' '$(BUF_CELL)' > $@
 
-# Rebuild the netlist only when the source, Makefile or synthesis configuration
-# changes. STA-only iterations therefore reuse the existing netlist.
 $(CONFIG): force | $(BUILD)
 	@printf '%s\n' \
+		'HW=$(HW)' \
+		'RTL_DIR=$(RTL_DIR)' \
 		'TOP=$(TOP)' \
 		'FAMILY=$(FAMILY)' \
+		'SRAM_MODE=$(SRAM_MODE)' \
+		'SRAM_MACROS=$(SRAM_MACROS)' \
 		'MAP_CORNER=$(MAP_CORNER)' \
 		'PDK=$(PDK)' \
 		'SV2V_DEFS=$(SV2V_DEFS)' > $@.tmp
@@ -97,21 +125,25 @@ tools-check:
 		exit 1; \
 	}
 	@test -d '$(STD_DIR)' || { echo "ERROR: missing library dir: $(STD_DIR)" >&2; exit 1; }
+	@for f in $(SRAM_STUBS) $(SRAM_MAP_LIBS); do \
+		test -f "$$f" || { echo "ERROR: missing SRAM file: $$f" >&2; exit 1; }; \
+	done
 
 synth: $(NETLIST)
 
-$(NETLIST): $(CORE_SV) Makefile $(CONFIG) $(ABC_CONSTR) | tools-check $(BUILD)
+$(NETLIST): $(CORE_SV) $(SRAM_STUBS) Makefile $(CONFIG) $(ABC_CONSTR) | tools-check $(BUILD)
 	@mkdir -p $(BUILD)
 	$(SV2V) $(SV2V_DEFS) $(CORE_SV) > $(CONV_V).tmp
 	@mv $(CONV_V).tmp $(CONV_V)
 	@set -o pipefail; $(YOSYS) -p "\
+		$(YOSYS_READ_LIB) \
 		read_verilog -sv $(CONV_V); \
 		hierarchy -check -top $(TOP); \
 		synth -top $(TOP) -flatten; \
 		dfflibmap -liberty $(MAP_LIB); \
-		abc -liberty $(MAP_LIB) -constr $(ABC_CONSTR); \
+		abc -liberty $(MAP_LIB) $(YOSYS_STAT_LIB) -constr $(ABC_CONSTR); \
 		opt_clean; \
-		stat -liberty $(MAP_LIB); \
+		stat -liberty $(MAP_LIB) $(YOSYS_STAT_LIB); \
 		rename -unescape; \
 		write_verilog -noattr -simple-lhs $(RAW_NET)" 2>&1 | tee $(SYNTH_LOG)
 	@sed 's/wire signed /wire /g' $(RAW_NET) > $(NETLIST)
@@ -123,9 +155,23 @@ sta: $(NETLIST)
 	@set -e; for c in $(CORNERS); do \
 		lib="$(STD_DIR)/liberty/$(LIB_PREFIX)_$${c}_nldm.lib"; \
 		test -f "$$lib" || { echo "ERROR: missing liberty file: $$lib" >&2; exit 1; }; \
+		extra_libs=""; \
+		if [ "$(SRAM_MODE)" = "real" ]; then \
+			case "$$c" in \
+				typ_tt_1p2_25)       sc="tt1p2v25cctyp" ;; \
+				ss_rcworst_1p08_125) sc="ss1p08v125ccmax" ;; \
+				ss_cworst_1p08_m40|ss_rcworst_1p2_m40) sc="ss1p08vm40ccmax" ;; \
+				*) echo "ERROR: unmapped SRAM corner for $$c" >&2; exit 1 ;; \
+			esac; \
+			for m in $(SRAM_MACROS); do \
+				slib="$(SRAM_ROOT)/$$m/lib/$${m}_$${sc}.lib"; \
+				test -f "$$slib" || { echo "ERROR: missing SRAM liberty: $$slib" >&2; exit 1; }; \
+				extra_libs="$$extra_libs $$slib"; \
+			done; \
+		fi; \
 		echo "=== STA $$c ==="; \
-		TOP="$(TOP)" NETLIST="$(NETLIST)" LIB="$$lib" CLK_PORT="$(CLK_PORT)" \
-		CLK_PERIOD="$(CLK_PERIOD)" CLK_UNC="$(CLK_UNC)" TOP_N="$(TOP_N)" \
+		TOP="$(TOP)" NETLIST="$(NETLIST)" LIB="$$lib" EXTRA_LIBS="$$extra_libs" \
+		CLK_PORT="$(CLK_PORT)" CLK_PERIOD="$(CLK_PERIOD)" CLK_UNC="$(CLK_UNC)" TOP_N="$(TOP_N)" \
 		IO_DELAY="$(IO_DELAY)" OUT_LOAD="$(OUT_LOAD)" \
 		JSON_OUT="$(REPORT_DIR)/sta_$${c}.json" \
 		RPT_OUT="$(REPORT_DIR)/sta_$${c}.rpt" \
@@ -144,6 +190,9 @@ summarize:
 		--run-dir '$(REPORT_DIR)' \
 		--top '$(TOP)' \
 		--family '$(FAMILY)' \
+		--sram-mode '$(SRAM_MODE)' \
+		--sram-root '$(SRAM_ROOT)' \
+		--sram-macros '$(SRAM_MACROS)' \
 		--map-corner '$(MAP_CORNER)' \
 		--corners '$(CORNERS)' \
 		--period '$(CLK_PERIOD)' \
@@ -168,8 +217,12 @@ distclean: clean
 print-config:
 	@printf '%s\n' \
 		'PDK=$(PDK)' \
+		'HW=$(HW)' \
+		'RTL_DIR=$(RTL_DIR)' \
 		'TOP=$(TOP)' \
 		'FAMILY=$(FAMILY)' \
+		'SRAM_MODE=$(SRAM_MODE)' \
+		'SRAM_MACROS=$(SRAM_MACROS)' \
 		'MAP_CORNER=$(MAP_CORNER)' \
 		'CORNERS=$(CORNERS)' \
 		'CLK_PORT=$(CLK_PORT)' \
@@ -181,22 +234,11 @@ print-config:
 
 help:
 	@printf '%s\n' \
-		'make [report]          synth + STA + Markdown report' \
+		'make [report]          synth + STA + Markdown report (SRAM_MODE=$(SRAM_MODE))' \
+		'make SRAM_MODE=stub    run logic-only placeholder SRAM flow' \
 		'make synth             sv2v + Yosys synthesis/mapping/area' \
 		'make sta               run OpenSTA over $(CORNERS)' \
 		'make summarize         generate reports/<RUN>/report.md (use RUN=latest)' \
 		'make print-config      show resolved paths and options' \
 		'make clean             remove build/' \
-		'make distclean         remove build/ and reports/' \
-		'' \
-		'Variables:' \
-		'  PDK=$(PDK)' \
-		'  FAMILY=H7CR|H7CL|H7CH (RVT/LVT/HVT)' \
-		'  MAP_CORNER=<corner used for ABC mapping>' \
-		'  CORNERS="<space separated Liberty corner suffixes>"' \
-		'  CLK_PERIOD=<probe clock period in ns>' \
-		'  CLK_UNC=<clock uncertainty in ns>' \
-		'  TOP_N=<number of critical paths in the report>' \
-		'  IO_DELAY=<optional input/output delay in ns>' \
-		'  OUT_LOAD=<optional output load in pF>' \
-		'  RUN=<report directory name>'
+		'make distclean         remove build/ and reports/'

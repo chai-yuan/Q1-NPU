@@ -6,7 +6,7 @@
 # 1. 构建默认纯软件后端 (ACCE=soft)
 make -C sw
 
-# 2. 构建对接 bnn-hw-v2/remote_sim 的硬件协同仿真后端 (ACCE=remote)
+# 2. 构建对接 hw/sim/remote_sim 的硬件协同仿真后端 (ACCE=remote)
 make -C sw ACCE=remote
 
 # 3. 运行 Qwen3 推理与性能剖析（支持 --dtype f32|bf16|f16、--temp、--chat、--stats）

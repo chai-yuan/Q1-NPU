@@ -56,8 +56,9 @@ test: $(TEST_BIN)
 	./$(TEST_BIN)
 
 test-remote:
+	$(MAKE) -C ../hw/sim/remote_sim build
 	$(MAKE) ACCE=remote build/remote/test_q1_stack
-	python3 tests/run_remote_test.py ../bnn-hw-v2/remote_sim/build/Vbnn_sim_top ./build/remote/test_q1_stack
+	python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./build/remote/test_q1_stack
 
 clean:
 	$(RM) q1-infer

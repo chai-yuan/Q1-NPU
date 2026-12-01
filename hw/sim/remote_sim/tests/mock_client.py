@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal SoC MMIO TCP client for bnn-hw-v2/remote_sim.
+"""Minimal SoC MMIO TCP client for hw/sim/remote_sim.
 
 Drives bnn_soc_top exactly like an ARM host processor on Zynq: verifies CORE_ID,
 configures DATA_BASE, writes 64-bit instructions via CMD_LO / CMD_HI, triggers

@@ -1,8 +1,10 @@
-# Verilator + DPI-C regression flow for the BNN v2 simulation top.
+# Verilator + DPI-C regression flow for the Q1-NPU simulation top.
 VERILATOR ?= verilator
 PYTHON    ?= python3
 JOBS      ?= 2
-MODEL     ?= ../../qwen3-zh-5k.gguf
+HW        ?= v2
+RTL_DIR   ?= ../../$(HW)/rtl
+MODEL     ?= ../../../qwen3-zh-5k.gguf
 
 BUILD     := build
 DATA_DIR  := tests/case
@@ -10,9 +12,9 @@ SIM       := $(BUILD)/Vbnn_sim_top
 PROFILE   := --trace $(BUILD)/case_trace.json --folded $(BUILD)/case_flame.folded \
              --report $(DATA_DIR)/memory_profile.txt
 
-FP_PACKAGE := ../bnn_core/bnn_fp_math.sv
-CORE_RTL   := $(FP_PACKAGE) $(filter-out $(FP_PACKAGE),$(wildcard ../bnn_core/*.sv))
-SIM_RTL    := $(sort $(wildcard ../bnn_sim_top/*.sv))
+FP_PACKAGE := $(wildcard $(RTL_DIR)/bnn_fp_math.sv)
+CORE_RTL   := $(FP_PACKAGE) $(filter-out $(FP_PACKAGE),$(sort $(wildcard $(RTL_DIR)/*.sv)))
+SIM_RTL    := $(sort $(wildcard ../sim_top/*.sv))
 
 .PHONY: all build test run gen check clean help
 .DEFAULT_GOAL := all

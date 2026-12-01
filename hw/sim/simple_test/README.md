@@ -1,7 +1,7 @@
 # BNN v2 仿真与固定回归用例
 
-本目录用 Verilator + DPI-C 驱动 `bnn_core/`，仿真硬件顶层位于
-[`../bnn_sim_top/`](../bnn_sim_top/)：`simple_test_main.cpp` 从两个文件读入命令流和
+本目录用 Verilator + DPI-C 驱动被测硬件（默认 `HW=v2`，RTL 位于 [`../../v2/rtl/`](../../v2/rtl/)），仿真硬件顶层位于
+[`../sim_top/`](../sim_top/)：`simple_test_main.cpp` 从两个文件读入命令流和
 初始内存镜像，仿真结束后写出 `memory_out.img`，并生成周期级 profile。
 
 ```sh

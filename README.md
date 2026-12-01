@@ -21,14 +21,14 @@ Q1-NPU 从量化算术契约、可综合 SystemVerilog RTL、Verilator 协同仿
 
 ## 核心特性与当前进展
 
-- **可综合计算核心（[`bnn-hw-v2/bnn_core/`](bnn-hw-v2/bnn_core/)）**
+- **可综合计算核心（[`hw/v2/rtl/`](hw/v2/rtl/)）**
   - 64-bit 串行单阶段原子指令集（`SET_SRC_STRIDE` / `SET_DST_STRIDE` / `LOAD_WEIGHT` / `COMPUTE` / `WRITEBACK`），支持 2D 步长访存与尾列字节写掩码；
   - 片上双单端口 `1RW` SRAM 浅包装（Weight SRAM `128×144b`、Result SRAM `4096×128b`），预留厂商 SRAM 宏替换边界；
   - 无外部浮点 IP 依赖：内置可综合 `bnn_fp_math`（FP16→FP32、FTZ/RTZ 乘加与片上行动态 INT8 量化）。
-- **端到端验证与协同仿真（[`bnn-hw-v2/simple_test/`](bnn-hw-v2/simple_test/) & [`bnn-hw-v2/remote_sim/`](bnn-hw-v2/remote_sim/)）**
+- **端到端验证与协同仿真（[`hw/sim/simple_test/`](hw/sim/simple_test/) & [`hw/sim/remote_sim/`](hw/sim/remote_sim/)）**
   - 离线 Verilator + DPI-C 回归：基于真实 Qwen3 权重验证 `GEMM`（跨 K 块累加）与 `GEMM_F32`，实测最大相对误差 `1.45e-7`；
   - TCP 远程 RTL 协同仿真：通过 `ACCE=remote` 将 C11 推理引擎直连 Verilator 仿真进程，内置周期级性能探针与 FSM 状态直方图。
-- **55nm 综合与时序/面积基线（[`bnn-hw-v2/sta/`](bnn-hw-v2/sta/)）**
+- **55nm 综合与时序/面积基线（[`hw/sta/`](hw/sta/)）**
   - 基于 `sv2v` → Yosys → OpenSTA（ICS55 `H7CR` RVT 标准单元，post-synthesis 理想时钟，SRAM 为 `TARGET_ASIC` 占位模型）：
     - 典型 corner (`typ_tt_1p2_25`)：**230.4 MHz**
     - 最差 corner (`ss_cworst_1p08_m40`)：**122.4 MHz**
@@ -46,8 +46,8 @@ Q1-NPU 从量化算术契约、可综合 SystemVerilog RTL、Verilator 协同仿
 ```text
 sw/                    Q1-NPU 软件栈：裸指令流驱动 (q1-driver)、算子/命令录制层 (q1-accel)、
                        通用 GGUF/BPE 积木 (util/)、Qwen3 专属零拷贝推理层 (qwen3/) 与 CLI (q1-infer)
-bnn-hw-v2/             Q1-NPU 硬件部分：可综合 RTL (bnn_core/)、Verilator 离线回归 (simple_test/)、
-                       TCP 协同仿真 (remote_sim/)、Yosys+OpenSTA 流程 (sta/)
+hw/                    Q1-NPU 硬件部分：二代可综合 RTL (v2/)、公共仿真环境 (sim/)、
+                       Yosys+OpenSTA 时序面积分析流程 (sta/)
 tools/                 Qwen3 NumPy 参考、精度分析 (precision/)、gguf-lens、wave-deck、Unicode 表生成
 train/                 训练与模型导出脚本（Qwen3 / MNIST-MLP）
 references/            参考开源加速器项目（Git Submodules：`tvm-vta`、`redmule`、`gemmini`）
@@ -65,7 +65,7 @@ references/            参考开源加速器项目（Git Submodules：`tvm-vta`�
 # 方式一：高速纯软件后端（默认，支持 F32 / BF16 / F16）
 make -C sw ACCE=soft
 
-# 方式二：连接 bnn-hw-v2/remote_sim 的 RTL 协同仿真后端
+# 方式二：连接 hw/sim/remote_sim 的 RTL 协同仿真后端
 make -C sw ACCE=remote
 ```
 
@@ -92,7 +92,7 @@ make -C sw ACCE=remote
 
 ```bash
 # 终端 1：启动 Verilator TCP 仿真服务器（默认监听 127.0.0.1:12345）
-make -C bnn-hw-v2/remote_sim run
+make -C hw/sim/remote_sim run
 
 # 终端 2：编译 remote 后端并驱动 RTL 执行推理与硬件周期计数
 make -C sw ACCE=remote
@@ -111,13 +111,13 @@ make -C sw test
 make -C sw test-remote
 
 # 2. RTL 离线固定用例回归（Qwen3 真实权重，需 Verilator + C++ 工具链）
-make -C bnn-hw-v2/simple_test test
+make -C hw/sim/simple_test test
 
 # 3. TCP 远程协同仿真协议与端到端校验
-make -C bnn-hw-v2/remote_sim test
+make -C hw/sim/remote_sim test
 
 # 4. 55nm 综合与 OpenSTA 时序/面积报告（需 sv2v、Yosys、OpenSTA 与 PDK）
-make -C bnn-hw-v2/sta
+make -C hw/sta
 ```
 
 ---
@@ -125,8 +125,8 @@ make -C bnn-hw-v2/sta
 ## 架构与文档导航
 
 - **软件栈分层、指令录制重放与零拷贝设计**：详见 [`sw/README.md`](sw/README.md)
-- **硬件微架构、ISA、算术契约与仿真协议**：详见 [`bnn-hw-v2/README.md`](bnn-hw-v2/README.md)
-- **55nm 综合流程、Corner 选择与 STA 限制说明**：详见 [`bnn-hw-v2/sta/README.md`](bnn-hw-v2/sta/README.md)
+- **硬件子系统、公共仿真环境与二代微架构/ISA 设计**：详见 [`hw/README.md`](hw/README.md)、[`hw/v2/README.md`](hw/v2/README.md)
+- **55nm 综合流程、Corner 选择与 STA 限制说明**：详见 [`hw/sta/README.md`](hw/sta/README.md)
 - **精度对比与检视工具**：[`tools/precision/README.md`](tools/precision/README.md)、[`tools/gguf-lens/README.md`](tools/gguf-lens/README.md)、[`tools/wave-deck/README.md`](tools/wave-deck/README.md)、[`tools/arch-atlas/README.md`](tools/arch-atlas/README.md)
 
 ---

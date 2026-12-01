@@ -16,6 +16,11 @@ set json_out $env(JSON_OUT)
 set rpt_out  $env(RPT_OUT)
 
 read_liberty $lib
+if {[info exists env(EXTRA_LIBS)] && $env(EXTRA_LIBS) ne ""} {
+    foreach extra_lib $env(EXTRA_LIBS) {
+        read_liberty $extra_lib
+    }
+}
 read_verilog $netlist
 link_design $top
 

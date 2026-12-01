@@ -30,7 +30,40 @@ module sram_weight_wrapper #(
 
 `ifdef TARGET_ASIC
 
-    // 占位代码
+    wire [DATA_WIDTH-1:0] macro_q;
+
+    generate
+        if (DEPTH == 128 && DATA_WIDTH == 144) begin : g_asic_128x144
+            ics55_ecos_sram_128x144_m4_ww u_sram (
+                .CLK  (clock),
+                .CEB  (~en),
+                .GWEB (~we),
+                .A    (addr),
+                .D    (wdata),
+                .MARE (1'b0),
+                .MAR  (4'b1000),
+                .Q    (macro_q)
+            );
+        end else begin : g_asic_unsupported
+            initial $error("Unsupported TARGET_ASIC Weight SRAM geometry: %0dx%0d", DEPTH, DATA_WIDTH);
+        end
+
+        if (READ_LATENCY == 1) begin : g_lat1
+            assign rdata = macro_q;
+        end else begin : g_lat_n
+            logic [DATA_WIDTH-1:0] read_pipe [1:READ_LATENCY-1];
+            always_ff @(posedge clock) begin
+                read_pipe[1] <= macro_q;
+                for (int stage = 2; stage < READ_LATENCY; stage++)
+                    read_pipe[stage] <= read_pipe[stage-1];
+            end
+            assign rdata = read_pipe[READ_LATENCY-1];
+        end
+    endgenerate
+
+`elsif TARGET_ASIC_STUB
+
+    // 寄存器占位模型（仅用于剥离 SRAM 宏评估纯逻辑时序与面积）
     logic [DATA_WIDTH-1:0] stub_reg;
     always_ff @(posedge clock) begin
         if (en) begin

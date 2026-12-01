@@ -1,16 +1,18 @@
-# Verilator + TCP co-simulation for the BNN v2 core.
+# Verilator + TCP co-simulation for the Q1-NPU SoC top.
 VERILATOR ?= verilator
 PYTHON    ?= python3
 JOBS      ?= 2
+HW        ?= v2
+RTL_DIR   ?= ../../$(HW)/rtl
 
 BUILD     := build
 SIM       := $(BUILD)/Vbnn_sim_top
 CASE      := ../simple_test/tests/case
 REFERENCE := $(CASE)/memory_out.img
 
-FP_PACKAGE := ../bnn_core/bnn_fp_math.sv
-CORE_RTL   := $(FP_PACKAGE) $(filter-out $(FP_PACKAGE),$(wildcard ../bnn_core/*.sv))
-SIM_RTL    := $(sort $(wildcard ../bnn_sim_top/*.sv))
+FP_PACKAGE := $(wildcard $(RTL_DIR)/bnn_fp_math.sv)
+CORE_RTL   := $(FP_PACKAGE) $(filter-out $(FP_PACKAGE),$(sort $(wildcard $(RTL_DIR)/*.sv)))
+SIM_RTL    := $(sort $(wildcard ../sim_top/*.sv))
 
 .PHONY: all build run test clean help
 .DEFAULT_GOAL := all

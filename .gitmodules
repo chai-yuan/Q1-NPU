@@ -7,3 +7,7 @@
 [submodule "references/gemmini"]
 	path = references/gemmini
 	url = https://github.com/ucb-bar/gemmini.git
+[submodule "hw/icsprout55-pdk"]
+	path = hw/icsprout55-pdk
+	url = https://github.com/openecos-projects/icsprout55-pdk.git
+	branch = ics55-v1

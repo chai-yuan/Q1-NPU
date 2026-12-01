@@ -1,6 +1,6 @@
-# `bnn-hw-v2/sta` — 时序与面积分析
+# `hw/sta` — 时序与面积分析
 
-本目录用 **Yosys + ICS55 PDK + OpenSTA** 对 `bnn_core/` 做 post-synthesis 的
+本目录用 **Yosys + ICS55 PDK + OpenSTA** 对目标硬件 RTL（默认 `HW=v2`，即 `../v2/rtl/`）做 post-synthesis 的
 Fmax 与面积分析，并自动生成 Markdown 报告。目标是快速回答：
 
 - 当前 RTL 在 55nm H7C 标准单元下的大致 Fmax 是多少；
@@ -19,7 +19,7 @@ sta     OpenSTA 3.1.0
 ```
 
 OpenSTA 和 sv2v 是本次新安装的；`yosys` 沿用原来的。`python3` 用于生成报告。
-PDK 默认路径为 `/home/charain/project/icsprout55-pdk`，可用 `PDK=...` 覆盖。
+PDK 默认路径为 `../icsprout55-pdk`（本仓库子模块 `hw/icsprout55-pdk`），可用 `PDK=...` 覆盖。
 
 若换机器，安装方式：
 
@@ -36,11 +36,12 @@ PDK 默认路径为 `/home/charain/project/icsprout55-pdk`，可用 `PDK=...` �
 ## 快速开始
 
 ```sh
-cd bnn-hw-v2/sta
+cd hw/sta
 
-make            # 综合 + 所有默认 corner + 报告（默认 H7CR RVT）
-make report     # 同上
-make synth      # 只做 sv2v + Yosys 映射，生成 build/ 下的网表和 synth.log
+make                  # 综合 + 所有默认 corner + 报告（默认 H7CR + 真实 SRAM 宏）
+make SRAM_MODE=stub   # 使用寄存器占位 SRAM 仅评估纯标准单元逻辑
+make report           # 同默认 make
+make synth            # 只做 sv2v + Yosys 映射，生成 build/ 下的网表和 synth.log
 make sta        # 只跑 OpenSTA（复用已有网表）
 make summarize  # 只重新生成报告（用 RUN=latest 读取最近一次运行）
 make clean      # 删除 build/
@@ -93,9 +94,12 @@ reports/<RUN>/
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PDK` | `/home/charain/project/icsprout55-pdk` | PDK 根目录 |
+| `PDK` | `$(abspath ../icsprout55-pdk)` | PDK 根目录 |
+| `HW` | `v2` | 目标硬件代际目录名（默认读取 `../$(HW)/rtl/*.sv`） |
+| `RTL_DIR` | `../$(HW)/rtl` | RTL 源码目录覆盖 |
 | `TOP` | `bnn_core_top` | 综合顶层 |
 | `FAMILY` | `H7CR` | `H7CR` RVT / `H7CL` LVT / `H7CH` HVT |
+| `SRAM_MODE` | `real` | `real` 使用 `IP/SRAM/` 真实宏；`stub` 使用寄存器占位模型 |
 | `MAP_CORNER` | `ss_rcworst_1p08_125` | ABC 映射使用的 Liberty corner |
 | `CORNERS` | typ + 3 个 ss | STA 扫描的 corner 后缀 |
 | `CLK_PORT` | `clock` | 时钟端口名 |

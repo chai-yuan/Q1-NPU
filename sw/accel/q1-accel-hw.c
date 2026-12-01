@@ -246,7 +246,7 @@ Q1_Status Q1_DeviceGetCaps(Q1_Device device, Q1_Caps* out_caps) {
     out_caps->weight_formats = Q1_WEIGHT_FMT_BIT(Q1_WEIGHT_Q1_0_G128);
     out_caps->in_dtypes      = Q1_DTYPE_BIT(Q1_DTYPE_I8) | Q1_DTYPE_BIT(Q1_DTYPE_F32);
     out_caps->out_dtypes     = Q1_DTYPE_BIT(Q1_DTYPE_F32);
-    out_caps->hw_epilogues   = 0u; /* 当前 bnn-hw-v2 暂未硬化后处理，由后端软件透明完成 */
+    out_caps->hw_epilogues   = 0u; /* 当前 hw/v2 暂未硬化后处理，由后端软件透明完成 */
     out_caps->tile_m         = device->info.tile_m;
     out_caps->tile_n         = device->info.tile_n;
     out_caps->tile_k         = device->info.tile_k;

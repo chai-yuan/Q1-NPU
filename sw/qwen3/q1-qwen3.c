@@ -94,9 +94,9 @@ struct q1_qwen3 {
     size_t off_up;
     size_t off_logits;
 
-    /* KV Cache（FP32 主机侧连续存储 [L][max_seq_len][kv_dim]）与预计算 RoPE 表。 */
-    float* k_cache;
-    float* v_cache;
+    /* KV Cache（BF16 紧凑连续存储 [L][max_seq_len][kv_dim]，内存与带宽减半）与预计算 RoPE 表。 */
+    uint16_t* k_cache;
+    uint16_t* v_cache;
     float* rope_cos;
     float* rope_sin;
     float* attn_scores;
@@ -277,27 +277,27 @@ static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
     float scale     = 1.0f / sqrtf((float)HD);
     Q1_DType dt     = m->cfg.compute_dtype;
 
-    float* layer_k = m->k_cache + (size_t)layer_idx * m->cfg.max_seq_len * kv_dim;
-    float* layer_v = m->v_cache + (size_t)layer_idx * m->cfg.max_seq_len * kv_dim;
+    uint16_t* layer_k = m->k_cache + (size_t)layer_idx * m->cfg.max_seq_len * kv_dim;
+    uint16_t* layer_v = m->v_cache + (size_t)layer_idx * m->cfg.max_seq_len * kv_dim;
 
-    /* 1. 写入新增 rows 行的 K / V 缓存 */
+    /* 1. 写入新增 rows 行的 BF16 K / V 缓存 */
     for (uint32_t r = 0; r < rows; r++) {
-        float* dst_k = layer_k + (size_t)(start_pos + r) * kv_dim;
-        float* dst_v = layer_v + (size_t)(start_pos + r) * kv_dim;
+        uint16_t* dst_k = layer_k + (size_t)(start_pos + r) * kv_dim;
+        uint16_t* dst_v = layer_v + (size_t)(start_pos + r) * kv_dim;
         const uint8_t* src_k = k_base + (size_t)r * m->stride_kv;
         const uint8_t* src_v = v_base + (size_t)r * m->stride_kv;
-        if (dt == Q1_DTYPE_F32) {
-            memcpy(dst_k, src_k, (size_t)kv_dim * sizeof(float));
-            memcpy(dst_v, src_v, (size_t)kv_dim * sizeof(float));
+        if (dt == Q1_DTYPE_BF16) {
+            memcpy(dst_k, src_k, (size_t)kv_dim * sizeof(uint16_t));
+            memcpy(dst_v, src_v, (size_t)kv_dim * sizeof(uint16_t));
         } else {
             for (uint32_t i = 0; i < kv_dim; i++) {
-                dst_k[i] = elem_get(src_k, i, dt);
-                dst_v[i] = elem_get(src_v, i, dt);
+                dst_k[i] = q1_f32_to_bf16(elem_get(src_k, i, dt));
+                dst_v[i] = q1_f32_to_bf16(elem_get(src_v, i, dt));
             }
         }
     }
 
-    /* 2. 逐位置、逐 Query 头计算因果 Softmax 与加权 V 累加（按 t 外循环顺序访存优化局部性） */
+    /* 2. 逐位置、逐 Query 头计算因果 Softmax 与加权 V 累加（BF16 移位直转 FP32 累加） */
     float* scores = m->attn_scores;
     for (uint32_t r = 0; r < rows; r++) {
         uint32_t cur_pos = start_pos + r;
@@ -318,10 +318,10 @@ static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
 
             float max_score = -INFINITY;
             for (uint32_t t = 0; t <= cur_pos; t++) {
-                const float* k_vec = layer_k + (size_t)t * kv_dim + (size_t)kvh * HD;
+                const uint16_t* k_vec = layer_k + (size_t)t * kv_dim + (size_t)kvh * HD;
                 float dot = 0.0f;
                 for (uint32_t i = 0; i < HD; i++)
-                    dot += q_vec[i] * k_vec[i];
+                    dot += q_vec[i] * q1_bf16_to_f32(k_vec[i]);
                 float sc = dot * scale;
                 scores[t] = sc;
                 if (sc > max_score)
@@ -339,9 +339,9 @@ static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
             float out_acc[256] = {0};
             for (uint32_t t = 0; t <= cur_pos; t++) {
                 float prob = scores[t] * inv_sum;
-                const float* v_vec = layer_v + (size_t)t * kv_dim + (size_t)kvh * HD;
+                const uint16_t* v_vec = layer_v + (size_t)t * kv_dim + (size_t)kvh * HD;
                 for (uint32_t i = 0; i < HD; i++)
-                    out_acc[i] += prob * v_vec[i];
+                    out_acc[i] += prob * q1_bf16_to_f32(v_vec[i]);
             }
 
             if (dt == Q1_DTYPE_F32) {
@@ -496,7 +496,7 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     }
 
     Q1_DType dt = effective_opts.compute_dtype;
-    if (dt == Q1_DTYPE_I8 ||
+    if (dt == Q1_DTYPE_I8 || dt == Q1_DTYPE_Q8_G128 ||
         !(m->caps.in_dtypes & Q1_DTYPE_BIT(dt)) ||
         !(m->caps.out_dtypes & Q1_DTYPE_BIT(dt)) ||
         !(m->caps.weight_formats & Q1_WEIGHT_FMT_BIT(Q1_WEIGHT_Q1_0_G128))) {
@@ -683,10 +683,10 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
         return set_err(st, "Q1_BufferAlloc(workspace %zu bytes): %s", ws_bytes, Q1_StatusString(st));
     }
 
-    /* 分配 KV Cache 与 RoPE 表 */
+    /* 分配 BF16 KV Cache 与 RoPE 表 */
     size_t kv_elems = (size_t)m->cfg.n_layers * seq_len * m->kv_dim;
-    m->k_cache     = calloc(kv_elems, sizeof(float));
-    m->v_cache     = calloc(kv_elems, sizeof(float));
+    m->k_cache     = calloc(kv_elems, sizeof(uint16_t));
+    m->v_cache     = calloc(kv_elems, sizeof(uint16_t));
     m->attn_scores = malloc((size_t)seq_len * sizeof(float));
     if (!m->k_cache || !m->v_cache || !m->attn_scores) {
         Q1_Qwen3Close(m);

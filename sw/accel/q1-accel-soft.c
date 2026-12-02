@@ -151,7 +151,10 @@ static Q1_Status execute_soft_op(Q1_Device dev, const SoftOp* op) {
 
     const uint8_t* in_base = (const uint8_t*)op->input.buffer->data + op->input.offset;
     uint8_t* out_base      = (uint8_t*)op->output.buffer->data + op->output.offset;
-    int is_i8 = (op->input.dtype == Q1_DTYPE_I8);
+    int is_i8     = (op->input.dtype == Q1_DTYPE_I8);
+    int is_q8g128 = (op->input.dtype == Q1_DTYPE_Q8_G128);
+    if (is_q8g128 && G != Q1_Q8_G128_GROUP)
+        return Q1_ENOTSUP;
 
     /* 第一步：对输入矩阵 X[M][K] 仅做一次分组预量化与组内求和，供全部 N 个输出通道复用。 */
     for (uint32_t m = 0; m < M; m++) {
@@ -169,6 +172,21 @@ static Q1_Status execute_soft_op(Q1_Device dev, const SoftOp* op) {
                     total += (int32_t)qg[i];
                 sum_row[g] = total;
                 s_row[g]   = 1.0f;
+            }
+        } else if (is_q8g128) {
+            for (uint32_t g = 0; g < groups; g++) {
+                const uint8_t* blk = in_row + (size_t)g * Q1_Q8_G128_BLOCK_BYTES;
+                uint16_t s_bf16;
+                memcpy(&s_bf16, blk, 2u);
+                /* 与 RTL 一致：次正规数按 FTZ 清零 */
+                float sa = ((s_bf16 & 0x7f80u) == 0u) ? 0.0f : q1_bf16_to_f32(s_bf16);
+                int8_t* qg = q_row + (size_t)g * G;
+                memcpy(qg, blk + 8u, G);
+                int32_t total = 0;
+                for (uint32_t i = 0; i < G; i++)
+                    total += (int32_t)qg[i];
+                s_row[g]   = sa;
+                sum_row[g] = total;
             }
         } else {
             for (uint32_t g = 0; g < groups; g++) {
@@ -283,7 +301,8 @@ Q1_Status Q1_DeviceGetCaps(Q1_Device device, Q1_Caps* out_caps) {
     out_caps->weight_formats = Q1_WEIGHT_FMT_BIT(Q1_WEIGHT_Q1_0_G128) |
                                Q1_WEIGHT_FMT_BIT(Q1_WEIGHT_Q1_0_G64);
     out_caps->in_dtypes      = Q1_DTYPE_BIT(Q1_DTYPE_I8) | Q1_DTYPE_BIT(Q1_DTYPE_F16) |
-                               Q1_DTYPE_BIT(Q1_DTYPE_BF16) | Q1_DTYPE_BIT(Q1_DTYPE_F32);
+                               Q1_DTYPE_BIT(Q1_DTYPE_BF16) | Q1_DTYPE_BIT(Q1_DTYPE_F32) |
+                               Q1_DTYPE_BIT(Q1_DTYPE_Q8_G128);
     out_caps->out_dtypes     = Q1_DTYPE_BIT(Q1_DTYPE_F16) | Q1_DTYPE_BIT(Q1_DTYPE_BF16) |
                                Q1_DTYPE_BIT(Q1_DTYPE_F32);
     out_caps->hw_epilogues   = 0u;

@@ -31,14 +31,24 @@ typedef struct q1_cmd*    Q1_Cmd;
 
 /*
  * 激活、偏置与输出张量的元素数据类型。
- * 当前硬件原生支持 I8 / F32 输入与 F32 输出；预留 F16 / BF16 供后续硬件平滑切换。
+ * 当前硬件原生支持 BF16 / I8 / Q8_G128 输入与 BF16 输出。
  */
 typedef enum {
-    Q1_DTYPE_I8   = 0, /* 有符号 INT8，对称量化范围 [-127, 127] */
-    Q1_DTYPE_F16  = 1, /* IEEE-754 binary16 (uint16_t 位模式) */
-    Q1_DTYPE_BF16 = 2, /* bfloat16 (uint16_t 位模式) */
-    Q1_DTYPE_F32  = 3  /* IEEE-754 binary32 (float) */
+    Q1_DTYPE_I8      = 0, /* 有符号 INT8，对称量化范围 [-127, 127]（无外部 scale） */
+    Q1_DTYPE_F16     = 1, /* IEEE-754 binary16 (uint16_t 位模式) */
+    Q1_DTYPE_BF16    = 2, /* bfloat16 (uint16_t 位模式) */
+    Q1_DTYPE_F32     = 3, /* IEEE-754 binary32 (float) */
+    Q1_DTYPE_Q8_G128 = 4  /* 136B 定长块：8B 头(低 2B BF16 scale + 6B 预留) + 128×INT8 */
 } Q1_DType;
+
+#define Q1_Q8_G128_GROUP       128u
+#define Q1_Q8_G128_BLOCK_BYTES 136u
+
+typedef struct {
+    uint16_t scale_bf16;
+    uint16_t reserved[3];
+    int8_t   qs[128];
+} Q1_BlockQ8G128;
 
 #define Q1_DTYPE_BIT(dt) (1u << (unsigned)(dt))
 
@@ -52,9 +62,18 @@ static inline size_t Q1_DTypeSize(Q1_DType dt) {
     }
 }
 
+/* 计算单行逻辑数据占用的紧凑字节数（兼容分组块类型 Q8_G128）。 */
+static inline size_t Q1_RowBytes(uint32_t cols, Q1_DType dt) {
+    if (dt == Q1_DTYPE_Q8_G128)
+        return (cols % Q1_Q8_G128_GROUP == 0u)
+             ? ((size_t)(cols / Q1_Q8_G128_GROUP) * Q1_Q8_G128_BLOCK_BYTES)
+             : 0u;
+    return (size_t)cols * Q1_DTypeSize(dt);
+}
+
 /* 计算满足硬件 DMA 对齐要求的默认行步长（字节）。 */
 static inline size_t Q1_DefaultStride(uint32_t cols, Q1_DType dt) {
-    return Q1_ALIGN_UP((size_t)cols * Q1_DTypeSize(dt), Q1_ALIGN);
+    return Q1_ALIGN_UP(Q1_RowBytes(cols, dt), Q1_ALIGN);
 }
 
 /*

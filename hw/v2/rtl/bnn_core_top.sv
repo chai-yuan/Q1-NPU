@@ -10,8 +10,8 @@ bnn_core_top (BNN v2 计算核心顶层封装)
 
 对外仅暴露三组极简标准接口：
 1. 宿主机单阶段 64-bit 原子命令与状态接口 (cmd_* / status_busy)
-2. 统一外部内存突发读接口 (mem_rd_cmd_* / mem_rd_data_*) —— 128-bit 流式数据
-3. 统一外部内存突发写接口 (mem_wr_cmd_* / mem_wr_data_* / mem_wr_done) —— 128-bit 带字节掩码
+2. 统一外部内存突发读接口 (mem_rd_cmd_* / mem_rd_data_*) —— 64-bit 流式数据
+3. 统一外部内存突发写接口 (mem_wr_cmd_* / mem_wr_data_* / mem_wr_done) —— 64-bit 带字节掩码
 
 内部拓扑结构：
                     +-------------------------------------------+
@@ -42,7 +42,7 @@ bnn_core_top (BNN v2 计算核心顶层封装)
 内部存储与仲裁约定：
 - 两块 SRAM 存储体均为对 FPGA BRAM / ASIC **单端口 1RW**（en / we / addr /
   wdata / rdata，同一拍只能读或写）SRAM 宏的浅包装：sram_weight_wrapper
-  （128 x 144-bit，本文件直接实例化）与 sram_result_wrapper（4096 x 128-bit，
+  （奇偶双 Bank 各 128 x 144-bit，本文件直接实例化）与 sram_result_wrapper（1024 x 128-bit，
   由 bnn_output_accum 内部实例化）。两者只含存储阵列与同步读流水，不含控制逻辑、
   不复位清零。
 - 单端口读写合流：Weight SRAM 的写（bnn_weight_loader）与读（bnn_core_array）
@@ -58,12 +58,12 @@ bnn_core_top (BNN v2 计算核心顶层封装)
 module bnn_core_top #(
     parameter int unsigned ADDR_WIDTH         = 32,
     parameter int unsigned STRIDE_WIDTH       = 32,
-    parameter int unsigned DMA_DATA_WIDTH     = 128,
+    parameter int unsigned DMA_DATA_WIDTH     = 64,
     parameter int unsigned DMA_LEN_WIDTH      = 16,
     parameter int unsigned IDMA_INT8_NUM      = 128,
     parameter int unsigned WEIGHT_WIDTH       = IDMA_INT8_NUM + 16,
     parameter int unsigned ODMA_FP32_NUM      = 4,
-    parameter int unsigned MAX_ROWS           = 128,
+    parameter int unsigned MAX_ROWS           = 32,
     parameter int unsigned WSRAM_ADDR_WIDTH   = 7,
     parameter int unsigned WSRAM_READ_LATENCY = 1,
     parameter logic [WSRAM_ADDR_WIDTH-1:0] WEIGHT_BASE_ADDR = '0,
@@ -139,7 +139,7 @@ module bnn_core_top #(
     wire                             iqbuf_start;
     wire                             iqbuf_busy;
     wire                             iqbuf_done;
-    wire                             iqbuf_input_is_int8;
+    wire [1:0]                       iqbuf_input_mode;
     wire [ADDR_WIDTH-1:0]            iqbuf_base_addr;
     wire [STRIDE_WIDTH-1:0]          iqbuf_row_stride;
     wire [ROW_COUNT_WIDTH-1:0]       iqbuf_row_num_m;
@@ -186,33 +186,55 @@ module bnn_core_top #(
     assign mem_rd_data_ready     = dma_rd_mux_sel ? iqbuf_rd_data_ready : wloader_rd_data_ready;
 
     // ------------------------------------------------------------------------
-    // 片上 Weight SRAM (单端口 1RW 存储宏浅包装)
-    // 单端口合流：写口来自 bnn_weight_loader(OP_LOAD_WEIGHT)，读口来自
-    // bnn_core_array(OP_COMPUTE)，控制器保证二者时分互斥，故无需仲裁、无性能损失。
+    // 片上奇偶双 Bank Weight SRAM (2 颗单端口 1RW 存储宏并列)
+    // 写口 (bnn_weight_loader) 按 wsram_waddr[0] 奇偶选择单 Bank 写入；
+    // 读口 (bnn_core_array) 每拍同时读奇偶两 Bank（2 通道 = 288-bit），2 拍供齐 4 通道。
     // ------------------------------------------------------------------------
-    wire                             wsram_wen;
-    wire [WSRAM_ADDR_WIDTH-1:0]      wsram_waddr;
-    wire [WEIGHT_WIDTH-1:0]          wsram_wdata;
-    wire                             wsram_ren;
-    wire [WSRAM_ADDR_WIDTH-1:0]      wsram_raddr;
-    wire [WEIGHT_WIDTH-1:0]          wsram_rdata;
+    localparam int unsigned WSRAM_PAIR_ADDR_WIDTH = WSRAM_ADDR_WIDTH - 1;
 
-    wire                             wsram_en   = wsram_wen || wsram_ren;
-    wire                             wsram_we   = wsram_wen;
-    wire [WSRAM_ADDR_WIDTH-1:0]      wsram_addr = wsram_wen ? wsram_waddr : wsram_raddr;
+    wire                               wsram_wen;
+    wire [WSRAM_ADDR_WIDTH-1:0]        wsram_waddr;
+    wire [WEIGHT_WIDTH-1:0]            wsram_wdata;
+    wire                               wsram_ren;
+    wire [WSRAM_PAIR_ADDR_WIDTH-1:0]   wsram_raddr;
+    wire [WEIGHT_WIDTH-1:0]            wsram_rdata_even;
+    wire [WEIGHT_WIDTH-1:0]            wsram_rdata_odd;
+    wire [(2*WEIGHT_WIDTH)-1:0]        wsram_rdata_pair = {wsram_rdata_odd, wsram_rdata_even};
+
+    wire                               wsram_even_we   = wsram_wen && !wsram_waddr[0];
+    wire                               wsram_odd_we    = wsram_wen &&  wsram_waddr[0];
+    wire                               wsram_even_en   = wsram_even_we || wsram_ren;
+    wire                               wsram_odd_en    = wsram_odd_we  || wsram_ren;
+    wire [WSRAM_ADDR_WIDTH-1:0]        wsram_bank_addr = wsram_wen
+                                                       ? {1'b0, wsram_waddr[WSRAM_ADDR_WIDTH-1:1]}
+                                                       : {1'b0, wsram_raddr};
 
     sram_weight_wrapper #(
         .DATA_WIDTH   (WEIGHT_WIDTH),
         .DEPTH        (1 << WSRAM_ADDR_WIDTH),
         .ADDR_WIDTH   (WSRAM_ADDR_WIDTH),
         .READ_LATENCY (WSRAM_READ_LATENCY)
-    ) u_weight_sram (
+    ) u_weight_sram_even (
         .clock (clock),
-        .en    (wsram_en),
-        .we    (wsram_we),
-        .addr  (wsram_addr),
+        .en    (wsram_even_en),
+        .we    (wsram_even_we),
+        .addr  (wsram_bank_addr),
         .wdata (wsram_wdata),
-        .rdata (wsram_rdata)
+        .rdata (wsram_rdata_even)
+    );
+
+    sram_weight_wrapper #(
+        .DATA_WIDTH   (WEIGHT_WIDTH),
+        .DEPTH        (1 << WSRAM_ADDR_WIDTH),
+        .ADDR_WIDTH   (WSRAM_ADDR_WIDTH),
+        .READ_LATENCY (WSRAM_READ_LATENCY)
+    ) u_weight_sram_odd (
+        .clock (clock),
+        .en    (wsram_odd_en),
+        .we    (wsram_odd_we),
+        .addr  (wsram_bank_addr),
+        .wdata (wsram_wdata),
+        .rdata (wsram_rdata_odd)
     );
 
     // ------------------------------------------------------------------------
@@ -221,13 +243,13 @@ module bnn_core_top #(
     wire [(IDMA_INT8_NUM*8)-1:0]     idma_data;
     wire [31:0]                      idma_scale;
     wire                             idma_dequant_en;
-    wire                             idma_valid;
-    wire                             idma_ready;
+    wire                             idma_valid /* verilator public_flat_rd */;
+    wire                             idma_ready /* verilator public_flat_rd */;
 
     wire [(ODMA_FP32_NUM*32)-1:0]    odma_data;
     wire                             odma_row_last; // 供波形与断言观测
-    wire                             odma_valid;
-    wire                             odma_ready;
+    wire                             odma_valid /* verilator public_flat_rd */;
+    wire                             odma_ready /* verilator public_flat_rd */;
     wire                             _unused_odma_row_last = &{1'b0, odma_row_last};
 
     wire                             osram_ren;
@@ -271,7 +293,7 @@ module bnn_core_top #(
         .iqbuf_start             (iqbuf_start),
         .iqbuf_busy              (iqbuf_busy),
         .iqbuf_done              (iqbuf_done),
-        .iqbuf_input_is_int8     (iqbuf_input_is_int8),
+        .iqbuf_input_mode        (iqbuf_input_mode),
         .iqbuf_base_addr         (iqbuf_base_addr),
         .iqbuf_row_stride        (iqbuf_row_stride),
         .iqbuf_row_num_m         (iqbuf_row_num_m),
@@ -335,7 +357,7 @@ module bnn_core_top #(
         .start              (iqbuf_start),
         .busy               (iqbuf_busy),
         .done               (iqbuf_done),
-        .cfg_input_is_int8  (iqbuf_input_is_int8),
+        .cfg_input_mode     (iqbuf_input_mode),
         .cfg_src_base_addr  (iqbuf_base_addr),
         .cfg_src_row_stride (iqbuf_row_stride),
         .cfg_row_num_m      (iqbuf_row_num_m),
@@ -372,7 +394,7 @@ module bnn_core_top #(
         .weight_cfg_groups (array_weight_cfg_groups),
         .sram_en           (wsram_ren),
         .sram_addr         (wsram_raddr),
-        .sram_rdata        (wsram_rdata),
+        .sram_rdata        (wsram_rdata_pair),
         .idma_data         (idma_data),
         .idma_scale        (idma_scale),
         .idma_dequant_en   (idma_dequant_en),
@@ -453,8 +475,8 @@ module bnn_core_top #(
             else $fatal(1, "IDMA_INT8_NUM must be positive");
         assert (WEIGHT_WIDTH == IDMA_INT8_NUM + 16)
             else $fatal(1, "WEIGHT_WIDTH must equal IDMA_INT8_NUM + 16");
-        assert (ODMA_FP32_NUM > 0 && DMA_DATA_WIDTH == ODMA_FP32_NUM * 32)
-            else $fatal(1, "DMA_DATA_WIDTH must equal ODMA_FP32_NUM * 32");
+        assert (ODMA_FP32_NUM > 0 && DMA_DATA_WIDTH == ODMA_FP32_NUM * 16)
+            else $fatal(1, "DMA_DATA_WIDTH must equal ODMA_FP32_NUM * 16 (BF16 output)");
         assert (WSRAM_READ_LATENCY >= 1 && OSRAM_READ_LATENCY >= 1)
             else $fatal(1, "SRAM read latencies must be >= 1");
         assert (MAX_WEIGHT_GROUPS > 0 &&

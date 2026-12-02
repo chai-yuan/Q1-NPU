@@ -117,8 +117,12 @@ static uint32_t emit_matmul_insns(const Q1_DrvInfo* info,
                                   int* io_strides_valid) {
     const Q1_Weight w = op->weight;
     uint32_t count = 0;
-    int is_int8 = (op->input.dtype == Q1_DTYPE_I8);
-    size_t in_elem  = Q1_DTypeSize(op->input.dtype);
+    uint64_t input_mode = (op->input.dtype == Q1_DTYPE_I8)      ? 1ull
+                        : (op->input.dtype == Q1_DTYPE_Q8_G128) ? 2ull
+                        :                                         0ull;
+    size_t tile_in_bytes = (op->input.dtype == Q1_DTYPE_Q8_G128)
+                         ? Q1_Q8_G128_BLOCK_BYTES
+                         : ((size_t)info->tile_k * Q1_DTypeSize(op->input.dtype));
     size_t out_elem = Q1_DTypeSize(op->output.dtype);
 
     uint32_t in_base  = (uint32_t)(Q1_DrvMemPhyAddr(op->input.buffer->mem) + op->input.offset);
@@ -126,7 +130,6 @@ static uint32_t emit_matmul_insns(const Q1_DrvInfo* info,
 
     uint32_t tile_m = info->tile_m;
     uint32_t tile_n = info->tile_n;
-    uint32_t tile_k = info->tile_k;
 
     for (uint32_t m_off = 0; m_off < op->rows; m_off += tile_m) {
         uint32_t m_len = (op->rows - m_off < tile_m) ? (op->rows - m_off) : tile_m;
@@ -159,10 +162,10 @@ static uint32_t emit_matmul_insns(const Q1_DrvInfo* info,
                                      ISA_OP_LOAD_WEIGHT;
                 write_u64_le(dst_insns + (size_t)count++ * 8u, load_inst);
 
-                uint32_t x_addr = row_in_base + (uint32_t)((size_t)kt * tile_k * in_elem);
+                uint32_t x_addr = row_in_base + (uint32_t)((size_t)kt * tile_in_bytes);
                 uint64_t comp_inst = ((uint64_t)x_addr << 32) |
                                      (kt != 0u ? (1ull << 24) : 0ull) |
-                                     (is_int8  ? (1ull << 25) : 0ull) |
+                                     (input_mode << 25) |
                                      ((uint64_t)m_len << 8) |
                                      ISA_OP_COMPUTE;
                 write_u64_le(dst_insns + (size_t)count++ * 8u, comp_inst);
@@ -244,8 +247,10 @@ Q1_Status Q1_DeviceGetCaps(Q1_Device device, Q1_Caps* out_caps) {
     out_caps->api_version    = Q1_ACCEL_API_VERSION;
     out_caps->align_bytes    = device->info.dma_align;
     out_caps->weight_formats = Q1_WEIGHT_FMT_BIT(Q1_WEIGHT_Q1_0_G128);
-    out_caps->in_dtypes      = Q1_DTYPE_BIT(Q1_DTYPE_I8) | Q1_DTYPE_BIT(Q1_DTYPE_F32);
-    out_caps->out_dtypes     = Q1_DTYPE_BIT(Q1_DTYPE_F32);
+    out_caps->in_dtypes      = Q1_DTYPE_BIT(Q1_DTYPE_BF16) |
+                               Q1_DTYPE_BIT(Q1_DTYPE_I8) |
+                               Q1_DTYPE_BIT(Q1_DTYPE_Q8_G128);
+    out_caps->out_dtypes     = Q1_DTYPE_BIT(Q1_DTYPE_BF16);
     out_caps->hw_epilogues   = 0u; /* 当前 hw/v2 暂未硬化后处理，由后端软件透明完成 */
     out_caps->tile_m         = device->info.tile_m;
     out_caps->tile_n         = device->info.tile_n;

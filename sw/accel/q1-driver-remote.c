@@ -27,9 +27,9 @@
 #include <unistd.h>
 
 #define REMOTE_INSN_BYTES    8u
-#define REMOTE_DMA_ALIGN     16u
+#define REMOTE_DMA_ALIGN     8u
 #define REMOTE_ADDR_BITS     32u
-#define REMOTE_TILE_M        128u
+#define REMOTE_TILE_M        32u
 #define REMOTE_TILE_N        128u
 #define REMOTE_TILE_K        128u
 #define REMOTE_ADDR_START    0x1000u

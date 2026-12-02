@@ -23,7 +23,7 @@ bnn_weight_loader (外部内存紧密排列权重 -> Weight SRAM)
 */
 module bnn_weight_loader #(
     parameter int unsigned ADDR_WIDTH        = 32,
-    parameter int unsigned DMA_DATA_WIDTH    = 128,
+    parameter int unsigned DMA_DATA_WIDTH    = 64,
     parameter int unsigned WEIGHT_WIDTH      = 144,
     parameter int unsigned ODMA_FP32_NUM     = 4,
     parameter int unsigned SRAM_ADDR_WIDTH   = 7,
@@ -120,7 +120,8 @@ module bnn_weight_loader #(
 
         if (dma_fire) begin
             for (int unsigned i = 0; i < WEIGHT_BYTES; i++) begin
-                if (rem_bytes == BUF_COUNT_WIDTH'(i)) begin
+                if (((BEAT_BYTES % 2 != 0) || (WEIGHT_BYTES % 2 != 0) || (i % 2 == 0)) &&
+                    (rem_bytes == BUF_COUNT_WIDTH'(i))) begin
                     next_acc_buf = shifted_buf | (BUF_WIDTH'(mem_rd_data) << (i * 8));
                 end
             end

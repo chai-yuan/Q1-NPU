@@ -20,8 +20,8 @@
 extern "C" {
 #endif
 
-/* 硬件 DMA 首地址与多行步长的默认字节对齐基准（128-bit 总线拍宽 = 16 Bytes）。 */
-#define Q1_ALIGN 16u
+/* 硬件 DMA 首地址与多行步长的默认字节对齐基准（统一 64-bit 总线拍宽 = 8 Bytes）。 */
+#define Q1_ALIGN 8u
 #define Q1_ALIGN_UP(x, a) (((size_t)(x) + ((size_t)(a) - 1u)) & ~((size_t)(a) - 1u))
 
 /* 设备物理/DMA 地址类型（兼容 32-bit Zynq SoC 与未来 64-bit 总线空间）。 */

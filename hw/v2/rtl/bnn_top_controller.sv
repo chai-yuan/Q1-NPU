@@ -37,8 +37,9 @@ WRITEBACK 要求已有完整结果；accum 要求旧结果与本次 M/N 完全�
    - [63:32] iqbuf_base_addr：输入分块外部内存首地址（须 16B 对齐）。
    - [15:8]  M (row_num_m)  ：本次输入分块行数（范围 1 .. MAX_ROWS）。
    - [24]    accum_en       ：0 = 首块覆盖写入暂存 SRAM；1 = 与暂存 SRAM 旧值累加。
-   - [25]    input_is_int8  ：0 = FP32 输入（开启行动态量化与 unit 反量化）；
-                              1 = 预量化 INT8 直通输入（关闭动态量化与 unit 反量化）。
+   - [25:26] input_mode     ：2'b00 = BF16 输入（开启 4 路动态量化与 unit 反量化）；
+                           2'b01 = 裸 INT8 直通输入（关闭动态量化与 unit 反量化）；
+                           2'b10 = 136B Q8_G128 直通输入（首拍锁存 BF16 scale 并开启反量化）。
    - 执行动作：
      a) 锁存 M，结合当前已配置的 G 计算 opost_total_beats = M * G；
      b) 切换 dma_rd_mux_sel = 1，拉高 array_enable = 1；
@@ -68,7 +69,7 @@ module bnn_top_controller #(
     parameter int unsigned ADDR_WIDTH        = 32,
     parameter int unsigned STRIDE_WIDTH      = 32,
     parameter int unsigned ODMA_FP32_NUM     = 4,
-    parameter int unsigned MAX_ROWS          = 128,
+    parameter int unsigned MAX_ROWS          = 32,
     parameter int unsigned MAX_WEIGHT_GROUPS = 32,
     parameter int unsigned MAX_OUT_CHANS     = MAX_WEIGHT_GROUPS * ODMA_FP32_NUM,
     parameter int unsigned ROW_COUNT_WIDTH   = $clog2(MAX_ROWS + 1),
@@ -113,7 +114,7 @@ module bnn_top_controller #(
     output wire                             iqbuf_start,
     input  wire                             iqbuf_busy,
     input  wire                             iqbuf_done,
-    output wire                             iqbuf_input_is_int8,
+    output wire [1:0]                       iqbuf_input_mode,
     output wire [ADDR_WIDTH-1:0]            iqbuf_base_addr,
     output wire [STRIDE_WIDTH-1:0]          iqbuf_row_stride,
     output wire [ROW_COUNT_WIDTH-1:0]       iqbuf_row_num_m,
@@ -145,11 +146,13 @@ module bnn_top_controller #(
     logic [CHAN_COUNT_WIDTH-1:0] loaded_channels, result_channels;
     logic [GROUP_COUNT_WIDTH-1:0] groups;
     logic [ROW_COUNT_WIDTH-1:0] operation_rows, result_rows;
-    logic accum, input_int8, result_valid;
+    logic accum, result_valid;
+    logic input_int8 /* verilator public_flat_rd */;
+    logic [1:0] input_mode;
     wire [7:0] opcode = cmd_inst[7:0];
     wire [7:0] rows_m = cmd_inst[15:8];
     wire [7:0] rows_n = cmd_inst[23:16];
-    wire aligned_address = cmd_inst[35:32] == 0;
+    wire aligned_address = cmd_inst[34:32] == 0;
     wire address_fits = 64'(cmd_inst[63:32]) == 64'(ADDR_WIDTH'(cmd_inst[63:32]));
     wire stride_fits = (64'(cmd_inst[63:32]) == 64'(STRIDE_WIDTH'(cmd_inst[63:32]))) && address_fits;
     wire children_idle = !array_busy && !wloader_busy && !iqbuf_busy &&
@@ -167,7 +170,7 @@ module bnn_top_controller #(
     assign array_weight_cfg_valid = state == LOAD_CONFIG && !reset;
     assign array_weight_cfg_groups = groups;
     assign iqbuf_start = state == COMPUTE_START && !reset;
-    assign iqbuf_input_is_int8 = input_int8;
+    assign iqbuf_input_mode = input_mode;
     assign iqbuf_base_addr = address_reg;
     assign iqbuf_row_stride = source_stride;
     assign iqbuf_row_num_m = operation_rows;
@@ -196,6 +199,7 @@ module bnn_top_controller #(
             result_rows <= 0;
             accum <= 0;
             input_int8 <= 0;
+            input_mode <= 2'b00;
             result_valid <= 0;
         end else begin
             done_reg <= 0;
@@ -224,7 +228,7 @@ module bnn_top_controller #(
                         end
                         8'h20: begin
                             if (!aligned_address || !address_fits || rows_m == 0 || int'(rows_m) > MAX_ROWS ||
-                                loaded_channels == 0 || cmd_inst[31:26] != 0 ||
+                                loaded_channels == 0 || cmd_inst[31:27] != 0 || cmd_inst[26:25] == 2'b11 ||
                                 (cmd_inst[24] && (!result_valid || result_channels != loaded_channels ||
                                                  result_rows != ROW_COUNT_WIDTH'(rows_m))))
                                 error_reg <= 1;
@@ -232,7 +236,8 @@ module bnn_top_controller #(
                                 address_reg <= ADDR_WIDTH'(cmd_inst[63:32]);
                                 operation_rows <= ROW_COUNT_WIDTH'(rows_m);
                                 accum <= cmd_inst[24];
-                                input_int8 <= cmd_inst[25];
+                                input_int8 <= (cmd_inst[26:25] != 2'b00);
+                                input_mode <= cmd_inst[26:25];
                                 rd_select <= 1;
                                 result_valid <= 0;
                                 state <= COMPUTE_START;
@@ -279,6 +284,8 @@ module bnn_top_controller #(
             endcase
         end
     end
+
+    wire _unused_probe = &{1'b0, input_int8};
 
 `ifndef SYNTHESIS
     initial begin

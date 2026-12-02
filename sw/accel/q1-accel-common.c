@@ -89,13 +89,23 @@ static int check_view_bounds(uint32_t align_bytes,
                              size_t* out_span) {
     if (!v || !v->buffer || rows == 0 || cols == 0)
         return 0;
-    size_t elem = Q1_DTypeSize(v->dtype);
-    if (elem == 0 || cols > SIZE_MAX / elem)
-        return 0;
     if ((v->offset % align_bytes) != 0)
         return 0;
 
-    size_t row_bytes = (size_t)cols * elem;
+    size_t row_bytes = 0;
+    if (v->dtype == Q1_DTYPE_Q8_G128) {
+        if ((cols % Q1_Q8_G128_GROUP) != 0)
+            return 0;
+        size_t blks = (size_t)(cols / Q1_Q8_G128_GROUP);
+        if (blks > SIZE_MAX / Q1_Q8_G128_BLOCK_BYTES)
+            return 0;
+        row_bytes = blks * Q1_Q8_G128_BLOCK_BYTES;
+    } else {
+        size_t elem = Q1_DTypeSize(v->dtype);
+        if (elem == 0 || cols > SIZE_MAX / elem)
+            return 0;
+        row_bytes = (size_t)cols * elem;
+    }
     size_t stride = v->row_stride ? v->row_stride : Q1_ALIGN_UP(row_bytes, align_bytes);
     if (stride < row_bytes)
         return 0;
@@ -135,9 +145,8 @@ Q1_Status q1_validate_matmul(uint32_t align_bytes,
     if (!input || !output || rows == 0 || cols_k == 0 || cols_n == 0)
         return Q1_EINVAL;
 
-    size_t in_elem  = Q1_DTypeSize(input->dtype);
     size_t out_elem = Q1_DTypeSize(output->dtype);
-    if (in_elem == 0 || out_elem == 0)
+    if (out_elem == 0 || (input->dtype != Q1_DTYPE_Q8_G128 && Q1_DTypeSize(input->dtype) == 0))
         return Q1_EINVAL;
 
     if (!(in_dtypes_mask & Q1_DTYPE_BIT(input->dtype)) ||

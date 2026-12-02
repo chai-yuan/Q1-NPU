@@ -20,8 +20,12 @@ import struct
 import sys
 from pathlib import Path
 
-FLOAT_BYTES = 4
+BF16_BYTES = 2
 MISMATCH_LIMIT = 10
+
+
+def bf16_to_f32(raw_u16):
+    return struct.unpack("<f", struct.pack("<I", (raw_u16 & 0xFFFF) << 16))[0]
 
 
 def f32_from_bits(bits):
@@ -76,7 +80,7 @@ def compare(name, got_values, want_values, atol, rtol, output_base=None, columns
             else:
                 row, column = divmod(index, columns)
                 location = (f"row {row} channel {column} "
-                            f"@0x{output_base + index * FLOAT_BYTES:x}")
+                            f"@0x{output_base + index * BF16_BYTES:x}")
             failures.append(
                 f"    {name} {location}: "
                 f"got {got!r} (0x{f32_bits(got):08x}), "
@@ -127,9 +131,9 @@ def main():
 
     for workload in meta["workloads"]:
         output = meta["addresses"][workload["output"]]
-        count = elements * FLOAT_BYTES
-        if output % FLOAT_BYTES:
-            raise SystemExit(f"FAIL: {workload['name']} output is not word aligned")
+        count = elements * BF16_BYTES
+        if output % BF16_BYTES:
+            raise SystemExit(f"FAIL: {workload['name']} output is not halfword aligned")
         if output + count > len(actual):
             raise SystemExit(f"FAIL: {workload['name']} output exceeds memory image")
         regions.append((workload["name"], output, output + count))
@@ -156,8 +160,8 @@ def main():
 
     for workload in meta["workloads"]:
         output = meta["addresses"][workload["output"]]
-        count = elements * FLOAT_BYTES
-        got = list(struct.unpack_from(f"<{elements}f", actual, output))
+        raw_u16 = struct.unpack_from(f"<{elements}H", actual, output)
+        got = [bf16_to_f32(v) for v in raw_u16]
         want = load_golden(data_dir / workload["golden"])
         compare(workload["name"], got, want, atol, rtol, output, columns)
         values_per_workload[workload["name"]] = got

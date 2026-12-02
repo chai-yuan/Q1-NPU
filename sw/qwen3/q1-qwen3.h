@@ -53,7 +53,7 @@ static inline void Q1_Qwen3OptionsInit(Q1_Qwen3Options* opts) {
         return;
     opts->max_seq_len   = 1024u;
     opts->max_batch_len = 0u; /* 自动对齐硬件 tile_m */
-    opts->compute_dtype = Q1_DTYPE_F32;
+    opts->compute_dtype = Q1_DTYPE_BF16;
     opts->enable_stats  = 1;
 }
 

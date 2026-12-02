@@ -7,7 +7,7 @@
 sram_result_wrapper (Result SRAM 浅包装：带字节写掩码的单端口 1RW 同步存储)
 ----------------------------------------------------------------------------
 用途：
-存放分块输出结果（默认 4096 拍 × 4×FP32 = 128-bit）。本模块是对 FPGA
+存放分块输出结果（默认 1024 拍 × 4×FP32 = 128-bit，对应 MAX_ROWS = 32）。本模块是对 FPGA
 Block RAM 或 ASIC 常见**单端口 1RW**（一个地址口，读或写二选一）SRAM 宏的
 薄包装：内部只有存储阵列、字节写掩码 + 同步读输出流水，不含任何控制状态机、
 复位清零或读写仲裁逻辑。
@@ -15,7 +15,7 @@ Block RAM 或 ASIC 常见**单端口 1RW**（一个地址口，读或写二选�
 */
 module sram_result_wrapper #(
     parameter int unsigned DATA_WIDTH   = 128,            // 读写数据位宽（8 的整数倍）
-    parameter int unsigned DEPTH        = 4096,           // 存储深度（2 的幂）
+    parameter int unsigned DEPTH        = 1024,           // 存储深度（2 的幂）
     parameter int unsigned ADDR_WIDTH   = $clog2(DEPTH),  // 地址位宽
     parameter int unsigned READ_LATENCY = 1,              // 读总延迟（>= 1 拍）
     parameter int unsigned STRB_WIDTH   = DATA_WIDTH / 8  // 字节写掩码位宽
@@ -43,8 +43,8 @@ module sram_result_wrapper #(
     end
 
     generate
-        if (DEPTH == 4096 && DATA_WIDTH == 128) begin : g_asic_4096x128
-            ics55_ecos_sram_4096x128_m4 u_sram (
+        if (DEPTH == 1024 && DATA_WIDTH == 128) begin : g_asic_1024x128
+            ics55_ecos_sram_1024x128_m4 u_sram (
                 .CLK  (clock),
                 .CEB  (~en),
                 .GWEB (~we),

@@ -207,7 +207,7 @@ const char* const kUnitStates[] = {
     "IDLE", "DOT", "FP_CONV", "WEIGHT_SCALE", "ROW_SCALE", "OUTPUT_DATA"
 };
 const char* const kPostStates[] = {
-    "IDLE", "RECEIVE", "SETTLE", "WRITE_BACK"
+    "IDLE", "RECEIVE", "SETTLE", "LATCH_RDATA", "ACCUM_CALC", "WRITE_BACK"
 };
 const char* const kWriterStates[] = {
     "IDLE", "COMMAND", "READ_REQUEST", "READ_RETURN", "SEND_DATA",
@@ -992,7 +992,7 @@ private:
                 5 + i, kUnitStates, 6, signals_.unit_state[i]};
         }
         modules_[8] = ModuleTrack{"u_output_accum", "u_output_accum", 9,
-                                  kPostStates, 4, signals_.post_state};
+                                  kPostStates, 6, signals_.post_state};
         modules_[9] = ModuleTrack{"u_output_writer", "u_output_writer", 10,
                                   kWriterStates, 7, signals_.wr_state};
     }

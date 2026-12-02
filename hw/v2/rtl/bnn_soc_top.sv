@@ -74,12 +74,12 @@ module bnn_soc_top #(
     // ------------------------------------------------------------------------
     parameter int unsigned CORE_ADDR_WIDTH            = 32,
     parameter int unsigned STRIDE_WIDTH               = 32,
-    parameter int unsigned DMA_DATA_WIDTH             = 128,
+    parameter int unsigned DMA_DATA_WIDTH             = 64,
     parameter int unsigned DMA_LEN_WIDTH              = 16,
     parameter int unsigned IDMA_INT8_NUM              = 128,
     parameter int unsigned WEIGHT_WIDTH               = IDMA_INT8_NUM + 16,
     parameter int unsigned ODMA_FP32_NUM              = 4,
-    parameter int unsigned MAX_ROWS                   = 128,
+    parameter int unsigned MAX_ROWS                   = 32,
     parameter int unsigned WSRAM_ADDR_WIDTH           = 7,
     parameter int unsigned WSRAM_READ_LATENCY         = 1,
     parameter logic [WSRAM_ADDR_WIDTH-1:0] WEIGHT_BASE_ADDR = '0,
@@ -202,24 +202,24 @@ module bnn_soc_top #(
     wire                             dma_axi_wr_err;
 
     wire                             core_mem_rd_cmd_valid;
-    wire                             core_mem_rd_cmd_ready;
+    wire                             core_mem_rd_cmd_ready /* verilator public_flat_rd */;
     wire [CORE_ADDR_WIDTH-1:0]       core_mem_rd_cmd_addr;
-    wire [DMA_LEN_WIDTH-1:0]         core_mem_rd_cmd_len;
-    wire                             core_mem_rd_data_valid;
+    wire [DMA_LEN_WIDTH-1:0]         core_mem_rd_cmd_len /* verilator public_flat_rd */;
+    wire                             core_mem_rd_data_valid /* verilator public_flat_rd */;
     wire                             core_mem_rd_data_ready;
     wire [DMA_DATA_WIDTH-1:0]        core_mem_rd_data;
     wire                             core_mem_rd_data_last;
 
     wire                             core_mem_wr_cmd_valid;
-    wire                             core_mem_wr_cmd_ready;
+    wire                             core_mem_wr_cmd_ready /* verilator public_flat_rd */;
     wire [CORE_ADDR_WIDTH-1:0]       core_mem_wr_cmd_addr;
     wire [DMA_LEN_WIDTH-1:0]         core_mem_wr_cmd_len;
-    wire                             core_mem_wr_data_valid;
-    wire                             core_mem_wr_data_ready;
+    wire                             core_mem_wr_data_valid /* verilator public_flat_rd */;
+    wire                             core_mem_wr_data_ready /* verilator public_flat_rd */;
     wire [DMA_DATA_WIDTH-1:0]        core_mem_wr_data;
     wire [(DMA_DATA_WIDTH/8)-1:0]    core_mem_wr_data_strb;
     wire                             core_mem_wr_data_last;
-    wire                             core_mem_wr_done;
+    wire                             core_mem_wr_done /* verilator public_flat_rd */;
 
     // ------------------------------------------------------------------------
     // 1. AXI4-Lite 控制寄存器与 MMIO 单条指令直推单元

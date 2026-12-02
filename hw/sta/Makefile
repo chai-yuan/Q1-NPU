@@ -54,7 +54,7 @@ BUF_CELL   := BUFX2H7$(FAM_SUFFIX)
 
 # Real ICS55 SRAM macros (used when SRAM_MODE=real)
 SRAM_ROOT  := $(PDK)/IP/SRAM
-SRAM_MACROS ?= ics55_ecos_sram_128x144_m4_ww ics55_ecos_sram_4096x128_m4
+SRAM_MACROS ?= ics55_ecos_sram_128x144_m4_ww ics55_ecos_sram_1024x128_m4
 
 # Map standard-cell corner names to SRAM Liberty corner suffixes:
 #   typ_tt_1p2_25       -> tt1p2v25cctyp

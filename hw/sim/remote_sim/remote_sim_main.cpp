@@ -729,7 +729,7 @@ const char* const kUnitStateNames[] = {
     "IDLE", "DOT", "FP_CONV", "WEIGHT_SCALE", "ROW_SCALE", "OUTPUT_DATA",
 };
 const char* const kOutputAccumStateNames[] = {
-    "IDLE", "RECEIVE", "SETTLE", "WRITE_BACK",
+    "IDLE", "RECEIVE", "SETTLE", "LATCH_RDATA", "ACCUM_CALC", "WRITE_BACK",
 };
 const char* const kOutputWriterStateNames[] = {
     "IDLE", "COMMAND", "READ_REQUEST", "READ_RETURN", "SEND_DATA",
@@ -789,7 +789,7 @@ void register_probes(ProbeSet& probes) {
                    return state >= kCtrlComputeStart && state <= kCtrlComputeDrain &&
                           controller_input_int8(context);
                });
-    probes.add("compute_fp32", "COMPUTE phase with FP32 input",
+    probes.add("compute_bf16", "COMPUTE phase with BF16 input",
                [](const ProbeContext& context) {
                    const int state = controller_state(context);
                    return state >= kCtrlComputeStart && state <= kCtrlComputeDrain &&
@@ -819,7 +819,7 @@ void register_probes(ProbeSet& probes) {
                    return !core_idma_valid(context) && core_idma_ready(context) &&
                           controller_input_int8(context);
                });
-    probes.add("idma_starve_fp32", "array waiting for input row, FP32 compute",
+    probes.add("idma_starve_bf16", "array waiting for input row, BF16 compute",
                [](const ProbeContext& context) {
                    return !core_idma_valid(context) && core_idma_ready(context) &&
                           !controller_input_int8(context);
@@ -829,11 +829,11 @@ void register_probes(ProbeSet& probes) {
                    const int state = iqbuf_state(context);
                    return state >= kIqCommand && state <= kIqQuantize;
                });
-    probes.add("fp32_scan", "FP32 row max scan",
+    probes.add("bf16_scan", "BF16 row max scan",
                [](const ProbeContext& context) {
                    return iqbuf_state(context) == kIqScan;
                });
-    probes.add("fp32_quantize", "FP32 row INT8 quantization",
+    probes.add("bf16_quantize", "BF16 row INT8 quantization",
                [](const ProbeContext& context) {
                    return iqbuf_state(context) == kIqQuantize;
                });
@@ -1024,6 +1024,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             probe_interval = parse_positive(argv[i], "--probe-interval");
+        } else if (!argument.empty() && argument[0] == '+') {
+            // Forward Verilator plusargs (e.g. +rd_latency=30) to VerilatedContext.
         } else {
             std::fprintf(stderr, "remote_sim: unknown argument '%s'\n", argument.c_str());
             print_usage(argv[0]);
@@ -1058,6 +1060,7 @@ int main(int argc, char** argv) {
     g_mmio.poll_interval = mmio_poll_cycles;
 
     VerilatedContext context;
+    context.commandArgs(argc, argv);
     Vbnn_sim_top dut(&context);
     dut.clock = 0;
     dut.reset = 1;

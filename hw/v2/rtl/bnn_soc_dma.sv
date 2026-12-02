@@ -2,30 +2,23 @@
 
 /*
 ============================================================================
-bnn_soc_dma (BNN v2 核心 DMA <-> AXI4 Master 突发切分与位宽适配引擎)
+bnn_soc_dma (BNN v2 核心 64-bit DMA <-> AXI4 Master 突发切分与 Outstanding 引擎)
 ----------------------------------------------------------------------------
 模块职责：
-参考 TVM VTA 的 VMESimple 访存桥接层，针对单条 MMIO 指令直推模式做极简专化（无取指读仲裁，
-读/写通道各仅服务 bnn_core_top 唯一客户端）：
-1. 地址重定位：将核心 32-bit 字节地址加上 64-bit data_base_addr 得到最终 AXI 物理地址。
-2. 位宽齿轮箱适配（核心固定 DMA_DATA_WIDTH = 128）：
-   - C_M_AXI_DATA_WIDTH == 64 （默认，适配 Zynq-7000 64-bit S_AXI_ACP / S_AXI_HP）：
-     读方向每收齐 2 拍小端 64-bit RDATA 拼成 1 拍 128-bit 返回核心；
-     写方向将核心每 1 拍 128-bit 数据与 16-bit strb 按小端拆成 2 拍 64-bit WDATA/WSTRB 发送。
-   - C_M_AXI_DATA_WIDTH == 128（可选，适配 Zynq UltraScale+ 128-bit HP/HPC）：1:1 直通。
-3. 突发合规切分：
-   - 核心单次请求长度 mem_*_cmd_len（1..65535 拍 128-bit）换算为总 AXI 拍数后，自动按
-     AXI_MAX_BURST_LEN（<= 256 拍）及 AXI4 4KiB (0x1000) 地址边界拆分为多笔顺序 INCR 突发。
-   - 读通道仅在整笔核心请求的最后一拍 128-bit 数据上拉高 mem_rd_data_last。
-   - 写通道在整笔核心请求拆出的最后一笔 AXI 写突发收到 BVALID 后，向核心发出 1 拍 mem_wr_done。
-4. 总线错误上报：
-   - 监测 RRESP != 2'b00 或 BRESP != 2'b00 时分别发出单拍 axi_rd_err / axi_wr_err 脉冲，
-     同时正常走完剩余拍握手以避免核心状态机死锁。
+1. 内外统一 64-bit 数据通路（DMA_DATA_WIDTH == C_M_AXI_DATA_WIDTH == 64），
+   消除 64b <-> 128b 拼拆拍齿轮箱，字节对齐放宽至 8 Bytes。
+2. 读通道命令预压 + 多笔 Outstanding 突发流水：
+   - 上游设置 2 深度读命令缓冲，允许在上一笔读数据尚未收完时预压下一笔命令；
+   - 拆分 AR 地址规划发射状态机与 R 数据接收状态机，中间通过 MAX_RD_OUTSTANDING
+     （默认 4）深度的在途突发 FIFO 解耦，自动跨 4KiB 边界与 AXI_MAX_BURST_LEN
+     连续预发多笔 INCR 读突发，掩盖真实 DDR 首字读延迟与切分气泡。
+3. 写通道 4KiB / 最大突发切分 + 写数据 Skid Buffer：
+   - 隔离 mem_wr_data_ready 与外部 m_axi_gmem_WREADY 组合直穿路径，改善高频时序。
 ============================================================================
 */
 module bnn_soc_dma #(
     parameter int unsigned CORE_ADDR_WIDTH      = 32,
-    parameter int unsigned DMA_DATA_WIDTH       = 128,
+    parameter int unsigned DMA_DATA_WIDTH       = 64,
     parameter int unsigned DMA_LEN_WIDTH        = 16,
 
     parameter int unsigned C_M_AXI_ID_WIDTH     = 8,
@@ -38,22 +31,19 @@ module bnn_soc_dma #(
     parameter int unsigned C_M_AXI_BUSER_WIDTH  = 1,
 
     parameter bit          AXI_COHERENT         = 1'b1,
-    parameter int unsigned AXI_MAX_BURST_LEN    = 256
+    parameter int unsigned AXI_MAX_BURST_LEN    = 256,
+    parameter int unsigned MAX_RD_OUTSTANDING   = 4
 ) (
     input  wire                                  clock,
     input  wire                                  reset,
 
-    // ------------------------------------------------------------------------
     // 基址配置与状态信号（对接 bnn_soc_ctrl）
-    // ------------------------------------------------------------------------
     input  wire [63:0]                           data_base_addr,
     output wire                                  dma_busy,
     output wire                                  axi_rd_err,
     output wire                                  axi_wr_err,
 
-    // ------------------------------------------------------------------------
-    // 来自 bnn_core_top 的统一 DMA 读接口
-    // ------------------------------------------------------------------------
+    // 来自 bnn_core_top 的统一 64-bit DMA 读接口
     input  wire                                  mem_rd_cmd_valid,
     output wire                                  mem_rd_cmd_ready,
     input  wire [CORE_ADDR_WIDTH-1:0]            mem_rd_cmd_addr,
@@ -64,9 +54,7 @@ module bnn_soc_dma #(
     output wire [DMA_DATA_WIDTH-1:0]             mem_rd_data,
     output wire                                  mem_rd_data_last,
 
-    // ------------------------------------------------------------------------
-    // 来自 bnn_core_top 的统一 DMA 写接口
-    // ------------------------------------------------------------------------
+    // 来自 bnn_core_top 的统一 64-bit DMA 写接口
     input  wire                                  mem_wr_cmd_valid,
     output wire                                  mem_wr_cmd_ready,
     input  wire [CORE_ADDR_WIDTH-1:0]            mem_wr_cmd_addr,
@@ -80,10 +68,7 @@ module bnn_soc_dma #(
 
     output wire                                  mem_wr_done,
 
-    // ------------------------------------------------------------------------
     // 对外 AXI4 Full Master 接口 (m_axi_gmem_*)
-    // ------------------------------------------------------------------------
-    // Write Address Channel (AW)
     output wire                                  m_axi_gmem_AWVALID,
     input  wire                                  m_axi_gmem_AWREADY,
     output wire [C_M_AXI_ADDR_WIDTH-1:0]         m_axi_gmem_AWADDR,
@@ -98,7 +83,6 @@ module bnn_soc_dma #(
     output wire [3:0]                            m_axi_gmem_AWQOS,
     output wire [3:0]                            m_axi_gmem_AWREGION,
 
-    // Write Data Channel (W)
     output wire                                  m_axi_gmem_WVALID,
     input  wire                                  m_axi_gmem_WREADY,
     output wire [C_M_AXI_DATA_WIDTH-1:0]         m_axi_gmem_WDATA,
@@ -107,14 +91,12 @@ module bnn_soc_dma #(
     output wire [C_M_AXI_ID_WIDTH-1:0]           m_axi_gmem_WID,
     output wire [C_M_AXI_WUSER_WIDTH-1:0]        m_axi_gmem_WUSER,
 
-    // Write Response Channel (B)
     input  wire                                  m_axi_gmem_BVALID,
     output wire                                  m_axi_gmem_BREADY,
     input  wire [1:0]                            m_axi_gmem_BRESP,
     input  wire [C_M_AXI_ID_WIDTH-1:0]           m_axi_gmem_BID,
     input  wire [C_M_AXI_BUSER_WIDTH-1:0]        m_axi_gmem_BUSER,
 
-    // Read Address Channel (AR)
     output wire                                  m_axi_gmem_ARVALID,
     input  wire                                  m_axi_gmem_ARREADY,
     output wire [C_M_AXI_ADDR_WIDTH-1:0]         m_axi_gmem_ARADDR,
@@ -129,7 +111,6 @@ module bnn_soc_dma #(
     output wire [3:0]                            m_axi_gmem_ARQOS,
     output wire [3:0]                            m_axi_gmem_ARREGION,
 
-    // Read Data Channel (R)
     input  wire                                  m_axi_gmem_RVALID,
     output wire                                  m_axi_gmem_RREADY,
     input  wire [C_M_AXI_DATA_WIDTH-1:0]         m_axi_gmem_RDATA,
@@ -138,12 +119,10 @@ module bnn_soc_dma #(
     input  wire [C_M_AXI_ID_WIDTH-1:0]           m_axi_gmem_RID,
     input  wire [C_M_AXI_RUSER_WIDTH-1:0]        m_axi_gmem_RUSER
 );
-    // ------------------------------------------------------------------------
-    // AXI4 静态总线属性常量与位宽换算参数
-    // ------------------------------------------------------------------------
     localparam int unsigned AXI_BEAT_BYTES  = C_M_AXI_DATA_WIDTH / 8;
     localparam int unsigned AXI_BEAT_SHIFT  = $clog2(AXI_BEAT_BYTES);
-    localparam int unsigned SUBBEATS        = DMA_DATA_WIDTH / C_M_AXI_DATA_WIDTH;
+    localparam int unsigned OUT_PTR_WIDTH   = $clog2(MAX_RD_OUTSTANDING);
+    localparam int unsigned OUT_CNT_WIDTH   = $clog2(MAX_RD_OUTSTANDING + 1);
 
     localparam logic [2:0] AXI_SIZE_CONST   = 3'(AXI_BEAT_SHIFT);
     localparam logic [1:0] AXI_BURST_INCR   = 2'b01;
@@ -153,9 +132,6 @@ module bnn_soc_dma #(
     localparam logic [3:0] AXI_QOS_CONST    = 4'b0000;
     localparam logic [3:0] AXI_REGION_CONST = 4'b0000;
 
-    // ------------------------------------------------------------------------
-    // 单笔突发拍数计算：同时满足 <= rem_beats、<= AXI_MAX_BURST_LEN 且不跨 4KiB 边界
-    // ------------------------------------------------------------------------
     function automatic logic [8:0] calc_burst_beats(
         input logic [11:0] page_offset,
         input logic [31:0] rem_beats
@@ -172,8 +148,15 @@ module bnn_soc_dma #(
     endfunction
 
     // ========================================================================
-    // 1. 读通道状态机与 64b/128b -> 128b 拼拍缓冲
+    // 1. 读通道：2 深度命令缓冲 + AR 预发状态机 + Outstanding FIFO + R 保持缓冲
     // ========================================================================
+    typedef enum logic [1:0] {
+        AR_IDLE,
+        AR_CALC,
+        AR_ISSUE
+    } ar_state_t;
+
+    // 供仿真探针观测的合成状态（编码兼容 RD_IDLE..RD_DRAIN）
     typedef enum logic [2:0] {
         RD_IDLE,
         RD_CALC,
@@ -182,143 +165,114 @@ module bnn_soc_dma #(
         RD_DRAIN
     } rd_state_t;
 
-    rd_state_t                    rd_state;
+    // 2-entry read command FIFO
+    logic [63:0]              rd_cmd_q_addr [0:1];
+    logic [DMA_LEN_WIDTH-1:0] rd_cmd_q_len  [0:1];
+    logic                     rd_cmd_q_wptr;
+    logic                     rd_cmd_q_rptr;
+    logic [1:0]               rd_cmd_q_cnt;
+
+    wire rd_cmd_push = mem_rd_cmd_valid && mem_rd_cmd_ready;
+    wire rd_cmd_pop;
+
+    assign mem_rd_cmd_ready = !reset && (rd_cmd_q_cnt < 2'd2);
+
+    always_ff @(posedge clock) begin
+        if (reset) begin
+            rd_cmd_q_wptr    <= 1'b0;
+            rd_cmd_q_rptr    <= 1'b0;
+            rd_cmd_q_cnt     <= 2'd0;
+            rd_cmd_q_addr[0] <= 64'd0;
+            rd_cmd_q_addr[1] <= 64'd0;
+            rd_cmd_q_len[0]  <= '0;
+            rd_cmd_q_len[1]  <= '0;
+        end else begin
+            if (rd_cmd_push) begin
+                rd_cmd_q_addr[rd_cmd_q_wptr] <= data_base_addr + 64'(mem_rd_cmd_addr);
+                rd_cmd_q_len[rd_cmd_q_wptr]  <= mem_rd_cmd_len;
+                rd_cmd_q_wptr                <= ~rd_cmd_q_wptr;
+            end
+            if (rd_cmd_pop) begin
+                rd_cmd_q_rptr <= ~rd_cmd_q_rptr;
+            end
+            case ({rd_cmd_push, rd_cmd_pop})
+                2'b10:   rd_cmd_q_cnt <= rd_cmd_q_cnt + 2'd1;
+                2'b01:   rd_cmd_q_cnt <= rd_cmd_q_cnt - 2'd1;
+                default: ;
+            endcase
+        end
+    end
+
+    // AR 地址规划与发射状态机
+    ar_state_t                    ar_state;
     logic [63:0]                  rd_cur_addr;
     logic [31:0]                  rd_plan_rem_beats;
     logic [C_M_AXI_ADDR_WIDTH-1:0] rd_araddr;
     logic [7:0]                   rd_arlen;
-    logic [8:0]                   rd_burst_left;
-    logic [31:0]                  rd_rx_total_left;
+    logic [8:0]                   rd_ar_beats;
+    logic                         rd_ar_cmd_last;
 
-    logic                         rd_hold_valid;
-    logic [DMA_DATA_WIDTH-1:0]    rd_hold_data;
-    logic                         rd_hold_last;
-    logic                         axi_rd_err_reg;
+    // Outstanding in-flight burst FIFO (AR -> R)
+    logic [8:0]                   inflight_beats [0:MAX_RD_OUTSTANDING-1];
+    logic                         inflight_last  [0:MAX_RD_OUTSTANDING-1];
+    logic [OUT_PTR_WIDTH-1:0]     inflight_wptr;
+    logic [OUT_PTR_WIDTH-1:0]     inflight_rptr;
+    logic [OUT_CNT_WIDTH-1:0]     inflight_cnt;
 
-    wire                          rd_hold_can_load = !rd_hold_valid || mem_rd_data_ready;
-    wire                          core_rd_consume  = rd_hold_valid && mem_rd_data_ready;
-    wire                          r_fire           = m_axi_gmem_RVALID && m_axi_gmem_RREADY;
+    wire                          inflight_full  = (inflight_cnt == OUT_CNT_WIDTH'(MAX_RD_OUTSTANDING));
+    wire                          inflight_empty = (inflight_cnt == '0);
+    wire                          ar_fire        = m_axi_gmem_ARVALID && m_axi_gmem_ARREADY;
+    wire                          r_fire         = m_axi_gmem_RVALID && m_axi_gmem_RREADY;
 
-    wire                          rd_load_hold;
-    wire [DMA_DATA_WIDTH-1:0]     rd_assembled_data;
-    wire                          rd_assembled_last = (rd_rx_total_left == 32'd1);
-
-    generate
-        if (C_M_AXI_DATA_WIDTH == 64) begin : g_rd_64
-            logic        rd_sub_idx;
-            logic [63:0] rd_lo_buf;
-
-            assign m_axi_gmem_RREADY = !reset && (rd_state == RD_DATA)
-                                    && ((rd_sub_idx == 1'b0) || rd_hold_can_load);
-            assign rd_load_hold      = r_fire && (rd_sub_idx == 1'b1);
-            assign rd_assembled_data = {m_axi_gmem_RDATA, rd_lo_buf};
-
-            always_ff @(posedge clock) begin
-                if (reset) begin
-                    rd_sub_idx <= 1'b0;
-                    rd_lo_buf  <= 64'd0;
-                end else if (rd_state == RD_IDLE) begin
-                    rd_sub_idx <= 1'b0;
-                end else if (r_fire) begin
-                    if (rd_sub_idx == 1'b0) begin
-                        rd_lo_buf  <= m_axi_gmem_RDATA;
-                        rd_sub_idx <= 1'b1;
-                    end else begin
-                        rd_sub_idx <= 1'b0;
-                    end
-                end
-            end
-        end else begin : g_rd_128
-            assign m_axi_gmem_RREADY = !reset && (rd_state == RD_DATA) && rd_hold_can_load;
-            assign rd_load_hold      = r_fire;
-            assign rd_assembled_data = m_axi_gmem_RDATA;
-        end
-    endgenerate
+    assign rd_cmd_pop = !reset && (ar_state == AR_IDLE) && (rd_cmd_q_cnt != 2'd0);
 
     wire [8:0] rd_next_burst = calc_burst_beats(rd_cur_addr[11:0], rd_plan_rem_beats);
 
     always_ff @(posedge clock) begin
         if (reset) begin
-            rd_state          <= RD_IDLE;
+            ar_state          <= AR_IDLE;
             rd_cur_addr       <= 64'd0;
             rd_plan_rem_beats <= 32'd0;
             rd_araddr         <= '0;
             rd_arlen          <= 8'd0;
-            rd_burst_left     <= 9'd0;
-            rd_rx_total_left  <= 32'd0;
-            rd_hold_valid     <= 1'b0;
-            rd_hold_data      <= '0;
-            rd_hold_last      <= 1'b0;
-            axi_rd_err_reg    <= 1'b0;
+            rd_ar_beats       <= 9'd0;
+            rd_ar_cmd_last    <= 1'b0;
         end else begin
-            axi_rd_err_reg <= 1'b0;
-
-            if (r_fire && (m_axi_gmem_RRESP != 2'b00)) begin
-                axi_rd_err_reg <= 1'b1;
-            end
-
-            // 128-bit 输出保持寄存器更新（支持同拍消费与装填新拍无缝背靠背）
-            if (rd_load_hold) begin
-                rd_hold_valid <= 1'b1;
-                rd_hold_data  <= rd_assembled_data;
-                rd_hold_last  <= rd_assembled_last;
-            end else if (core_rd_consume) begin
-                rd_hold_valid <= 1'b0;
-                rd_hold_last  <= 1'b0;
-            end
-
-            case (rd_state)
-                RD_IDLE: begin
-                    if (mem_rd_cmd_valid && mem_rd_cmd_ready) begin
-                        rd_cur_addr       <= data_base_addr + 64'(mem_rd_cmd_addr);
-                        rd_plan_rem_beats <= 32'(mem_rd_cmd_len) * 32'(SUBBEATS);
-                        rd_rx_total_left  <= 32'(mem_rd_cmd_len) * 32'(SUBBEATS);
-                        rd_state          <= RD_CALC;
+            case (ar_state)
+                AR_IDLE: begin
+                    if (rd_cmd_q_cnt != 2'd0) begin
+                        rd_cur_addr       <= rd_cmd_q_addr[rd_cmd_q_rptr];
+                        rd_plan_rem_beats <= 32'(rd_cmd_q_len[rd_cmd_q_rptr]);
+                        ar_state          <= AR_CALC;
                     end
                 end
-                RD_CALC: begin
+                AR_CALC: begin
                     rd_araddr         <= C_M_AXI_ADDR_WIDTH'(rd_cur_addr);
                     rd_arlen          <= 8'(rd_next_burst - 9'd1);
-                    rd_burst_left     <= rd_next_burst;
+                    rd_ar_beats       <= rd_next_burst;
+                    rd_ar_cmd_last    <= (rd_plan_rem_beats == 32'(rd_next_burst));
                     rd_cur_addr       <= rd_cur_addr + (64'(rd_next_burst) << AXI_BEAT_SHIFT);
                     rd_plan_rem_beats <= rd_plan_rem_beats - 32'(rd_next_burst);
-                    rd_state          <= RD_AR;
+                    ar_state          <= AR_ISSUE;
                 end
-                RD_AR: begin
-                    if (m_axi_gmem_ARREADY) begin
-                        rd_state <= RD_DATA;
-                    end
-                end
-                RD_DATA: begin
-                    if (r_fire) begin
-                        rd_rx_total_left <= rd_rx_total_left - 32'd1;
-                        if (rd_burst_left == 9'd1) begin
-                            if (rd_plan_rem_beats == 32'd0) begin
-                                rd_state <= RD_DRAIN;
-                            end else begin
-                                rd_state <= RD_CALC;
-                            end
+                AR_ISSUE: begin
+                    if (ar_fire) begin
+                        if (rd_plan_rem_beats != 32'd0) begin
+                            ar_state <= AR_CALC;
+                        end else if (rd_cmd_q_cnt != 2'd0) begin
+                            // 无缝衔接预压的下一条读命令（下方补齐 pop）
+                            ar_state <= AR_IDLE;
                         end else begin
-                            rd_burst_left <= rd_burst_left - 9'd1;
+                            ar_state <= AR_IDLE;
                         end
                     end
                 end
-                RD_DRAIN: begin
-                    if (!rd_hold_valid || core_rd_consume) begin
-                        rd_state <= RD_IDLE;
-                    end
-                end
-                default: rd_state <= RD_IDLE;
+                default: ar_state <= AR_IDLE;
             endcase
         end
     end
 
-    assign mem_rd_cmd_ready    = !reset && (rd_state == RD_IDLE) && !rd_hold_valid;
-    assign mem_rd_data_valid   = !reset && rd_hold_valid;
-    assign mem_rd_data         = reset ? '0 : rd_hold_data;
-    assign mem_rd_data_last    = !reset && rd_hold_valid && rd_hold_last;
-
-    assign m_axi_gmem_ARVALID  = !reset && (rd_state == RD_AR);
+    assign m_axi_gmem_ARVALID  = !reset && (ar_state == AR_ISSUE) && !inflight_full;
     assign m_axi_gmem_ARADDR   = rd_araddr;
     assign m_axi_gmem_ARID     = '0;
     assign m_axi_gmem_ARUSER   = C_M_AXI_ARUSER_WIDTH'(AXI_COHERENT);
@@ -331,8 +285,104 @@ module bnn_soc_dma #(
     assign m_axi_gmem_ARQOS    = AXI_QOS_CONST;
     assign m_axi_gmem_ARREGION = AXI_REGION_CONST;
 
+    // R 数据接收与 1 拍保持缓冲
+    logic [8:0]                rd_burst_left;
+    logic                      rd_burst_active;
+    logic                      rd_hold_valid;
+    logic [DMA_DATA_WIDTH-1:0] rd_hold_data;
+    logic                      rd_hold_last;
+    logic                      axi_rd_err_reg;
+
+    wire [8:0] cur_burst_beats = rd_burst_active ? rd_burst_left : inflight_beats[inflight_rptr];
+    wire       cur_sub_last    = (cur_burst_beats == 9'd1);
+    wire       cur_cmd_last    = inflight_last[inflight_rptr] && cur_sub_last;
+    wire       inflight_pop    = r_fire && cur_sub_last;
+
+    wire       rd_hold_can_load = !rd_hold_valid || mem_rd_data_ready;
+    wire       core_rd_consume  = rd_hold_valid && mem_rd_data_ready;
+
+    assign m_axi_gmem_RREADY = !reset && !inflight_empty && rd_hold_can_load;
+
+    always_ff @(posedge clock) begin
+        if (reset) begin
+            inflight_wptr   <= '0;
+            inflight_rptr   <= '0;
+            inflight_cnt    <= '0;
+            rd_burst_left   <= 9'd0;
+            rd_burst_active <= 1'b0;
+            rd_hold_valid   <= 1'b0;
+            rd_hold_data    <= '0;
+            rd_hold_last    <= 1'b0;
+            axi_rd_err_reg  <= 1'b0;
+            for (int k = 0; k < MAX_RD_OUTSTANDING; k++) begin
+                inflight_beats[k] <= 9'd0;
+                inflight_last[k]  <= 1'b0;
+            end
+        end else begin
+            axi_rd_err_reg <= 1'b0;
+            if (r_fire && (m_axi_gmem_RRESP != 2'b00)) begin
+                axi_rd_err_reg <= 1'b1;
+            end
+
+            if (ar_fire) begin
+                inflight_beats[inflight_wptr] <= rd_ar_beats;
+                inflight_last[inflight_wptr]  <= rd_ar_cmd_last;
+                inflight_wptr                 <= inflight_wptr + OUT_PTR_WIDTH'(1);
+            end
+            if (inflight_pop) begin
+                inflight_rptr <= inflight_rptr + OUT_PTR_WIDTH'(1);
+            end
+            case ({ar_fire, inflight_pop})
+                2'b10:   inflight_cnt <= inflight_cnt + OUT_CNT_WIDTH'(1);
+                2'b01:   inflight_cnt <= inflight_cnt - OUT_CNT_WIDTH'(1);
+                default: ;
+            endcase
+
+            if (r_fire) begin
+                if (cur_sub_last) begin
+                    rd_burst_active <= 1'b0;
+                    rd_burst_left   <= 9'd0;
+                end else begin
+                    rd_burst_active <= 1'b1;
+                    rd_burst_left   <= cur_burst_beats - 9'd1;
+                end
+            end
+
+            if (r_fire) begin
+                rd_hold_valid <= 1'b1;
+                rd_hold_data  <= m_axi_gmem_RDATA;
+                rd_hold_last  <= cur_cmd_last;
+            end else if (core_rd_consume) begin
+                rd_hold_valid <= 1'b0;
+                rd_hold_last  <= 1'b0;
+            end
+        end
+    end
+
+    // 合成观测状态 rd_state（供仿真探针统计阶段占比）
+    rd_state_t rd_state /* verilator public_flat_rd */;
+    always_comb begin
+        if (reset) begin
+            rd_state = RD_IDLE;
+        end else if (!inflight_empty) begin
+            rd_state = RD_DATA;
+        end else if (ar_state == AR_ISSUE) begin
+            rd_state = RD_AR;
+        end else if (ar_state == AR_CALC || rd_cmd_q_cnt != 2'd0) begin
+            rd_state = RD_CALC;
+        end else if (rd_hold_valid) begin
+            rd_state = RD_DRAIN;
+        end else begin
+            rd_state = RD_IDLE;
+        end
+    end
+
+    assign mem_rd_data_valid = !reset && rd_hold_valid;
+    assign mem_rd_data       = reset ? '0 : rd_hold_data;
+    assign mem_rd_data_last  = !reset && rd_hold_valid && rd_hold_last;
+
     // ========================================================================
-    // 2. 写通道状态机与 128b -> 64b/128b 拆拍缓冲
+    // 2. 写通道：64-bit 1:1 突发切分 + 1 深度 Skid Buffer（消除 WREADY 组合直穿）
     // ========================================================================
     typedef enum logic [2:0] {
         WR_IDLE,
@@ -342,57 +392,71 @@ module bnn_soc_dma #(
         WR_RESP
     } wr_state_t;
 
-    wr_state_t                    wr_state;
-    logic [63:0]                  wr_cur_addr;
-    logic [31:0]                  wr_plan_rem_beats;
+    wr_state_t                     wr_state;
+    logic [63:0]                   wr_cur_addr;
+    logic [31:0]                   wr_plan_rem_beats;
     logic [C_M_AXI_ADDR_WIDTH-1:0] wr_awaddr;
-    logic [7:0]                   wr_awlen;
-    logic [8:0]                   wr_burst_left;
-    logic                         wr_done_reg;
-    logic                         axi_wr_err_reg;
+    logic [7:0]                    wr_awlen;
+    logic [8:0]                    wr_burst_left;
+    logic                          wr_done_reg;
+    logic                          axi_wr_err_reg;
 
-    wire w_fire = m_axi_gmem_WVALID && m_axi_gmem_WREADY;
-    wire b_fire = m_axi_gmem_BVALID && m_axi_gmem_BREADY;
+    // 双寄存器真 Skid Buffer：全速 1 拍/beat 吞吐，且 mem_wr_data_ready 纯寄存器驱动
+    logic                          wr_buf_valid;
+    logic [DMA_DATA_WIDTH-1:0]     wr_buf_data;
+    logic [(DMA_DATA_WIDTH/8)-1:0] wr_buf_strb;
+    logic                          wr_skid_valid;
+    logic [DMA_DATA_WIDTH-1:0]     wr_skid_data;
+    logic [(DMA_DATA_WIDTH/8)-1:0] wr_skid_strb;
 
-    generate
-        if (C_M_AXI_DATA_WIDTH == 64) begin : g_wr_64
-            logic        wr_hi_pending;
-            logic [63:0] wr_hi_data;
-            logic [7:0]  wr_hi_strb;
+    wire w_fire      = m_axi_gmem_WVALID && m_axi_gmem_WREADY;
+    wire b_fire      = m_axi_gmem_BVALID && m_axi_gmem_BREADY;
+    wire wr_accept   = mem_wr_data_valid && mem_wr_data_ready;
+    wire wr_can_push = !wr_skid_valid;
 
-            assign m_axi_gmem_WVALID = !reset && (wr_state == WR_DATA)
-                                    && (wr_hi_pending ? 1'b1 : mem_wr_data_valid);
-            assign m_axi_gmem_WDATA  = reset ? 64'd0
-                                     : (wr_hi_pending ? wr_hi_data : mem_wr_data[63:0]);
-            assign m_axi_gmem_WSTRB  = reset ? 8'd0
-                                     : (wr_hi_pending ? wr_hi_strb : mem_wr_data_strb[7:0]);
-            assign mem_wr_data_ready = !reset && (wr_state == WR_DATA)
-                                    && !wr_hi_pending && m_axi_gmem_WREADY;
+    assign mem_wr_data_ready = !reset && (wr_state != WR_IDLE) && !wr_skid_valid;
+    assign m_axi_gmem_WVALID = !reset && (wr_state == WR_DATA) && wr_buf_valid;
+    assign m_axi_gmem_WDATA  = reset ? '0 : wr_buf_data;
+    assign m_axi_gmem_WSTRB  = reset ? '0 : wr_buf_strb;
+    assign m_axi_gmem_WLAST  = !reset && (wr_state == WR_DATA) && (wr_burst_left == 9'd1);
+    assign m_axi_gmem_WID    = '0;
+    assign m_axi_gmem_WUSER  = C_M_AXI_WUSER_WIDTH'(AXI_COHERENT);
 
-            always_ff @(posedge clock) begin
-                if (reset) begin
-                    wr_hi_pending <= 1'b0;
-                    wr_hi_data    <= 64'd0;
-                    wr_hi_strb    <= 8'd0;
-                end else if (wr_state == WR_IDLE) begin
-                    wr_hi_pending <= 1'b0;
-                end else if (w_fire) begin
-                    if (!wr_hi_pending) begin
-                        wr_hi_pending <= 1'b1;
-                        wr_hi_data    <= mem_wr_data[127:64];
-                        wr_hi_strb    <= mem_wr_data_strb[15:8];
-                    end else begin
-                        wr_hi_pending <= 1'b0;
-                    end
+    always_ff @(posedge clock) begin
+        if (reset) begin
+            wr_buf_valid  <= 1'b0;
+            wr_buf_data   <= '0;
+            wr_buf_strb   <= '0;
+            wr_skid_valid <= 1'b0;
+            wr_skid_data  <= '0;
+            wr_skid_strb  <= '0;
+        end else begin
+            if (w_fire) begin
+                if (wr_skid_valid) begin
+                    wr_buf_valid  <= 1'b1;
+                    wr_buf_data   <= wr_skid_data;
+                    wr_buf_strb   <= wr_skid_strb;
+                    wr_skid_valid <= 1'b0;
+                end else if (wr_accept) begin
+                    wr_buf_valid <= 1'b1;
+                    wr_buf_data  <= mem_wr_data;
+                    wr_buf_strb  <= mem_wr_data_strb;
+                end else begin
+                    wr_buf_valid <= 1'b0;
+                end
+            end else if (wr_accept) begin
+                if (!wr_buf_valid) begin
+                    wr_buf_valid <= 1'b1;
+                    wr_buf_data  <= mem_wr_data;
+                    wr_buf_strb  <= mem_wr_data_strb;
+                end else begin
+                    wr_skid_valid <= 1'b1;
+                    wr_skid_data  <= mem_wr_data;
+                    wr_skid_strb  <= mem_wr_data_strb;
                 end
             end
-        end else begin : g_wr_128
-            assign m_axi_gmem_WVALID = !reset && (wr_state == WR_DATA) && mem_wr_data_valid;
-            assign m_axi_gmem_WDATA  = reset ? '0 : mem_wr_data;
-            assign m_axi_gmem_WSTRB  = reset ? '0 : mem_wr_data_strb;
-            assign mem_wr_data_ready = !reset && (wr_state == WR_DATA) && m_axi_gmem_WREADY;
         end
-    endgenerate
+    end
 
     wire [8:0] wr_next_burst = calc_burst_beats(wr_cur_addr[11:0], wr_plan_rem_beats);
 
@@ -414,7 +478,7 @@ module bnn_soc_dma #(
                 WR_IDLE: begin
                     if (mem_wr_cmd_valid && mem_wr_cmd_ready) begin
                         wr_cur_addr       <= data_base_addr + 64'(mem_wr_cmd_addr);
-                        wr_plan_rem_beats <= 32'(mem_wr_cmd_len) * 32'(SUBBEATS);
+                        wr_plan_rem_beats <= 32'(mem_wr_cmd_len);
                         wr_state          <= WR_CALC;
                     end
                 end
@@ -458,7 +522,7 @@ module bnn_soc_dma #(
         end
     end
 
-    assign mem_wr_cmd_ready    = !reset && (wr_state == WR_IDLE) && !wr_done_reg;
+    assign mem_wr_cmd_ready    = !reset && (wr_state == WR_IDLE) && !wr_done_reg && !wr_buf_valid;
     assign mem_wr_done         = !reset && wr_done_reg;
 
     assign m_axi_gmem_AWVALID  = !reset && (wr_state == WR_AW);
@@ -474,19 +538,19 @@ module bnn_soc_dma #(
     assign m_axi_gmem_AWQOS    = AXI_QOS_CONST;
     assign m_axi_gmem_AWREGION = AXI_REGION_CONST;
 
-    assign m_axi_gmem_WLAST    = !reset && (wr_state == WR_DATA) && (wr_burst_left == 9'd1);
-    assign m_axi_gmem_WID      = '0;
-    assign m_axi_gmem_WUSER    = C_M_AXI_WUSER_WIDTH'(AXI_COHERENT);
-
     assign m_axi_gmem_BREADY   = !reset && (wr_state == WR_RESP);
 
-    assign dma_busy            = !reset && ((rd_state != RD_IDLE) || rd_hold_valid
-                                         || (wr_state != WR_IDLE) || wr_done_reg);
-    assign axi_rd_err          = !reset && axi_rd_err_reg;
-    assign axi_wr_err          = !reset && axi_wr_err_reg;
+    wire rd_active = (rd_cmd_q_cnt != 2'd0) || (ar_state != AR_IDLE)
+                  || !inflight_empty || rd_hold_valid;
+
+    assign dma_busy   = !reset && (rd_active || (wr_state != WR_IDLE) || wr_buf_valid || wr_done_reg);
+    assign axi_rd_err = !reset && axi_rd_err_reg;
+    assign axi_wr_err = !reset && axi_wr_err_reg;
 
     wire _unused_axi_aux = &{
         1'b0,
+        wr_can_push,
+        rd_state,
         rd_cur_addr[63:12],
         wr_cur_addr[63:12],
         m_axi_gmem_BID,
@@ -511,12 +575,12 @@ module bnn_soc_dma #(
     initial begin
         assert (C_M_AXI_ADDR_WIDTH == 32 || C_M_AXI_ADDR_WIDTH == 64)
             else $fatal(1, "C_M_AXI_ADDR_WIDTH must be 32 or 64");
-        assert (C_M_AXI_DATA_WIDTH == 64 || C_M_AXI_DATA_WIDTH == 128)
-            else $fatal(1, "C_M_AXI_DATA_WIDTH must be 64 or 128");
-        assert (DMA_DATA_WIDTH == 128)
-            else $fatal(1, "bnn_soc_dma expects core DMA_DATA_WIDTH == 128");
+        assert (C_M_AXI_DATA_WIDTH == 64 && DMA_DATA_WIDTH == 64)
+            else $fatal(1, "bnn_soc_dma expects unified 64-bit DMA_DATA_WIDTH and C_M_AXI_DATA_WIDTH");
         assert (AXI_MAX_BURST_LEN >= 1 && AXI_MAX_BURST_LEN <= 256)
             else $fatal(1, "AXI_MAX_BURST_LEN must be in 1..256");
+        assert (MAX_RD_OUTSTANDING >= 2 && (MAX_RD_OUTSTANDING & (MAX_RD_OUTSTANDING - 1)) == 0)
+            else $fatal(1, "MAX_RD_OUTSTANDING must be a power of 2 >= 2");
     end
 
     always @(posedge clock) begin
@@ -534,7 +598,7 @@ module bnn_soc_dma #(
                     else $fatal(1, "bnn_soc_dma: relocated write address is not AXI-beat aligned");
             end
             if (r_fire) begin
-                assert (m_axi_gmem_RLAST == (rd_burst_left == 9'd1))
+                assert (m_axi_gmem_RLAST == cur_sub_last)
                     else $fatal(1, "bnn_soc_dma: RLAST mismatch against commanded ARLEN");
             end
             if (mem_wr_data_valid && mem_wr_data_ready) begin

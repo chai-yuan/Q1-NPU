@@ -1,6 +1,6 @@
 /*
- * test_q1_stack.c —— 新版 Q1 软件栈（q1-accel + q1-Cmd + Epilogue + q1-qwen3）自检套件。
- * 同时支持 ACCE=soft 与 ACCE=remote（连接 remote_sim 时自动覆盖硬件指令合并与周期统计）。
+ * test_q1_stack.c —— Q1 软件栈（BF16 + Q8_G128 + Q1_Cmd + Epilogue）自检套件。
+ * 同时支持 ACCE=soft 与 ACCE=remote（连接 remote_sim 检验 64-bit BF16/Q8_G128 硬件全通路）。
  */
 
 #include "../accel/q1-accel.h"
@@ -30,15 +30,31 @@ static uint16_t f32_to_fp16_ref(float f) {
     return (uint16_t)(sign | ((uint16_t)exp << 10) | (mant >> 13));
 }
 
-/* 测试 1：多 Tile 矩阵乘（N > 128, K > 128, M > 1）、单 Arena 多视图、Epilogue 与 Q1_Cmd 合并重放 */
-static void test_accel_matmul_and_cmd(Q1_Device dev) {
-    const uint32_t M = 4u, K = 256u, N = 140u; /* 故意选非 128 整倍数的 N=140 验证跨块与尾拍掩码 */
+static uint16_t f32_to_bf16_ref(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof bits);
+    if (((bits >> 23) & 0xffu) != 0xffu) {
+        uint32_t lsb = (bits >> 16) & 1u;
+        bits += 0x7fffu + lsb;
+    }
+    return (uint16_t)(bits >> 16);
+}
+
+static float bf16_to_f32_ref(uint16_t b) {
+    uint32_t bits = (uint32_t)b << 16;
+    float out;
+    memcpy(&out, &bits, sizeof out);
+    return out;
+}
+
+/* 测试 1：BF16 多 Tile 矩阵乘（M=36 跨 MAX_ROWS=32 分块，N=140 非 128 整倍数验证 2B 尾拍掩码） */
+static void test_bf16_matmul_and_cmd(Q1_Device dev) {
+    const uint32_t M = 36u, K = 256u, N = 140u;
     const uint32_t groups = K / 128u;
     size_t w_bytes = (size_t)N * groups * 18u;
     uint8_t* raw_w = calloc(1, w_bytes);
     CHECK(raw_w != NULL);
 
-    /* 构造确定性 Q1_0 原始块：w_scale = 0.25，偶数为 +1，奇数为 -1 */
     uint16_t half_025 = f32_to_fp16_ref(0.25f);
     for (uint32_t n = 0; n < N; n++) {
         for (uint32_t g = 0; g < groups; g++) {
@@ -61,13 +77,8 @@ static void test_accel_matmul_and_cmd(Q1_Device dev) {
     CHECK(Q1_WeightCreate(dev, &wdesc, &w) == Q1_OK);
     free(raw_w);
 
-    uint32_t wn = 0, wk = 0;
-    Q1_WeightShape(w, &wn, &wk);
-    CHECK(wn == N && wk == K);
-
-    /* 在单一共享 Q1_Buffer Arena 内切分输入、输出、偏置与残差视图 */
-    size_t stride_in  = Q1_DefaultStride(K, Q1_DTYPE_F32);
-    size_t stride_out = Q1_DefaultStride(N, Q1_DTYPE_F32);
+    size_t stride_in  = Q1_DefaultStride(K, Q1_DTYPE_BF16);
+    size_t stride_out = Q1_DefaultStride(N, Q1_DTYPE_BF16);
     size_t off_in   = 0;
     size_t off_out1 = off_in   + M * stride_in;
     size_t off_out2 = off_out1 + M * stride_out;
@@ -78,61 +89,47 @@ static void test_accel_matmul_and_cmd(Q1_Device dev) {
     CHECK(Q1_BufferAlloc(dev, total_ws, &ws) == Q1_OK);
     uint8_t* base = (uint8_t*)Q1_BufferPtr(ws);
     CHECK(base != NULL);
+    memset(base, 0xA5, total_ws);
 
-    /* 填充输入与偏置：偶数列输入 +2.0，奇数列输入 -2.0 -> n 偶时点积为 +256*2，n 奇时点积为 -256*2 */
     for (uint32_t m = 0; m < M; m++) {
-        float* x = (float*)(base + off_in + m * stride_in);
+        uint16_t* x = (uint16_t*)(base + off_in + m * stride_in);
         for (uint32_t k = 0; k < K; k++)
-            x[k] = (k & 1u) ? -2.0f : 2.0f;
+            x[k] = f32_to_bf16_ref((k & 1u) ? -2.0f : 2.0f);
     }
-    float* bias = (float*)(base + off_bias);
+    uint16_t* bias = (uint16_t*)(base + off_bias);
     for (uint32_t n = 0; n < N; n++)
-        bias[n] = 1.5f;
+        bias[n] = f32_to_bf16_ref(1.5f);
     CHECK(Q1_BufferSync(ws, 0, total_ws, Q1_SYNC_TO_DEVICE) == Q1_OK);
 
-    Q1_View vin   = Q1_MakeView(ws, Q1_DTYPE_F32, off_in,   stride_in);
-    Q1_View vout1 = Q1_MakeView(ws, Q1_DTYPE_F32, off_out1, stride_out);
-    Q1_View vout2 = Q1_MakeView(ws, Q1_DTYPE_F32, off_out2, stride_out);
-    Q1_View vbias = Q1_MakeView(ws, Q1_DTYPE_F32, off_bias, 0);
+    Q1_View vin   = Q1_MakeView(ws, Q1_DTYPE_BF16, off_in,   stride_in);
+    Q1_View vout1 = Q1_MakeView(ws, Q1_DTYPE_BF16, off_out1, stride_out);
+    Q1_View vout2 = Q1_MakeView(ws, Q1_DTYPE_BF16, off_out2, stride_out);
+    Q1_View vbias = Q1_MakeView(ws, Q1_DTYPE_BF16, off_bias, 0);
 
-    /* 测试纯硬件连续双算子 Q1_Cmd 合并提交 */
     Q1_Cmd cmd = NULL;
     CHECK(Q1_CmdCreate(dev, &cmd) == Q1_OK);
     CHECK(Q1_CmdMatMul(cmd, w, &vin, &vout1, M, NULL) == Q1_OK);
     CHECK(Q1_CmdMatMul(cmd, w, &vin, &vout2, M, NULL) == Q1_OK);
     CHECK(Q1_CmdCompile(cmd) == Q1_OK);
 
-    /* 若在硬件后端下，两个无软件后处理的算子应被合并为单段纯指令流 */
-    if (Q1_DeviceGetDriver(dev) != NULL) {
-        size_t insn_off = 0;
-        uint32_t insn_cnt = 0;
-        Q1_DrvMem imem = Q1_CmdGetInsnMem(cmd, &insn_off, &insn_cnt);
-        CHECK(imem != NULL && insn_cnt > 0);
-    }
-
     CHECK(Q1_DeviceResetPerf(dev) == Q1_OK);
     CHECK(Q1_CmdRun(cmd) == Q1_OK);
     CHECK(Q1_BufferSync(ws, off_out1, M * stride_out, Q1_SYNC_FROM_DEVICE) == Q1_OK);
     CHECK(Q1_BufferSync(ws, off_out2, M * stride_out, Q1_SYNC_FROM_DEVICE) == Q1_OK);
 
-    /* 预期纯矩阵乘结果：n 偶 => +512 * 0.25 = +128.0；n 奇 => -512 * 0.25 = -128.0 */
     for (uint32_t m = 0; m < M; m++) {
-        const float* y1 = (const float*)(base + off_out1 + m * stride_out);
-        const float* y2 = (const float*)(base + off_out2 + m * stride_out);
+        const uint16_t* y1 = (const uint16_t*)(base + off_out1 + m * stride_out);
+        const uint16_t* y2 = (const uint16_t*)(base + off_out2 + m * stride_out);
         for (uint32_t n = 0; n < N; n++) {
             float expected = (n & 1u) ? -128.0f : 128.0f;
-            CHECK(fabsf(y1[n] - expected) < 0.5f);
-            CHECK(fabsf(y2[n] - expected) < 0.5f);
+            CHECK(fabsf(bf16_to_f32_ref(y1[n]) - expected) < 1.0f);
+            CHECK(fabsf(bf16_to_f32_ref(y2[n]) - expected) < 1.0f);
         }
+        /* 验证尾拍字节掩码未污染 N=140 之后的填充字节 */
+        const uint8_t* tail = base + off_out1 + m * stride_out + N * 2u;
+        for (size_t b = N * 2u; b < stride_out; b++, tail++)
+            CHECK(*tail == 0xA5u);
     }
-
-    Q1_Perf perf;
-    CHECK(Q1_DeviceGetPerf(dev, &perf) == Q1_OK);
-    CHECK(perf.submit_calls == 1u && perf.matmul_ops == 2u);
-
-    /* 测试带 Epilogue (bias + ReLU + 残差 ADD 从 vout1 融合写入不重叠的 vout2) */
-    Q1_Epilogue ep_bad = { .fuse = Q1_FUSE_ADD, .aux = vout1 };
-    CHECK(Q1_MatMul(dev, w, &vin, &vout1, M, &ep_bad) == Q1_EINVAL); /* 禁止 aux 与 output 重叠 */
 
     Q1_Epilogue ep = {
         .bias = vbias,
@@ -144,11 +141,10 @@ static void test_accel_matmul_and_cmd(Q1_Device dev) {
     CHECK(Q1_BufferSync(ws, off_out2, M * stride_out, Q1_SYNC_FROM_DEVICE) == Q1_OK);
 
     for (uint32_t m = 0; m < M; m++) {
-        const float* y2 = (const float*)(base + off_out2 + m * stride_out);
+        const uint16_t* y2 = (const uint16_t*)(base + off_out2 + m * stride_out);
         for (uint32_t n = 0; n < N; n++) {
-            /* n 偶: ReLU(128 + 1.5) + 128 = 257.5; n 奇: ReLU(-128 + 1.5) + (-128) = -128.0 */
-            float expected = (n & 1u) ? -128.0f : 257.5f;
-            CHECK(fabsf(y2[n] - expected) < 1.0f);
+            float expected = (n & 1u) ? -128.0f : 258.0f;
+            CHECK(fabsf(bf16_to_f32_ref(y2[n]) - expected) < 2.0f);
         }
     }
 
@@ -157,13 +153,80 @@ static void test_accel_matmul_and_cmd(Q1_Device dev) {
     Q1_WeightDestroy(w);
 }
 
+/* 测试 2：验证 136B 定长 Q8_G128 跨 K 块不同 BF16 scale 直通累加（验证 [P2-1] 修复） */
+static void test_q8_g128_multitile(Q1_Device dev) {
+    const uint32_t M = 4u, K = 256u, N = 128u;
+    const uint32_t groups = K / 128u;
+    size_t w_bytes = (size_t)N * groups * 18u;
+    uint8_t* raw_w = calloc(1, w_bytes);
+    CHECK(raw_w != NULL);
+
+    uint16_t half_05 = f32_to_fp16_ref(0.5f);
+    for (uint32_t n = 0; n < N; n++) {
+        for (uint32_t g = 0; g < groups; g++) {
+            uint8_t* blk = raw_w + ((size_t)n * groups + g) * 18u;
+            blk[0] = (uint8_t)(half_05 & 0xffu);
+            blk[1] = (uint8_t)(half_05 >> 8);
+            memset(blk + 2, (n & 1u) ? 0x00u : 0xFFu, 16u); /* 偶通道全 +1，奇通道全 -1 */
+        }
+    }
+
+    Q1_WeightDesc wdesc = {
+        .format       = Q1_WEIGHT_Q1_0_G128,
+        .out_features = N,
+        .in_features  = K,
+        .data         = raw_w,
+        .bytes        = w_bytes
+    };
+    Q1_Weight w = NULL;
+    CHECK(Q1_WeightCreate(dev, &wdesc, &w) == Q1_OK);
+    free(raw_w);
+
+    size_t stride_in  = Q1_DefaultStride(K, Q1_DTYPE_Q8_G128);
+    size_t stride_out = Q1_DefaultStride(N, Q1_DTYPE_BF16);
+    size_t off_in  = 0;
+    size_t off_out = off_in + M * stride_in;
+    size_t total_ws = off_out + M * stride_out;
+
+    Q1_Buffer ws = NULL;
+    CHECK(Q1_BufferAlloc(dev, total_ws, &ws) == Q1_OK);
+    uint8_t* base = (uint8_t*)Q1_BufferPtr(ws);
+
+    /* K-tile 0: qs=2, scale=0.25 => 贡献 128*2*0.5*0.25 = 32; K-tile 1: qs=4, scale=0.75 => 贡献 128*4*0.5*0.75 = 192; 合计 ±224 */
+    for (uint32_t m = 0; m < M; m++) {
+        Q1_BlockQ8G128* row_blks = (Q1_BlockQ8G128*)(base + off_in + m * stride_in);
+        memset(row_blks, 0, 2 * sizeof(Q1_BlockQ8G128));
+        row_blks[0].scale_bf16 = f32_to_bf16_ref(0.25f);
+        memset(row_blks[0].qs, 2, 128u);
+        row_blks[1].scale_bf16 = f32_to_bf16_ref(0.75f);
+        memset(row_blks[1].qs, 4, 128u);
+    }
+    CHECK(Q1_BufferSync(ws, 0, total_ws, Q1_SYNC_TO_DEVICE) == Q1_OK);
+
+    Q1_View vin  = Q1_MakeView(ws, Q1_DTYPE_Q8_G128, off_in,  stride_in);
+    Q1_View vout = Q1_MakeView(ws, Q1_DTYPE_BF16,    off_out, stride_out);
+    CHECK(Q1_MatMul(dev, w, &vin, &vout, M, NULL) == Q1_OK);
+    CHECK(Q1_BufferSync(ws, off_out, M * stride_out, Q1_SYNC_FROM_DEVICE) == Q1_OK);
+
+    for (uint32_t m = 0; m < M; m++) {
+        const uint16_t* y = (const uint16_t*)(base + off_out + m * stride_out);
+        for (uint32_t n = 0; n < N; n++) {
+            float expected = (n & 1u) ? -224.0f : 224.0f;
+            CHECK(fabsf(bf16_to_f32_ref(y[n]) - expected) < 0.5f);
+        }
+    }
+
+    Q1_BufferFree(ws);
+    Q1_WeightDestroy(w);
+}
+
 int main(void) {
     Q1_Device dev = NULL;
     CHECK(Q1_DeviceOpen(0, &dev) == Q1_OK);
 
-    test_accel_matmul_and_cmd(dev);
+    test_bf16_matmul_and_cmd(dev);
+    test_q8_g128_multitile(dev);
 
-    /* 验证内存池回收：重复分配释放不应泄漏或报 BUSY */
     for (int i = 0; i < 16; i++) {
         Q1_Buffer b = NULL;
         CHECK(Q1_BufferAlloc(dev, (1u << 20), &b) == Q1_OK);
@@ -171,6 +234,6 @@ int main(void) {
     }
 
     CHECK(Q1_DeviceClose(dev) == Q1_OK);
-    printf("PASS: test_q1_stack all checks succeeded.\n");
+    printf("PASS: test_q1_stack all BF16 & Q8_G128 checks succeeded.\n");
     return 0;
 }

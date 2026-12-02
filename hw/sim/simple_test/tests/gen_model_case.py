@@ -163,6 +163,19 @@ def api_gemm(quantized, signs, scales, row_scale=None):
     return acc
 
 
+def f32_to_bf16_u16(values):
+    bits = np.asarray(values, dtype="<f4").view("<u4")
+    is_nan_inf = ((bits >> 23) & 0xFF) == 0xFF
+    lsb = (bits >> 16) & 1
+    rounded = np.where(is_nan_inf, bits, bits + 0x7FFF + lsb)
+    return (rounded >> 16).astype("<u2")
+
+
+def bf16_round_f32(values):
+    u16 = f32_to_bf16_u16(values)
+    return (u16.astype("<u4") << 16).view("<f4")
+
+
 def build_case(model_path, out_dir):
     metadata, read_tensor = parse_gguf(model_path)
     if metadata.get("general.architecture") != "qwen3":
@@ -227,7 +240,7 @@ def build_case(model_path, out_dir):
     if len(weight_blob) != N_FULL * k_groups * 18:
         raise ValueError("unexpected hardware weight layout size")
 
-    image_size = F32_TILE_OUT + ROWS * N_FULL * 4
+    image_size = F32_TILE_OUT + ROWS * N_FULL * 2
     image = bytearray(image_size)
     image[WEIGHT_ADDR:WEIGHT_ADDR + len(weight_blob)] = weight_blob
     for row in range(ROWS):
@@ -235,10 +248,10 @@ def build_case(model_path, out_dir):
         image[offset:offset + K_FULL] = q_full[row].astype(np.uint8).tobytes()
         offset = INT8_TILE_IN + row * K_TILE
         image[offset:offset + K_TILE] = q_tile[row].astype(np.uint8).tobytes()
-        offset = F32_TILE_IN + row * K_TILE * 4
-        image[offset:offset + K_TILE * 4] = f32_tile[row].astype("<f4").tobytes()
+        offset = F32_TILE_IN + row * K_TILE * 2
+        image[offset:offset + K_TILE * 2] = f32_to_bf16_u16(f32_tile[row]).tobytes()
     for address in (INT8_FULL_OUT, INT8_TILE_OUT, F32_TILE_OUT):
-        image[address:address + ROWS * N_FULL * 4] = bytes([OUTPUT_PADDING]) * (ROWS * N_FULL * 4)
+        image[address:address + ROWS * N_FULL * 2] = bytes([OUTPUT_PADDING]) * (ROWS * N_FULL * 2)
 
     def load_weight(address):
         return (address << 32) | (GROUP << 16) | 0x10
@@ -256,24 +269,24 @@ def build_case(model_path, out_dir):
     def set_dst_stride(stride):
         return (stride << 32) | 0x02
 
-    commands = [set_src_stride(K_FULL), set_dst_stride(N_FULL * 4)]
+    commands = [set_src_stride(K_FULL), set_dst_stride(N_FULL * 2)]
     for n_block in range(n_blocks):
         for k_group in range(k_groups):
             commands.append(load_weight(WEIGHT_ADDR + (n_block * k_groups + k_group) * GROUP * 18))
             commands.append(compute(INT8_FULL_IN + k_group * GROUP, k_group != 0, True))
-        commands.append(writeback(INT8_FULL_OUT + n_block * GROUP * 4))
+        commands.append(writeback(INT8_FULL_OUT + n_block * GROUP * 2))
 
     commands.append(set_src_stride(K_TILE))
     for n_block in range(n_blocks):
         commands.append(load_weight(WEIGHT_ADDR + n_block * k_groups * GROUP * 18))
         commands.append(compute(INT8_TILE_IN, False, True))
-        commands.append(writeback(INT8_TILE_OUT + n_block * GROUP * 4))
+        commands.append(writeback(INT8_TILE_OUT + n_block * GROUP * 2))
 
-    commands.append(set_src_stride(K_TILE * 4))
+    commands.append(set_src_stride(K_TILE * 2))
     for n_block in range(n_blocks):
         commands.append(load_weight(WEIGHT_ADDR + n_block * k_groups * GROUP * 18))
         commands.append(compute(F32_TILE_IN, False, False))
-        commands.append(writeback(F32_TILE_OUT + n_block * GROUP * 4))
+        commands.append(writeback(F32_TILE_OUT + n_block * GROUP * 2))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     command_lines = [
@@ -289,9 +302,9 @@ def build_case(model_path, out_dir):
     (out_dir / "memory.img").write_bytes(image)
 
     golden_files = {
-        "golden_full_i8.hex": golden_full_i8,
-        "golden_tile_i8.hex": golden_tile_i8,
-        "golden_tile_f32.hex": golden_tile_f32,
+        "golden_full_i8.hex": bf16_round_f32(golden_full_i8),
+        "golden_tile_i8.hex": bf16_round_f32(golden_tile_i8),
+        "golden_tile_f32.hex": bf16_round_f32(golden_tile_f32),
     }
     for name, values in golden_files.items():
         bits = values.astype("<f4").view("<u4").reshape(-1)

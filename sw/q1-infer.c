@@ -63,7 +63,7 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
     memset(a, 0, sizeof *a);
     a->steps   = 40u;
     a->ctx_len = 1024u;
-    a->dtype   = Q1_DTYPE_F32;
+    a->dtype   = Q1_DTYPE_BF16;
     a->temp    = 0.0f;
 
     int i = 1;

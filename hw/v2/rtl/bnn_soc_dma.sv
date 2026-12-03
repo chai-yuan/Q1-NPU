@@ -30,7 +30,6 @@ module bnn_soc_dma #(
     parameter int unsigned C_M_AXI_RUSER_WIDTH  = 1,
     parameter int unsigned C_M_AXI_BUSER_WIDTH  = 1,
 
-    parameter bit          AXI_COHERENT         = 1'b1,
     parameter int unsigned AXI_MAX_BURST_LEN    = 256,
     parameter int unsigned MAX_RD_OUTSTANDING   = 4
 ) (
@@ -127,8 +126,8 @@ module bnn_soc_dma #(
     localparam logic [2:0] AXI_SIZE_CONST   = 3'(AXI_BEAT_SHIFT);
     localparam logic [1:0] AXI_BURST_INCR   = 2'b01;
     localparam logic [1:0] AXI_LOCK_NORMAL  = 2'b00;
-    localparam logic [3:0] AXI_CACHE_CONST  = AXI_COHERENT ? 4'b1111 : 4'b0011;
-    localparam logic [2:0] AXI_PROT_CONST   = AXI_COHERENT ? 3'b100  : 3'b000;
+    localparam logic [3:0] AXI_CACHE_CONST  = 4'b0011; // Normal Non-cacheable Bufferable
+    localparam logic [2:0] AXI_PROT_CONST   = 3'b000;
     localparam logic [3:0] AXI_QOS_CONST    = 4'b0000;
     localparam logic [3:0] AXI_REGION_CONST = 4'b0000;
 
@@ -275,7 +274,7 @@ module bnn_soc_dma #(
     assign m_axi_gmem_ARVALID  = !reset && (ar_state == AR_ISSUE) && !inflight_full;
     assign m_axi_gmem_ARADDR   = rd_araddr;
     assign m_axi_gmem_ARID     = '0;
-    assign m_axi_gmem_ARUSER   = C_M_AXI_ARUSER_WIDTH'(AXI_COHERENT);
+    assign m_axi_gmem_ARUSER   = '0;
     assign m_axi_gmem_ARLEN    = rd_arlen;
     assign m_axi_gmem_ARSIZE   = AXI_SIZE_CONST;
     assign m_axi_gmem_ARBURST  = AXI_BURST_INCR;
@@ -420,7 +419,7 @@ module bnn_soc_dma #(
     assign m_axi_gmem_WSTRB  = reset ? '0 : wr_buf_strb;
     assign m_axi_gmem_WLAST  = !reset && (wr_state == WR_DATA) && (wr_burst_left == 9'd1);
     assign m_axi_gmem_WID    = '0;
-    assign m_axi_gmem_WUSER  = C_M_AXI_WUSER_WIDTH'(AXI_COHERENT);
+    assign m_axi_gmem_WUSER  = '0;
 
     always_ff @(posedge clock) begin
         if (reset) begin
@@ -528,7 +527,7 @@ module bnn_soc_dma #(
     assign m_axi_gmem_AWVALID  = !reset && (wr_state == WR_AW);
     assign m_axi_gmem_AWADDR   = wr_awaddr;
     assign m_axi_gmem_AWID     = '0;
-    assign m_axi_gmem_AWUSER   = C_M_AXI_AWUSER_WIDTH'(AXI_COHERENT);
+    assign m_axi_gmem_AWUSER   = '0;
     assign m_axi_gmem_AWLEN    = wr_awlen;
     assign m_axi_gmem_AWSIZE   = AXI_SIZE_CONST;
     assign m_axi_gmem_AWBURST  = AXI_BURST_INCR;

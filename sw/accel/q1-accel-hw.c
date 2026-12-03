@@ -580,6 +580,30 @@ Q1_Status Q1_CmdCompile(Q1_Cmd cmd) {
     return Q1_OK;
 }
 
+static void sync_epilogue_inputs_from_device(uint32_t align_bytes,
+                                             uint32_t rows,
+                                             uint32_t cols_n,
+                                             const Q1_Epilogue* ep) {
+    if (!ep)
+        return;
+    if (ep->scale.buffer) {
+        size_t span = (size_t)cols_n * Q1_DTypeSize(ep->scale.dtype);
+        Q1_BufferSync(ep->scale.buffer, ep->scale.offset, span, Q1_SYNC_FROM_DEVICE);
+    }
+    if (ep->bias.buffer) {
+        size_t span = (size_t)cols_n * Q1_DTypeSize(ep->bias.dtype);
+        Q1_BufferSync(ep->bias.buffer, ep->bias.offset, span, Q1_SYNC_FROM_DEVICE);
+    }
+    if (ep->fuse != Q1_FUSE_NONE && ep->aux.buffer) {
+        size_t row_bytes  = (size_t)cols_n * Q1_DTypeSize(ep->aux.dtype);
+        size_t aux_stride = ep->aux.row_stride
+                          ? ep->aux.row_stride
+                          : Q1_ALIGN_UP(row_bytes, align_bytes);
+        size_t span = (size_t)(rows - 1u) * aux_stride + row_bytes;
+        Q1_BufferSync(ep->aux.buffer, ep->aux.offset, span, Q1_SYNC_FROM_DEVICE);
+    }
+}
+
 Q1_Status Q1_CmdRun(Q1_Cmd cmd) {
     if (!cmd || !cmd->compiled)
         return Q1_EINVAL;
@@ -603,6 +627,8 @@ Q1_Status Q1_CmdRun(Q1_Cmd cmd) {
             size_t span = (size_t)(seg->epi_rows - 1u) * seg->epi_out_stride +
                           (size_t)seg->epi_cols_n * Q1_DTypeSize(seg->epi_output.dtype);
             Q1_BufferSync(seg->epi_output.buffer, seg->epi_output.offset, span, Q1_SYNC_FROM_DEVICE);
+            sync_epilogue_inputs_from_device(dev->info.dma_align, seg->epi_rows,
+                                             seg->epi_cols_n, &seg->epilogue);
             q1_exec_epilogue_sw(seg->epi_rows, seg->epi_cols_n,
                                 &seg->epi_output, seg->epi_out_stride, &seg->epilogue);
             Q1_BufferSync(seg->epi_output.buffer, seg->epi_output.offset, span, Q1_SYNC_TO_DEVICE);
@@ -679,6 +705,7 @@ Q1_Status Q1_MatMul(Q1_Device device,
         size_t span = (size_t)(rows - 1u) * out_stride +
                       (size_t)weight->n * Q1_DTypeSize(output->dtype);
         Q1_BufferSync(output->buffer, output->offset, span, Q1_SYNC_FROM_DEVICE);
+        sync_epilogue_inputs_from_device(device->info.dma_align, rows, weight->n, &op.epilogue);
         q1_exec_epilogue_sw(rows, weight->n, output, out_stride, &op.epilogue);
         Q1_BufferSync(output->buffer, output->offset, span, Q1_SYNC_TO_DEVICE);
         device->perf.epilogue_sw_ops++;

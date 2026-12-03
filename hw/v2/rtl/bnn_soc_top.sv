@@ -66,7 +66,6 @@ module bnn_soc_top #(
     // ------------------------------------------------------------------------
     // Shell 访存属性参数
     // ------------------------------------------------------------------------
-    parameter bit          AXI_COHERENT               = 1'b1,
     parameter int unsigned AXI_MAX_BURST_LEN          = 256,
 
     // ------------------------------------------------------------------------
@@ -322,7 +321,6 @@ module bnn_soc_top #(
         .C_M_AXI_WUSER_WIDTH      (C_M_AXI_GMEM_WUSER_WIDTH),
         .C_M_AXI_RUSER_WIDTH      (C_M_AXI_GMEM_RUSER_WIDTH),
         .C_M_AXI_BUSER_WIDTH      (C_M_AXI_GMEM_BUSER_WIDTH),
-        .AXI_COHERENT             (AXI_COHERENT),
         .AXI_MAX_BURST_LEN        (AXI_MAX_BURST_LEN)
     ) u_soc_dma (
         .clock              (clock),

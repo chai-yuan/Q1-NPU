@@ -710,24 +710,25 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     Q1_GgufClose(gguf);
     gguf = NULL;
 
-    /* 规划并分配单一零拷贝设备激活工作区（Arena） */
+    /* 规划并分配单一零拷贝设备激活工作区（Arena），各子区域按 64B Cache Line 对齐以防伪共享 */
     uint32_t align = m->caps.align_bytes ? m->caps.align_bytes : Q1_ALIGN;
+    size_t sub_align = align > 64u ? align : 64u;
     m->stride_c  = Q1_ALIGN_UP((size_t)m->cfg.hidden_size * Q1_DTypeSize(dt), align);
     m->stride_kv = Q1_ALIGN_UP((size_t)m->kv_dim          * Q1_DTypeSize(dt), align);
     m->stride_ff = Q1_ALIGN_UP((size_t)m->cfg.ffn_size    * Q1_DTypeSize(dt), align);
     m->stride_v  = Q1_ALIGN_UP((size_t)m->cfg.vocab_size  * Q1_DTypeSize(dt), align);
 
     size_t ws_bytes = 0;
-    m->off_x      = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_c;
-    m->off_tmp    = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_c;
-    m->off_norm   = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_c;
-    m->off_q      = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_c;
-    m->off_k      = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_kv;
-    m->off_v      = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_kv;
-    m->off_attn   = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_c;
-    m->off_gate   = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_ff;
-    m->off_up     = ws_bytes; ws_bytes += (size_t)batch_len * m->stride_ff;
-    m->off_logits = ws_bytes; ws_bytes += m->stride_v; /* 仅末位 token 需要计算 lm_head */
+    m->off_x      = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
+    m->off_tmp    = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
+    m->off_norm   = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
+    m->off_q      = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
+    m->off_k      = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_kv, sub_align);
+    m->off_v      = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_kv, sub_align);
+    m->off_attn   = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
+    m->off_gate   = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_ff, sub_align);
+    m->off_up     = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_ff, sub_align);
+    m->off_logits = ws_bytes; ws_bytes += Q1_ALIGN_UP(m->stride_v,                      sub_align); /* 仅末位 token 需要计算 lm_head */
 
     st = Q1_BufferAlloc(device, ws_bytes, &m->ws);
     if (st != Q1_OK) {

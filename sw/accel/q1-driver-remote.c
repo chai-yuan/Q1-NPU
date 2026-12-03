@@ -9,6 +9,7 @@
  * 环境变量（同时兼容 Q1_* 与旧版 BNN_*）：
  *   Q1_REMOTE_ADDR / BNN_REMOTE_ADDR           默认 127.0.0.1:12345
  *   Q1_REMOTE_MEM_BYTES / BNN_REMOTE_MEM_BYTES 默认 512 MiB（范围 8 MiB .. 3 GiB）
+ *   Q1_REMOTE_CHECK_COHERENCY                  默认 1（启用 CPU/DMA 双份影子内存与 64B Cache Line 刷新模拟，设为 0 关闭）
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -28,6 +29,9 @@
 
 #define REMOTE_INSN_BYTES    8u
 #define REMOTE_DMA_ALIGN     8u
+#define REMOTE_CACHE_LINE    64u
+#define REMOTE_POISON_CPU    0xCCu
+#define REMOTE_POISON_DEV    0xDDu
 #define REMOTE_ADDR_BITS     32u
 #define REMOTE_TILE_M        32u
 #define REMOTE_TILE_N        128u
@@ -77,7 +81,9 @@ typedef struct FreeBlock {
 struct q1_driver {
     int fd;
     uint32_t hw_id;
-    uint8_t* memory;
+    uint8_t* cpu_memory;
+    uint8_t* dev_memory;
+    int check_coherency;
     size_t memory_size;
     FreeBlock* free_list;
     size_t alloc_count;
@@ -186,7 +192,7 @@ static int serve_axi_mem(Q1_Driver drv, const RpcMsg* msg) {
         if (msg->addr > drv->memory_size || drv->memory_size - msg->addr < 8u)
             return 0;
         return send_msg(drv->fd, TYPE_READ_RSP, 0, msg->seq, msg->addr,
-                        drv->memory + msg->addr, 8u);
+                        drv->dev_memory + msg->addr, 8u);
     }
     if (msg->type == TYPE_WRITE) {
         if (msg->length != 8u || msg->addr > drv->memory_size ||
@@ -194,7 +200,7 @@ static int serve_axi_mem(Q1_Driver drv, const RpcMsg* msg) {
             return 0;
         for (int b = 0; b < 8; b++) {
             if (msg->flags & (1u << b))
-                drv->memory[msg->addr + (uint32_t)b] = msg->payload[b];
+                drv->dev_memory[msg->addr + (uint32_t)b] = msg->payload[b];
         }
         return 1;
     }
@@ -206,7 +212,7 @@ static int serve_axi_mem(Q1_Driver drv, const RpcMsg* msg) {
             drv->memory_size - msg->addr < bytes)
             return 0;
         return send_msg(drv->fd, TYPE_READ_BURST_RSP, 0, msg->seq, msg->addr,
-                        drv->memory + msg->addr, bytes);
+                        drv->dev_memory + msg->addr, bytes);
     }
     return 0;
 }
@@ -313,6 +319,13 @@ static const char* get_env_either(const char* primary, const char* fallback) {
     return (v && *v) ? v : NULL;
 }
 
+static int parse_check_coherency(void) {
+    const char* text = getenv("Q1_REMOTE_CHECK_COHERENCY");
+    if (!text || !*text)
+        return 1;
+    return strcmp(text, "0") != 0;
+}
+
 static size_t parse_mem_bytes(void) {
     const char* text = get_env_either("Q1_REMOTE_MEM_BYTES", "BNN_REMOTE_MEM_BYTES");
     if (!text)
@@ -395,13 +408,17 @@ Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
         close(fd);
         return Q1_ENOMEM;
     }
-    drv->fd          = fd;
-    drv->memory_size = parse_mem_bytes();
-    drv->memory      = calloc(1, drv->memory_size);
-    drv->free_list   = malloc(sizeof *drv->free_list);
-    if (!drv->memory || !drv->free_list) {
+    drv->fd              = fd;
+    drv->memory_size     = parse_mem_bytes();
+    drv->check_coherency = parse_check_coherency();
+    drv->cpu_memory      = calloc(1, drv->memory_size);
+    drv->dev_memory      = drv->check_coherency ? calloc(1, drv->memory_size) : drv->cpu_memory;
+    drv->free_list       = malloc(sizeof *drv->free_list);
+    if (!drv->cpu_memory || !drv->dev_memory || !drv->free_list) {
         close(fd);
-        free(drv->memory);
+        if (drv->check_coherency)
+            free(drv->dev_memory);
+        free(drv->cpu_memory);
         free(drv->free_list);
         free(drv);
         return Q1_ENOMEM;
@@ -417,7 +434,9 @@ Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
         !mmio_write32(drv, REG_DATA_BASE_LO, 0u) ||
         !mmio_write32(drv, REG_DATA_BASE_HI, 0u)) {
         close(fd);
-        free(drv->memory);
+        if (drv->check_coherency)
+            free(drv->dev_memory);
+        free(drv->cpu_memory);
         free(drv->free_list);
         free(drv);
         return Q1_EIO;
@@ -460,7 +479,9 @@ Q1_Status Q1_DrvClose(Q1_Driver drv) {
         free(drv->free_list);
         drv->free_list = next;
     }
-    free(drv->memory);
+    if (drv->check_coherency)
+        free(drv->dev_memory);
+    free(drv->cpu_memory);
     free(drv);
     return status;
 }
@@ -482,10 +503,11 @@ Q1_Status Q1_DrvMemAlloc(Q1_Driver drv, size_t bytes, Q1_DrvMem* out_mem) {
     if (!out_mem)
         return Q1_EINVAL;
     *out_mem = NULL;
-    if (!drv || bytes == 0 || bytes > UINT32_MAX - REMOTE_DMA_ALIGN)
+    if (!drv || bytes == 0 || bytes > UINT32_MAX - REMOTE_CACHE_LINE)
         return Q1_EINVAL;
 
-    size_t aligned = Q1_ALIGN_UP(bytes, REMOTE_DMA_ALIGN);
+    /* 按 64B Cache Line 粒度分配与对齐，彻底杜绝独立缓冲区之间的伪共享 */
+    size_t aligned = Q1_ALIGN_UP(bytes, REMOTE_CACHE_LINE);
     size_t offset = 0;
     if (!pool_alloc(drv, aligned, &offset))
         return Q1_ENOMEM;
@@ -494,6 +516,10 @@ Q1_Status Q1_DrvMemAlloc(Q1_Driver drv, size_t bytes, Q1_DrvMem* out_mem) {
     if (!mem) {
         pool_free(drv, offset, aligned);
         return Q1_ENOMEM;
+    }
+    if (drv->check_coherency) {
+        memset(drv->cpu_memory + offset, REMOTE_POISON_CPU, aligned);
+        memset(drv->dev_memory + offset, REMOTE_POISON_DEV, aligned);
     }
     mem->owner       = drv;
     mem->offset      = offset;
@@ -513,7 +539,7 @@ void Q1_DrvMemFree(Q1_DrvMem mem) {
 }
 
 void* Q1_DrvMemPtr(Q1_DrvMem mem) {
-    return mem ? (mem->owner->memory + mem->offset) : NULL;
+    return mem ? (mem->owner->cpu_memory + mem->offset) : NULL;
 }
 
 q1_phy_addr_t Q1_DrvMemPhyAddr(Q1_DrvMem mem) {
@@ -525,10 +551,30 @@ size_t Q1_DrvMemSize(Q1_DrvMem mem) {
 }
 
 Q1_Status Q1_DrvMemSync(Q1_DrvMem mem, size_t offset, size_t bytes, Q1_SyncDir dir) {
-    (void)dir;
     if (!mem || offset > mem->req_bytes || bytes > mem->req_bytes - offset)
         return Q1_EINVAL;
-    return Q1_OK;
+    Q1_Driver drv = mem->owner;
+    if (!drv->check_coherency || bytes == 0)
+        return Q1_OK;
+
+    size_t start = mem->offset + offset;
+    size_t end   = start + bytes;
+    if (dir == Q1_SYNC_TO_DEVICE) {
+        /* 精确拷贝请求字节数，暴露上层同步长度不足的 Bug */
+        memcpy(drv->dev_memory + start, drv->cpu_memory + start, bytes);
+        return Q1_OK;
+    }
+    if (dir == Q1_SYNC_FROM_DEVICE) {
+        /* 按 64B Cache Line 边界扩展拷贝，模拟真实 Invalidate 并捕获伪共享 */
+        size_t line_start = start & ~(size_t)(REMOTE_CACHE_LINE - 1u);
+        size_t line_end   = Q1_ALIGN_UP(end, REMOTE_CACHE_LINE);
+        size_t block_end  = mem->offset + mem->alloc_bytes;
+        if (line_end > block_end)
+            line_end = block_end;
+        memcpy(drv->cpu_memory + line_start, drv->dev_memory + line_start, line_end - line_start);
+        return Q1_OK;
+    }
+    return Q1_EINVAL;
 }
 
 Q1_Status Q1_DrvSubmit(Q1_Driver drv,
@@ -552,7 +598,7 @@ Q1_Status Q1_DrvSubmit(Q1_Driver drv,
     if (out_cycles && !mmio_write32(drv, REG_CYCLE_CNT, 0u))
         return Q1_EIO;
 
-    const uint8_t* p = drv->memory + insn_mem->offset + byte_offset;
+    const uint8_t* p = drv->dev_memory + insn_mem->offset + byte_offset;
     for (uint32_t i = 0; i < insn_count; i++) {
         uint32_t lo = get_u32(p + (size_t)i * 8u);
         uint32_t hi = get_u32(p + (size_t)i * 8u + 4u);

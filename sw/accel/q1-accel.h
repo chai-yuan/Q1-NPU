@@ -78,7 +78,7 @@ static inline size_t Q1_DefaultStride(uint32_t cols, Q1_DType dt) {
 
 /*
  * 静态分组缩放 1-bit 权重块格式。
- * 直接对接 GGUF 等磁盘原始块流（如 mmap 首地址），由后端一次性完成硬件 Tile 排布。
+ * 直接对接 GGUF 等磁盘原始块流（如流式读入的临时缓冲），由后端一次性完成硬件 Tile 排布。
  */
 typedef enum {
     /*

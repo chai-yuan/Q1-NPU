@@ -57,7 +57,6 @@ typedef struct {
 struct q1_qwen3 {
     Q1_Device dev;
     Q1_Caps caps;
-    Q1_Gguf* gguf; /* 保持映射以支持 token_embd.weight 按行零拷贝查表 */
     Q1_Bpe* bpe;
 
     Q1_Qwen3Config cfg;
@@ -71,7 +70,7 @@ struct q1_qwen3 {
     int32_t rope_corr1;
     int rope_yarn;
 
-    const uint8_t* emb_q1_0; /* 直接指向 mmap 内的 token_embd.weight [V][C/128 * 18B] */
+    uint8_t* emb_q1_0; /* 常驻内存的 token_embd.weight [V][C/128 * 18B]，加载完即关闭 GGUF */
     float* final_norm;
     Q1_Weight lm_head;
     Q1_Cmd cmd_lm_head;
@@ -356,7 +355,24 @@ static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
 
 /* ---------------- 模型加载与预编译 ---------------- */
 
-static Q1_Status load_q1_weight(Q1_Qwen3* m, Q1_Weight* out_w,
+typedef struct {
+    void* data;
+    size_t cap;
+} ScratchBuf;
+
+static Q1_Status scratch_ensure(ScratchBuf* s, size_t need) {
+    if (need <= s->cap)
+        return Q1_OK;
+    void* next = realloc(s->data, need);
+    if (!next)
+        return Q1_ENOMEM;
+    s->data = next;
+    s->cap  = need;
+    return Q1_OK;
+}
+
+static Q1_Status load_q1_weight(Q1_Qwen3* m, const Q1_Gguf* gguf, ScratchBuf* scratch,
+                                Q1_Weight* out_w,
                                 uint32_t in_features, uint32_t out_features,
                                 const char* fmt, ...) {
     char name[128];
@@ -365,21 +381,29 @@ static Q1_Status load_q1_weight(Q1_Qwen3* m, Q1_Weight* out_w,
     vsnprintf(name, sizeof name, fmt, ap);
     va_end(ap);
 
-    const Q1_GgufTensor* t = Q1_GgufFindTensor(m->gguf, name);
+    const Q1_GgufTensor* t = Q1_GgufFindTensor(gguf, name);
     if (!t || t->type != Q1_GGUF_TYPE_Q1_0 || t->rank != 2 ||
         t->dims[0] != in_features || t->dims[1] != out_features) {
         return set_err(Q1_EINVAL, "missing or invalid Q1_0 tensor '%s' (expected %u->%u)",
                        name, in_features, out_features);
     }
 
+    Q1_Status st = scratch_ensure(scratch, t->bytes);
+    if (st != Q1_OK)
+        return set_err(st, "out of memory reading tensor '%s' (%zu bytes)", name, t->bytes);
+
+    st = Q1_GgufReadTensor(gguf, t, scratch->data, scratch->cap);
+    if (st != Q1_OK)
+        return set_err(st, "Q1_GgufReadTensor('%s'): %s", name, Q1_StatusString(st));
+
     Q1_WeightDesc desc = {
         .format       = Q1_WEIGHT_Q1_0_G128,
         .out_features = out_features,
         .in_features  = in_features,
-        .data         = t->data,
+        .data         = scratch->data,
         .bytes        = t->bytes
     };
-    Q1_Status st = Q1_WeightCreate(m->dev, &desc, out_w);
+    st = Q1_WeightCreate(m->dev, &desc, out_w);
     if (st != Q1_OK)
         return set_err(st, "Q1_WeightCreate('%s'): %s", name, Q1_StatusString(st));
     return Q1_OK;
@@ -489,10 +513,13 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     m->dev          = device;
     m->enable_stats = effective_opts.enable_stats;
 
+    Q1_Gguf* gguf = NULL;
+    ScratchBuf scratch = { NULL, 0 };
+
     Q1_Status st = Q1_DeviceGetCaps(device, &m->caps);
     if (st != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return set_err(st, "Q1_DeviceGetCaps: %s", Q1_StatusString(st));
+        set_err(st, "Q1_DeviceGetCaps: %s", Q1_StatusString(st));
+        goto fail;
     }
 
     Q1_DType dt = effective_opts.compute_dtype;
@@ -500,48 +527,47 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
         !(m->caps.in_dtypes & Q1_DTYPE_BIT(dt)) ||
         !(m->caps.out_dtypes & Q1_DTYPE_BIT(dt)) ||
         !(m->caps.weight_formats & Q1_WEIGHT_FMT_BIT(Q1_WEIGHT_Q1_0_G128))) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_ENOTSUP, "device does not support requested compute dtype or Q1_0_G128");
+        st = set_err(Q1_ENOTSUP, "device does not support requested compute dtype or Q1_0_G128");
+        goto fail;
     }
     m->cfg.compute_dtype = dt;
 
-    st = Q1_GgufOpen(gguf_path, &m->gguf);
+    st = Q1_GgufOpen(gguf_path, &gguf);
     if (st != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return set_err(st, "failed to open GGUF '%s'", gguf_path);
+        set_err(st, "failed to open GGUF '%s'", gguf_path);
+        goto fail;
     }
 
     const char* arch = NULL;
-    if (Q1_GgufGetStr(m->gguf, "general.architecture", &arch) != Q1_OK ||
+    if (Q1_GgufGetStr(gguf, "general.architecture", &arch) != Q1_OK ||
         strcmp(arch, "qwen3") != 0) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_ENOTSUP, "expected general.architecture=='qwen3', got '%s'",
-                       arch ? arch : "(missing)");
+        st = set_err(Q1_ENOTSUP, "expected general.architecture=='qwen3', got '%s'",
+                     arch ? arch : "(missing)");
+        goto fail;
     }
 
     uint32_t val_len = 0;
-    if (Q1_GgufGetU32(m->gguf, "qwen3.block_count", &m->cfg.n_layers) != Q1_OK ||
-        Q1_GgufGetU32(m->gguf, "qwen3.embedding_length", &m->cfg.hidden_size) != Q1_OK ||
-        Q1_GgufGetU32(m->gguf, "qwen3.feed_forward_length", &m->cfg.ffn_size) != Q1_OK ||
-        Q1_GgufGetU32(m->gguf, "qwen3.attention.head_count", &m->cfg.n_heads) != Q1_OK ||
-        Q1_GgufGetU32(m->gguf, "qwen3.attention.head_count_kv", &m->cfg.n_kv_heads) != Q1_OK ||
-        Q1_GgufGetU32(m->gguf, "qwen3.attention.key_length", &m->cfg.head_dim) != Q1_OK ||
-        Q1_GgufGetU32(m->gguf, "qwen3.attention.value_length", &val_len) != Q1_OK ||
-        Q1_GgufGetU32(m->gguf, "qwen3.context_length", &m->cfg.train_ctx_len) != Q1_OK ||
-        Q1_GgufGetF32(m->gguf, "qwen3.attention.layer_norm_rms_epsilon", &m->eps) != Q1_OK ||
-        Q1_GgufGetF32(m->gguf, "qwen3.rope.freq_base", &m->rope_base) != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_EINVAL, "missing required Qwen3 GGUF metadata keys");
+    if (Q1_GgufGetU32(gguf, "qwen3.block_count", &m->cfg.n_layers) != Q1_OK ||
+        Q1_GgufGetU32(gguf, "qwen3.embedding_length", &m->cfg.hidden_size) != Q1_OK ||
+        Q1_GgufGetU32(gguf, "qwen3.feed_forward_length", &m->cfg.ffn_size) != Q1_OK ||
+        Q1_GgufGetU32(gguf, "qwen3.attention.head_count", &m->cfg.n_heads) != Q1_OK ||
+        Q1_GgufGetU32(gguf, "qwen3.attention.head_count_kv", &m->cfg.n_kv_heads) != Q1_OK ||
+        Q1_GgufGetU32(gguf, "qwen3.attention.key_length", &m->cfg.head_dim) != Q1_OK ||
+        Q1_GgufGetU32(gguf, "qwen3.attention.value_length", &val_len) != Q1_OK ||
+        Q1_GgufGetU32(gguf, "qwen3.context_length", &m->cfg.train_ctx_len) != Q1_OK ||
+        Q1_GgufGetF32(gguf, "qwen3.attention.layer_norm_rms_epsilon", &m->eps) != Q1_OK ||
+        Q1_GgufGetF32(gguf, "qwen3.rope.freq_base", &m->rope_base) != Q1_OK) {
+        st = set_err(Q1_EINVAL, "missing required Qwen3 GGUF metadata keys");
+        goto fail;
     }
 
-    const Q1_GgufTensor* emb = Q1_GgufFindTensor(m->gguf, "token_embd.weight");
+    const Q1_GgufTensor* emb = Q1_GgufFindTensor(gguf, "token_embd.weight");
     if (!emb || emb->type != Q1_GGUF_TYPE_Q1_0 || emb->rank != 2 ||
         emb->dims[0] != m->cfg.hidden_size || emb->dims[1] == 0 || emb->dims[1] > QWEN3_MAX_VOCAB) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_EINVAL, "missing or invalid token_embd.weight");
+        st = set_err(Q1_EINVAL, "missing or invalid token_embd.weight");
+        goto fail;
     }
     m->cfg.vocab_size = (uint32_t)emb->dims[1];
-    m->emb_q1_0       = (const uint8_t*)emb->data;
 
     if (m->cfg.n_layers == 0 || m->cfg.n_layers > QWEN3_MAX_LAYERS ||
         m->cfg.n_heads == 0 || m->cfg.n_heads > QWEN3_MAX_HEADS ||
@@ -552,18 +578,18 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
         (m->cfg.hidden_size % QWEN3_GROUP) != 0 ||
         (m->cfg.ffn_size % QWEN3_GROUP) != 0 ||
         m->eps <= 0.0f || m->rope_base <= 0.0f) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_EINVAL, "unsupported or inconsistent Qwen3 dimensions");
+        st = set_err(Q1_EINVAL, "unsupported or inconsistent Qwen3 dimensions");
+        goto fail;
     }
     m->kv_dim = m->cfg.n_kv_heads * m->cfg.head_dim;
     if ((m->kv_dim % QWEN3_GROUP) != 0) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_EINVAL, "Qwen3 kv_dim (%u) is not aligned to 128", m->kv_dim);
+        st = set_err(Q1_EINVAL, "Qwen3 kv_dim (%u) is not aligned to 128", m->kv_dim);
+        goto fail;
     }
 
     /* 解析可选 YaRN / 线性 RoPE 缩放参数 */
     float rope_factor = 1.0f;
-    (void)Q1_GgufGetF32(m->gguf, "qwen3.rope.scaling.factor", &rope_factor);
+    (void)Q1_GgufGetF32(gguf, "qwen3.rope.scaling.factor", &rope_factor);
     if (rope_factor <= 0.0f)
         rope_factor = 1.0f;
     m->rope_freq_scale = 1.0f / rope_factor;
@@ -572,10 +598,10 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     m->rope_corr1      = (int32_t)m->cfg.head_dim - 1;
 
     const char* rope_type = NULL;
-    if (Q1_GgufGetStr(m->gguf, "qwen3.rope.scaling.type", &rope_type) == Q1_OK &&
+    if (Q1_GgufGetStr(gguf, "qwen3.rope.scaling.type", &rope_type) == Q1_OK &&
         strcmp(rope_type, "yarn") == 0) {
         uint32_t orig_ctx = m->cfg.train_ctx_len;
-        (void)Q1_GgufGetU32(m->gguf, "qwen3.rope.scaling.original_context_length", &orig_ctx);
+        (void)Q1_GgufGetU32(gguf, "qwen3.rope.scaling.original_context_length", &orig_ctx);
         if (orig_ctx > 0) {
             m->rope_yarn = 1;
             double hd = (double)m->cfg.head_dim;
@@ -593,9 +619,9 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     if (seq_len == 0)
         seq_len = m->cfg.train_ctx_len < 1024u ? m->cfg.train_ctx_len : 1024u;
     if (seq_len > m->cfg.train_ctx_len) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_EINVAL, "max_seq_len (%u) exceeds model train_ctx_len (%u)",
-                       seq_len, m->cfg.train_ctx_len);
+        st = set_err(Q1_EINVAL, "max_seq_len (%u) exceeds model train_ctx_len (%u)",
+                     seq_len, m->cfg.train_ctx_len);
+        goto fail;
     }
     m->cfg.max_seq_len = seq_len;
 
@@ -607,56 +633,82 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     m->cfg.max_batch_len = batch_len;
 
     /* 构建分词器 */
-    st = Q1_BpeCreate(m->gguf, &m->bpe);
+    st = Q1_BpeCreate(gguf, &m->bpe);
     if (st != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return set_err(st, "failed to initialize BPE tokenizer");
+        set_err(st, "failed to initialize BPE tokenizer");
+        goto fail;
     }
 
-    /* 加载 Norm 权重与各层 Q1_0 权重 */
-    st = Q1_GgufReadF32Tensor(m->gguf, &m->final_norm, m->cfg.hidden_size, "output_norm.weight");
+    /* 加载 Norm 权重、词表 Embedding 与 lm_head（共享 token_embd.weight，仅读盘一次） */
+    st = Q1_GgufReadF32Tensor(gguf, &m->final_norm, m->cfg.hidden_size, "output_norm.weight");
     if (st != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return set_err(st, "failed to read output_norm.weight");
+        set_err(st, "failed to read output_norm.weight");
+        goto fail;
     }
 
-    st = load_q1_weight(m, &m->lm_head, m->cfg.hidden_size, m->cfg.vocab_size, "token_embd.weight");
+    m->emb_q1_0 = malloc(emb->bytes);
+    if (!m->emb_q1_0) {
+        st = set_err(Q1_ENOMEM, "out of memory for token_embd.weight (%zu bytes)", emb->bytes);
+        goto fail;
+    }
+    st = Q1_GgufReadTensor(gguf, emb, m->emb_q1_0, emb->bytes);
     if (st != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return st;
+        set_err(st, "Q1_GgufReadTensor('token_embd.weight'): %s", Q1_StatusString(st));
+        goto fail;
+    }
+
+    {
+        Q1_WeightDesc lm_desc = {
+            .format       = Q1_WEIGHT_Q1_0_G128,
+            .out_features = m->cfg.vocab_size,
+            .in_features  = m->cfg.hidden_size,
+            .data         = m->emb_q1_0,
+            .bytes        = emb->bytes
+        };
+        st = Q1_WeightCreate(m->dev, &lm_desc, &m->lm_head);
+        if (st != Q1_OK) {
+            set_err(st, "Q1_WeightCreate('token_embd.weight'): %s", Q1_StatusString(st));
+            goto fail;
+        }
     }
 
     m->layers = calloc(m->cfg.n_layers, sizeof *m->layers);
     if (!m->layers) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_ENOMEM, "out of memory for layers");
+        st = set_err(Q1_ENOMEM, "out of memory for layers");
+        goto fail;
     }
 
     for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
         Qwen3Layer* blk = &m->layers[l];
-        if (Q1_GgufReadF32Tensor(m->gguf, &blk->attn_norm, m->cfg.hidden_size,
+        if (Q1_GgufReadF32Tensor(gguf, &blk->attn_norm, m->cfg.hidden_size,
                                  "blk.%u.attn_norm.weight", l) != Q1_OK ||
-            Q1_GgufReadF32Tensor(m->gguf, &blk->ffn_norm, m->cfg.hidden_size,
+            Q1_GgufReadF32Tensor(gguf, &blk->ffn_norm, m->cfg.hidden_size,
                                  "blk.%u.ffn_norm.weight", l) != Q1_OK ||
-            Q1_GgufReadF32Tensor(m->gguf, &blk->q_norm, m->cfg.head_dim,
+            Q1_GgufReadF32Tensor(gguf, &blk->q_norm, m->cfg.head_dim,
                                  "blk.%u.attn_q_norm.weight", l) != Q1_OK ||
-            Q1_GgufReadF32Tensor(m->gguf, &blk->k_norm, m->cfg.head_dim,
+            Q1_GgufReadF32Tensor(gguf, &blk->k_norm, m->cfg.head_dim,
                                  "blk.%u.attn_k_norm.weight", l) != Q1_OK) {
-            Q1_Qwen3Close(m);
-            return set_err(Q1_EINVAL, "failed to load norm weights for layer %u", l);
+            st = set_err(Q1_EINVAL, "failed to load norm weights for layer %u", l);
+            goto fail;
         }
 
-        if (load_q1_weight(m, &blk->wq,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_q.weight", l) != Q1_OK ||
-            load_q1_weight(m, &blk->wk,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_k.weight", l) != Q1_OK ||
-            load_q1_weight(m, &blk->wv,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_v.weight", l) != Q1_OK ||
-            load_q1_weight(m, &blk->wo,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_output.weight", l) != Q1_OK ||
-            load_q1_weight(m, &blk->w_gate, m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_gate.weight", l) != Q1_OK ||
-            load_q1_weight(m, &blk->w_up,   m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_up.weight", l) != Q1_OK ||
-            load_q1_weight(m, &blk->w_down, m->cfg.ffn_size,    m->cfg.hidden_size, "blk.%u.ffn_down.weight", l) != Q1_OK) {
-            Q1_Qwen3Close(m);
-            return Q1_EINVAL;
+        if ((st = load_q1_weight(m, gguf, &scratch, &blk->wq,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_q.weight", l)) != Q1_OK ||
+            (st = load_q1_weight(m, gguf, &scratch, &blk->wk,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_k.weight", l)) != Q1_OK ||
+            (st = load_q1_weight(m, gguf, &scratch, &blk->wv,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_v.weight", l)) != Q1_OK ||
+            (st = load_q1_weight(m, gguf, &scratch, &blk->wo,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_output.weight", l)) != Q1_OK ||
+            (st = load_q1_weight(m, gguf, &scratch, &blk->w_gate, m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_gate.weight", l)) != Q1_OK ||
+            (st = load_q1_weight(m, gguf, &scratch, &blk->w_up,   m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_up.weight", l)) != Q1_OK ||
+            (st = load_q1_weight(m, gguf, &scratch, &blk->w_down, m->cfg.ffn_size,    m->cfg.hidden_size, "blk.%u.ffn_down.weight", l)) != Q1_OK) {
+            goto fail;
         }
     }
+
+    /* 所有张量已完成重排与常驻装载，立刻释放临时读缓冲并关闭 GGUF 文件。 */
+    free(scratch.data);
+    scratch.data = NULL;
+    scratch.cap  = 0;
+    Q1_GgufClose(gguf);
+    gguf = NULL;
 
     /* 规划并分配单一零拷贝设备激活工作区（Arena） */
     uint32_t align = m->caps.align_bytes ? m->caps.align_bytes : Q1_ALIGN;
@@ -679,8 +731,8 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
 
     st = Q1_BufferAlloc(device, ws_bytes, &m->ws);
     if (st != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return set_err(st, "Q1_BufferAlloc(workspace %zu bytes): %s", ws_bytes, Q1_StatusString(st));
+        set_err(st, "Q1_BufferAlloc(workspace %zu bytes): %s", ws_bytes, Q1_StatusString(st));
+        goto fail;
     }
 
     /* 分配 BF16 KV Cache 与 RoPE 表 */
@@ -689,22 +741,26 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     m->v_cache     = calloc(kv_elems, sizeof(uint16_t));
     m->attn_scores = malloc((size_t)seq_len * sizeof(float));
     if (!m->k_cache || !m->v_cache || !m->attn_scores) {
-        Q1_Qwen3Close(m);
-        return set_err(Q1_ENOMEM, "out of memory for KV cache");
+        st = set_err(Q1_ENOMEM, "out of memory for KV cache");
+        goto fail;
     }
 
     st = init_rope_tables(m);
     if (st == Q1_OK)
         st = compile_decode_cmds(m);
-    if (st != Q1_OK) {
-        Q1_Qwen3Close(m);
-        return st;
-    }
+    if (st != Q1_OK)
+        goto fail;
 
     Q1_DeviceResetPerf(device);
     m->stats.load_ns = now_ns() - t_start;
     *out_model = m;
     return Q1_OK;
+
+fail:
+    free(scratch.data);
+    Q1_GgufClose(gguf);
+    Q1_Qwen3Close(m);
+    return st;
 }
 
 void Q1_Qwen3Close(Q1_Qwen3* m) {
@@ -733,6 +789,7 @@ void Q1_Qwen3Close(Q1_Qwen3* m) {
     Q1_CmdDestroy(m->cmd_lm_head);
     Q1_WeightDestroy(m->lm_head);
     Q1_BufferFree(m->ws);
+    free(m->emb_q1_0);
     free(m->final_norm);
     free(m->k_cache);
     free(m->v_cache);
@@ -742,7 +799,6 @@ void Q1_Qwen3Close(Q1_Qwen3* m) {
     free(m->sample_logits);
     free(m->sample_idx);
     Q1_BpeDestroy(m->bpe);
-    Q1_GgufClose(m->gguf);
     free(m);
 }
 

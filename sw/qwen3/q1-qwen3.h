@@ -6,7 +6,7 @@
  *
  * 设计目标：
  * 1. 抛弃沉重的通用“多任务引擎框架/注册表”，针对 Qwen3 直白实现最优数据流：
- *    - 静态权重从 mmap GGUF 直接送入 Q1_WeightCreate（零拆装、零中间拷贝）；
+ *    - 静态权重从 GGUF 流式读入后一次性送入 Q1_WeightCreate 完成重排常驻，加载完即关闭文件；
  *    - Token Embedding 直接按行查表反量化（无需在主机堆上常驻数百 MB 解包副本）；
  *    - 全部层间激活驻留在单一零拷贝 Q1_Buffer 工作区（CPU 算子原地读写，NPU 原地 DMA）；
  *    - Decode 阶段预编译每层的 QKV 与 SwiGLU-FFN 命令流（Q1_Cmd），推理热路径零指令拼装开销；

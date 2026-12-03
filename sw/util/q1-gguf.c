@@ -3,15 +3,17 @@
 #include "q1-gguf.h"
 #include "../accel/q1-accel-internal.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#define GGUF_READ_BUF_BYTES 65536u
 
 enum {
     GGUF_VAL_U8     = 0,
@@ -50,6 +52,7 @@ typedef struct {
         struct {
             Q1_GgufStr* items;
             size_t count;
+            char* arena;
         } str_arr;
         struct {
             uint32_t* items;
@@ -59,9 +62,9 @@ typedef struct {
 } KvEntry;
 
 struct q1_gguf {
-    uint8_t* mapping;
-    size_t mapping_bytes;
-    size_t data_offset;
+    int fd;
+    uint64_t file_size;
+    uint64_t data_offset;
 
     KvEntry* kvs;
     size_t kv_count;
@@ -70,156 +73,355 @@ struct q1_gguf {
     size_t tensor_count;
 };
 
-typedef struct {
-    const uint8_t* p;
-    const uint8_t* end;
-    int ok;
-} Cursor;
+/* ---------------- 头部顺序缓冲流读取器（仅在 Q1_GgufOpen 期间使用） ---------------- */
 
-static uint8_t cur_u8(Cursor* c) {
-    if (!c->ok || c->p >= c->end) {
-        c->ok = 0;
+typedef struct {
+    int fd;
+    uint64_t file_size;
+    uint64_t pos;       /* 当前逻辑文件偏移 */
+    uint8_t* buf;
+    size_t buf_cap;
+    size_t buf_pos;
+    size_t buf_len;
+    Q1_Status err;
+} StreamReader;
+
+static int sr_init(StreamReader* sr, int fd, uint64_t file_size) {
+    memset(sr, 0, sizeof *sr);
+    sr->fd        = fd;
+    sr->file_size = file_size;
+    sr->buf_cap   = GGUF_READ_BUF_BYTES;
+    sr->buf       = malloc(sr->buf_cap);
+    if (!sr->buf) {
+        sr->err = Q1_ENOMEM;
         return 0;
     }
-    return *c->p++;
+    sr->err = Q1_OK;
+    return 1;
 }
 
-static uint16_t cur_u16(Cursor* c) {
-    uint16_t lo = cur_u8(c);
-    return (uint16_t)(lo | ((uint16_t)cur_u8(c) << 8));
+static void sr_destroy(StreamReader* sr) {
+    free(sr->buf);
+    sr->buf = NULL;
 }
 
-static uint32_t cur_u32(Cursor* c) {
-    uint32_t lo = cur_u16(c);
-    return lo | ((uint32_t)cur_u16(c) << 16);
+static int sr_refill(StreamReader* sr) {
+    if (sr->err != Q1_OK)
+        return 0;
+    sr->buf_pos = 0;
+    sr->buf_len = 0;
+    for (;;) {
+        ssize_t n = read(sr->fd, sr->buf, sr->buf_cap);
+        if (n > 0) {
+            sr->buf_len = (size_t)n;
+            return 1;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        sr->err = (n == 0) ? Q1_EINVAL : Q1_EIO;
+        return 0;
+    }
 }
 
-static uint64_t cur_u64(Cursor* c) {
-    uint64_t lo = cur_u32(c);
-    return lo | ((uint64_t)cur_u32(c) << 32);
+static int sr_read_exact(StreamReader* sr, void* dst, size_t n) {
+    if (sr->err != Q1_OK)
+        return 0;
+    if ((uint64_t)n > sr->file_size - sr->pos) {
+        sr->err = Q1_EINVAL;
+        return 0;
+    }
+    uint8_t* out = (uint8_t*)dst;
+    size_t rem = n;
+    while (rem > 0) {
+        size_t avail = sr->buf_len - sr->buf_pos;
+        if (avail > 0) {
+            size_t take = avail < rem ? avail : rem;
+            memcpy(out, sr->buf + sr->buf_pos, take);
+            sr->buf_pos += take;
+            sr->pos     += take;
+            out         += take;
+            rem         -= take;
+            continue;
+        }
+        /* 大块读取直接从 fd 读入目标，避免多拷贝一次缓冲。 */
+        if (rem >= sr->buf_cap) {
+            ssize_t r = read(sr->fd, out, rem);
+            if (r > 0) {
+                sr->pos += (uint64_t)r;
+                out     += (size_t)r;
+                rem     -= (size_t)r;
+                continue;
+            }
+            if (r < 0 && errno == EINTR)
+                continue;
+            sr->err = (r == 0) ? Q1_EINVAL : Q1_EIO;
+            return 0;
+        }
+        if (!sr_refill(sr))
+            return 0;
+    }
+    return 1;
 }
 
-static float cur_f32(Cursor* c) {
-    uint32_t bits = cur_u32(c);
+static int sr_skip(StreamReader* sr, uint64_t n) {
+    if (sr->err != Q1_OK)
+        return 0;
+    if (n > sr->file_size - sr->pos) {
+        sr->err = Q1_EINVAL;
+        return 0;
+    }
+    size_t avail = sr->buf_len - sr->buf_pos;
+    if (n <= avail) {
+        sr->buf_pos += (size_t)n;
+        sr->pos     += n;
+        return 1;
+    }
+    uint64_t target = sr->pos + n;
+    if (lseek(sr->fd, (off_t)target, SEEK_SET) < 0) {
+        sr->err = Q1_EIO;
+        return 0;
+    }
+    sr->pos     = target;
+    sr->buf_pos = 0;
+    sr->buf_len = 0;
+    return 1;
+}
+
+static uint8_t sr_u8(StreamReader* sr) {
+    if (sr->err != Q1_OK)
+        return 0;
+    if (sr->buf_pos == sr->buf_len) {
+        if (!sr_refill(sr))
+            return 0;
+    }
+    sr->pos++;
+    return sr->buf[sr->buf_pos++];
+}
+
+static uint16_t sr_u16(StreamReader* sr) {
+    uint8_t b[2];
+    if (!sr_read_exact(sr, b, sizeof b))
+        return 0;
+    return (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+}
+
+static uint32_t sr_u32(StreamReader* sr) {
+    uint8_t b[4];
+    if (!sr_read_exact(sr, b, sizeof b))
+        return 0;
+    return (uint32_t)b[0] |
+           ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) |
+           ((uint32_t)b[3] << 24);
+}
+
+static uint64_t sr_u64(StreamReader* sr) {
+    uint8_t b[8];
+    if (!sr_read_exact(sr, b, sizeof b))
+        return 0;
+    return (uint64_t)b[0] |
+           ((uint64_t)b[1] << 8) |
+           ((uint64_t)b[2] << 16) |
+           ((uint64_t)b[3] << 24) |
+           ((uint64_t)b[4] << 32) |
+           ((uint64_t)b[5] << 40) |
+           ((uint64_t)b[6] << 48) |
+           ((uint64_t)b[7] << 56);
+}
+
+static float sr_f32(StreamReader* sr) {
+    uint32_t bits = sr_u32(sr);
     float v;
     memcpy(&v, &bits, sizeof v);
     return v;
 }
 
-static double cur_f64(Cursor* c) {
-    uint64_t bits = cur_u64(c);
+static double sr_f64(StreamReader* sr) {
+    uint64_t bits = sr_u64(sr);
     double v;
     memcpy(&v, &bits, sizeof v);
     return v;
 }
 
-static Q1_GgufStr cur_raw_str(Cursor* c) {
-    Q1_GgufStr s = { NULL, 0 };
-    uint64_t len = cur_u64(c);
-    if (!c->ok || len > UINT32_MAX || len > (uint64_t)(c->end - c->p)) {
-        c->ok = 0;
-        return s;
-    }
-    s.data = (const char*)c->p;
-    s.len  = (uint32_t)len;
-    c->p  += (size_t)len;
-    return s;
-}
-
-static char* dup_raw_str(const Q1_GgufStr* s) {
-    char* out = malloc((size_t)s->len + 1u);
-    if (!out)
+static char* sr_read_cstr(StreamReader* sr) {
+    uint64_t len = sr_u64(sr);
+    if (sr->err != Q1_OK)
         return NULL;
-    if (s->len)
-        memcpy(out, s->data, s->len);
-    out[s->len] = '\0';
+    if (len > UINT32_MAX || len > sr->file_size - sr->pos || len >= SIZE_MAX) {
+        sr->err = Q1_EINVAL;
+        return NULL;
+    }
+    char* out = malloc((size_t)len + 1u);
+    if (!out) {
+        sr->err = Q1_ENOMEM;
+        return NULL;
+    }
+    if (len > 0 && !sr_read_exact(sr, out, (size_t)len)) {
+        free(out);
+        return NULL;
+    }
+    out[len] = '\0';
     return out;
 }
 
-static int skip_val(Cursor* c, uint32_t type, unsigned depth) {
-    if (!c->ok || depth > 4u)
+static int skip_val(StreamReader* sr, uint32_t type, unsigned depth) {
+    if (sr->err != Q1_OK || depth > 4u)
         return 0;
     switch (type) {
     case GGUF_VAL_U8: case GGUF_VAL_I8: case GGUF_VAL_BOOL:
-        (void)cur_u8(c); return c->ok;
+        return sr_skip(sr, 1u);
     case GGUF_VAL_U16: case GGUF_VAL_I16:
-        (void)cur_u16(c); return c->ok;
+        return sr_skip(sr, 2u);
     case GGUF_VAL_U32: case GGUF_VAL_I32: case GGUF_VAL_F32:
-        (void)cur_u32(c); return c->ok;
+        return sr_skip(sr, 4u);
     case GGUF_VAL_U64: case GGUF_VAL_I64: case GGUF_VAL_F64:
-        (void)cur_u64(c); return c->ok;
-    case GGUF_VAL_STRING:
-        (void)cur_raw_str(c); return c->ok;
-    case GGUF_VAL_ARRAY: {
-        uint32_t elem = cur_u32(c);
-        uint64_t cnt  = cur_u64(c);
-        if (!c->ok)
+        return sr_skip(sr, 8u);
+    case GGUF_VAL_STRING: {
+        uint64_t len = sr_u64(sr);
+        if (sr->err != Q1_OK)
             return 0;
+        return sr_skip(sr, len);
+    }
+    case GGUF_VAL_ARRAY: {
+        uint32_t elem = sr_u32(sr);
+        uint64_t cnt  = sr_u64(sr);
+        if (sr->err != Q1_OK)
+            return 0;
+        uint64_t elem_bytes = 0;
+        switch (elem) {
+        case GGUF_VAL_U8: case GGUF_VAL_I8: case GGUF_VAL_BOOL: elem_bytes = 1u; break;
+        case GGUF_VAL_U16: case GGUF_VAL_I16:                   elem_bytes = 2u; break;
+        case GGUF_VAL_U32: case GGUF_VAL_I32: case GGUF_VAL_F32: elem_bytes = 4u; break;
+        case GGUF_VAL_U64: case GGUF_VAL_I64: case GGUF_VAL_F64: elem_bytes = 8u; break;
+        default: break;
+        }
+        if (elem_bytes != 0) {
+            if (cnt > UINT64_MAX / elem_bytes) {
+                sr->err = Q1_EINVAL;
+                return 0;
+            }
+            return sr_skip(sr, cnt * elem_bytes);
+        }
         for (uint64_t i = 0; i < cnt; i++) {
-            if (!skip_val(c, elem, depth + 1u))
+            if (!skip_val(sr, elem, depth + 1u))
                 return 0;
         }
         return 1;
     }
     default:
-        c->ok = 0;
+        sr->err = Q1_EINVAL;
         return 0;
     }
 }
 
-static Q1_Status parse_kv_entry(Cursor* c, KvEntry* kv) {
-    Q1_GgufStr kstr = cur_raw_str(c);
-    uint32_t type   = cur_u32(c);
-    if (!c->ok)
+static Q1_Status parse_kv_str_array(StreamReader* sr, uint64_t cnt, KvEntry* kv) {
+    if (cnt > SIZE_MAX / sizeof(Q1_GgufStr) || cnt > SIZE_MAX / sizeof(size_t))
         return Q1_EINVAL;
 
-    kv->key = dup_raw_str(&kstr);
-    if (!kv->key)
+    Q1_GgufStr* arr = cnt ? calloc((size_t)cnt, sizeof *arr) : NULL;
+    size_t* offs    = cnt ? malloc((size_t)cnt * sizeof *offs) : NULL;
+    if (cnt && (!arr || !offs)) {
+        free(arr);
+        free(offs);
         return Q1_ENOMEM;
+    }
+
+    char* arena = NULL;
+    size_t arena_len = 0;
+    size_t arena_cap = 0;
+
+    for (uint64_t i = 0; i < cnt; i++) {
+        uint64_t slen = sr_u64(sr);
+        if (sr->err != Q1_OK || slen > UINT32_MAX || slen > sr->file_size - sr->pos) {
+            Q1_Status st = sr->err != Q1_OK ? sr->err : Q1_EINVAL;
+            free(arena);
+            free(offs);
+            free(arr);
+            return st;
+        }
+        if (slen > SIZE_MAX - arena_len) {
+            free(arena);
+            free(offs);
+            free(arr);
+            return Q1_EINVAL;
+        }
+        size_t need = arena_len + (size_t)slen;
+        if (need > arena_cap) {
+            size_t new_cap = arena_cap ? arena_cap : 4096u;
+            while (new_cap < need) {
+                if (new_cap > SIZE_MAX / 2u) {
+                    new_cap = need;
+                    break;
+                }
+                new_cap *= 2u;
+            }
+            char* next = realloc(arena, new_cap);
+            if (!next) {
+                free(arena);
+                free(offs);
+                free(arr);
+                return Q1_ENOMEM;
+            }
+            arena     = next;
+            arena_cap = new_cap;
+        }
+        if (slen > 0 && !sr_read_exact(sr, arena + arena_len, (size_t)slen)) {
+            Q1_Status st = sr->err;
+            free(arena);
+            free(offs);
+            free(arr);
+            return st;
+        }
+        offs[i]    = arena_len;
+        arr[i].len = (uint32_t)slen;
+        arena_len  = need;
+    }
+
+    for (uint64_t i = 0; i < cnt; i++)
+        arr[i].data = arena ? (arena + offs[i]) : "";
+    free(offs);
+
+    kv->kind            = KV_KIND_STR_ARR;
+    kv->v.str_arr.items = arr;
+    kv->v.str_arr.count = (size_t)cnt;
+    kv->v.str_arr.arena = arena;
+    return Q1_OK;
+}
+
+static Q1_Status parse_kv_entry(StreamReader* sr, KvEntry* kv) {
+    kv->key = sr_read_cstr(sr);
+    if (!kv->key)
+        return sr->err != Q1_OK ? sr->err : Q1_ENOMEM;
+
+    uint32_t type = sr_u32(sr);
+    if (sr->err != Q1_OK)
+        return sr->err;
 
     switch (type) {
-    case GGUF_VAL_U8:   kv->kind = KV_KIND_UINT;  kv->v.u64 = cur_u8(c); break;
-    case GGUF_VAL_BOOL: kv->kind = KV_KIND_UINT;  kv->v.u64 = cur_u8(c) ? 1u : 0u; break;
-    case GGUF_VAL_U16:  kv->kind = KV_KIND_UINT;  kv->v.u64 = cur_u16(c); break;
-    case GGUF_VAL_U32:  kv->kind = KV_KIND_UINT;  kv->v.u64 = cur_u32(c); break;
-    case GGUF_VAL_U64:  kv->kind = KV_KIND_UINT;  kv->v.u64 = cur_u64(c); break;
-    case GGUF_VAL_I8:   kv->kind = KV_KIND_INT;   kv->v.i64 = (int8_t)cur_u8(c); break;
-    case GGUF_VAL_I16:  kv->kind = KV_KIND_INT;   kv->v.i64 = (int16_t)cur_u16(c); break;
-    case GGUF_VAL_I32:  kv->kind = KV_KIND_INT;   kv->v.i64 = (int32_t)cur_u32(c); break;
-    case GGUF_VAL_I64:  kv->kind = KV_KIND_INT;   kv->v.i64 = (int64_t)cur_u64(c); break;
-    case GGUF_VAL_F32:  kv->kind = KV_KIND_FLOAT; kv->v.f64 = (double)cur_f32(c); break;
-    case GGUF_VAL_F64:  kv->kind = KV_KIND_FLOAT; kv->v.f64 = cur_f64(c); break;
-    case GGUF_VAL_STRING: {
-        Q1_GgufStr s = cur_raw_str(c);
-        if (!c->ok)
-            return Q1_EINVAL;
+    case GGUF_VAL_U8:   kv->kind = KV_KIND_UINT;  kv->v.u64 = sr_u8(sr); break;
+    case GGUF_VAL_BOOL: kv->kind = KV_KIND_UINT;  kv->v.u64 = sr_u8(sr) ? 1u : 0u; break;
+    case GGUF_VAL_U16:  kv->kind = KV_KIND_UINT;  kv->v.u64 = sr_u16(sr); break;
+    case GGUF_VAL_U32:  kv->kind = KV_KIND_UINT;  kv->v.u64 = sr_u32(sr); break;
+    case GGUF_VAL_U64:  kv->kind = KV_KIND_UINT;  kv->v.u64 = sr_u64(sr); break;
+    case GGUF_VAL_I8:   kv->kind = KV_KIND_INT;   kv->v.i64 = (int8_t)sr_u8(sr); break;
+    case GGUF_VAL_I16:  kv->kind = KV_KIND_INT;   kv->v.i64 = (int16_t)sr_u16(sr); break;
+    case GGUF_VAL_I32:  kv->kind = KV_KIND_INT;   kv->v.i64 = (int32_t)sr_u32(sr); break;
+    case GGUF_VAL_I64:  kv->kind = KV_KIND_INT;   kv->v.i64 = (int64_t)sr_u64(sr); break;
+    case GGUF_VAL_F32:  kv->kind = KV_KIND_FLOAT; kv->v.f64 = (double)sr_f32(sr); break;
+    case GGUF_VAL_F64:  kv->kind = KV_KIND_FLOAT; kv->v.f64 = sr_f64(sr); break;
+    case GGUF_VAL_STRING:
         kv->kind   = KV_KIND_STR;
-        kv->v.cstr = dup_raw_str(&s);
+        kv->v.cstr = sr_read_cstr(sr);
         if (!kv->v.cstr)
-            return Q1_ENOMEM;
+            return sr->err != Q1_OK ? sr->err : Q1_ENOMEM;
         break;
-    }
     case GGUF_VAL_ARRAY: {
-        uint32_t elem = cur_u32(c);
-        uint64_t cnt  = cur_u64(c);
-        if (!c->ok)
-            return Q1_EINVAL;
+        uint32_t elem = sr_u32(sr);
+        uint64_t cnt  = sr_u64(sr);
+        if (sr->err != Q1_OK)
+            return sr->err;
         if (elem == GGUF_VAL_STRING) {
-            if (cnt > SIZE_MAX / sizeof(Q1_GgufStr))
-                return Q1_EINVAL;
-            Q1_GgufStr* arr = cnt ? calloc((size_t)cnt, sizeof *arr) : NULL;
-            if (cnt && !arr)
-                return Q1_ENOMEM;
-            for (uint64_t i = 0; i < cnt; i++) {
-                arr[i] = cur_raw_str(c);
-                if (!c->ok) {
-                    free(arr);
-                    return Q1_EINVAL;
-                }
-            }
-            kv->kind = KV_KIND_STR_ARR;
-            kv->v.str_arr.items = arr;
-            kv->v.str_arr.count = (size_t)cnt;
+            return parse_kv_str_array(sr, cnt, kv);
         } else if (elem == GGUF_VAL_U32 || elem == GGUF_VAL_I32) {
             if (cnt > SIZE_MAX / sizeof(uint32_t))
                 return Q1_EINVAL;
@@ -227,19 +429,32 @@ static Q1_Status parse_kv_entry(Cursor* c, KvEntry* kv) {
             if (cnt && !arr)
                 return Q1_ENOMEM;
             for (uint64_t i = 0; i < cnt; i++)
-                arr[i] = cur_u32(c);
-            if (!c->ok) {
+                arr[i] = sr_u32(sr);
+            if (sr->err != Q1_OK) {
                 free(arr);
-                return Q1_EINVAL;
+                return sr->err;
             }
-            kv->kind = KV_KIND_U32_ARR;
+            kv->kind            = KV_KIND_U32_ARR;
             kv->v.u32_arr.items = arr;
             kv->v.u32_arr.count = (size_t)cnt;
         } else {
             kv->kind = KV_KIND_OTHER;
-            for (uint64_t i = 0; i < cnt; i++) {
-                if (!skip_val(c, elem, 1u))
-                    return Q1_EINVAL;
+            uint64_t elem_bytes = 0;
+            switch (elem) {
+            case GGUF_VAL_U8: case GGUF_VAL_I8: case GGUF_VAL_BOOL: elem_bytes = 1u; break;
+            case GGUF_VAL_U16: case GGUF_VAL_I16:                   elem_bytes = 2u; break;
+            case GGUF_VAL_F32:                                       elem_bytes = 4u; break;
+            case GGUF_VAL_U64: case GGUF_VAL_I64: case GGUF_VAL_F64: elem_bytes = 8u; break;
+            default: break;
+            }
+            if (elem_bytes != 0) {
+                if (cnt > UINT64_MAX / elem_bytes || !sr_skip(sr, cnt * elem_bytes))
+                    return sr->err != Q1_OK ? sr->err : Q1_EINVAL;
+            } else {
+                for (uint64_t i = 0; i < cnt; i++) {
+                    if (!skip_val(sr, elem, 1u))
+                        return sr->err != Q1_OK ? sr->err : Q1_EINVAL;
+                }
             }
         }
         break;
@@ -248,7 +463,7 @@ static Q1_Status parse_kv_entry(Cursor* c, KvEntry* kv) {
         return Q1_EINVAL;
     }
 
-    return c->ok ? Q1_OK : Q1_EINVAL;
+    return sr->err;
 }
 
 static Q1_Status calc_tensor_bytes(const Q1_GgufTensor* t, size_t* out_bytes) {
@@ -291,7 +506,7 @@ static const KvEntry* find_kv(const Q1_Gguf* g, const char* key) {
     if (!g || !key)
         return NULL;
     for (size_t i = 0; i < g->kv_count; i++) {
-        if (strcmp(g->kvs[i].key, key) == 0)
+        if (g->kvs[i].key && strcmp(g->kvs[i].key, key) == 0)
             return &g->kvs[i];
     }
     return NULL;
@@ -313,44 +528,52 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
         close(fd);
         return Q1_EIO;
     }
-    size_t file_size = (size_t)st.st_size;
-    uint8_t* mapping = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapping == MAP_FAILED)
-        return Q1_EIO;
+    uint64_t file_size = (uint64_t)st.st_size;
 
     Q1_Gguf* g = calloc(1, sizeof *g);
     if (!g) {
-        munmap(mapping, file_size);
+        close(fd);
         return Q1_ENOMEM;
     }
-    g->mapping       = mapping;
-    g->mapping_bytes = file_size;
+    g->fd        = fd;
+    g->file_size = file_size;
 
-    Cursor c = { mapping, mapping + file_size, 1 };
-    if (memcmp(c.p, "GGUF", 4) != 0) {
+    StreamReader sr;
+    if (!sr_init(&sr, fd, file_size)) {
         Q1_GgufClose(g);
-        return Q1_EINVAL;
+        return Q1_ENOMEM;
     }
-    c.p += 4;
-    uint32_t version  = cur_u32(&c);
-    uint64_t n_tensor = cur_u64(&c);
-    uint64_t n_kv     = cur_u64(&c);
-    if (!c.ok || version != 3u || n_kv > 65536u || n_tensor > 1048576u) {
+
+    char magic[4];
+    if (!sr_read_exact(&sr, magic, 4u) || memcmp(magic, "GGUF", 4u) != 0) {
+        Q1_Status err = sr.err != Q1_OK ? sr.err : Q1_EINVAL;
+        sr_destroy(&sr);
         Q1_GgufClose(g);
-        return Q1_EINVAL;
+        return err;
+    }
+
+    uint32_t version  = sr_u32(&sr);
+    uint64_t n_tensor = sr_u64(&sr);
+    uint64_t n_kv     = sr_u64(&sr);
+    if (sr.err != Q1_OK || version != 3u || n_kv > 65536u || n_tensor > 1048576u) {
+        Q1_Status err = sr.err != Q1_OK ? sr.err : Q1_EINVAL;
+        sr_destroy(&sr);
+        Q1_GgufClose(g);
+        return err;
     }
 
     if (n_kv > 0) {
         g->kvs = calloc((size_t)n_kv, sizeof *g->kvs);
         if (!g->kvs) {
+            sr_destroy(&sr);
             Q1_GgufClose(g);
             return Q1_ENOMEM;
         }
         g->kv_count = (size_t)n_kv;
         for (size_t i = 0; i < g->kv_count; i++) {
-            Q1_Status kst = parse_kv_entry(&c, &g->kvs[i]);
+            Q1_Status kst = parse_kv_entry(&sr, &g->kvs[i]);
             if (kst != Q1_OK) {
+                sr_destroy(&sr);
                 Q1_GgufClose(g);
                 return kst;
             }
@@ -361,6 +584,7 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
     if (Q1_GgufHasKey(g, "general.alignment")) {
         if (Q1_GgufGetU32(g, "general.alignment", &align) != Q1_OK ||
             align == 0 || (align & (align - 1u)) != 0 || align > 4096u) {
+            sr_destroy(&sr);
             Q1_GgufClose(g);
             return Q1_EINVAL;
         }
@@ -372,6 +596,7 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
         raw_offsets = malloc((size_t)n_tensor * sizeof *raw_offsets);
         if (!g->tensors || !raw_offsets) {
             free(raw_offsets);
+            sr_destroy(&sr);
             Q1_GgufClose(g);
             return Q1_ENOMEM;
         }
@@ -379,40 +604,53 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
 
         for (size_t i = 0; i < g->tensor_count; i++) {
             Q1_GgufTensor* t = &g->tensors[i];
-            Q1_GgufStr tname = cur_raw_str(&c);
-            t->rank = cur_u32(&c);
-            if (!c.ok || t->rank == 0 || t->rank > Q1_GGUF_MAX_DIMS) {
+            t->name = sr_read_cstr(&sr);
+            if (!t->name) {
+                Q1_Status err = sr.err != Q1_OK ? sr.err : Q1_ENOMEM;
                 free(raw_offsets);
+                sr_destroy(&sr);
                 Q1_GgufClose(g);
-                return Q1_EINVAL;
+                return err;
+            }
+            t->rank = sr_u32(&sr);
+            if (sr.err != Q1_OK || t->rank == 0 || t->rank > Q1_GGUF_MAX_DIMS) {
+                Q1_Status err = sr.err != Q1_OK ? sr.err : Q1_EINVAL;
+                free(raw_offsets);
+                sr_destroy(&sr);
+                Q1_GgufClose(g);
+                return err;
             }
             for (uint32_t d = 0; d < t->rank; d++)
-                t->dims[d] = cur_u64(&c);
-            t->type = cur_u32(&c);
-            raw_offsets[i] = cur_u64(&c);
-            if (!c.ok) {
+                t->dims[d] = sr_u64(&sr);
+            t->type        = sr_u32(&sr);
+            raw_offsets[i] = sr_u64(&sr);
+            if (sr.err != Q1_OK) {
+                Q1_Status err = sr.err;
                 free(raw_offsets);
+                sr_destroy(&sr);
                 Q1_GgufClose(g);
-                return Q1_EINVAL;
-            }
-            t->name = dup_raw_str(&tname);
-            if (!t->name) {
-                free(raw_offsets);
-                Q1_GgufClose(g);
-                return Q1_ENOMEM;
+                return err;
             }
         }
     }
 
-    size_t header_end = (size_t)(c.p - mapping);
-    g->data_offset = Q1_ALIGN_UP(header_end, align);
+    uint64_t header_end = sr.pos;
+    sr_destroy(&sr);
+
+    uint64_t align_mask = (uint64_t)align - 1u;
+    if (header_end > UINT64_MAX - align_mask) {
+        free(raw_offsets);
+        Q1_GgufClose(g);
+        return Q1_EINVAL;
+    }
+    g->data_offset = (header_end + align_mask) & ~align_mask;
     if (g->data_offset > file_size) {
         free(raw_offsets);
         Q1_GgufClose(g);
         return Q1_EINVAL;
     }
 
-    size_t data_avail = file_size - g->data_offset;
+    uint64_t data_avail = file_size - g->data_offset;
     for (size_t i = 0; i < g->tensor_count; i++) {
         Q1_GgufTensor* t = &g->tensors[i];
         Q1_Status tst = calc_tensor_bytes(t, &t->bytes);
@@ -421,12 +659,12 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
             Q1_GgufClose(g);
             return tst;
         }
-        if (raw_offsets[i] > data_avail || t->bytes > data_avail - (size_t)raw_offsets[i]) {
+        if (raw_offsets[i] > data_avail || (uint64_t)t->bytes > data_avail - raw_offsets[i]) {
             free(raw_offsets);
             Q1_GgufClose(g);
             return Q1_EINVAL;
         }
-        t->data = mapping + g->data_offset + (size_t)raw_offsets[i];
+        t->offset = g->data_offset + raw_offsets[i];
     }
     free(raw_offsets);
 
@@ -439,19 +677,21 @@ void Q1_GgufClose(Q1_Gguf* gguf) {
         return;
     for (size_t i = 0; i < gguf->kv_count; i++) {
         free(gguf->kvs[i].key);
-        if (gguf->kvs[i].kind == KV_KIND_STR)
+        if (gguf->kvs[i].kind == KV_KIND_STR) {
             free(gguf->kvs[i].v.cstr);
-        else if (gguf->kvs[i].kind == KV_KIND_STR_ARR)
+        } else if (gguf->kvs[i].kind == KV_KIND_STR_ARR) {
             free(gguf->kvs[i].v.str_arr.items);
-        else if (gguf->kvs[i].kind == KV_KIND_U32_ARR)
+            free(gguf->kvs[i].v.str_arr.arena);
+        } else if (gguf->kvs[i].kind == KV_KIND_U32_ARR) {
             free(gguf->kvs[i].v.u32_arr.items);
+        }
     }
     free(gguf->kvs);
     for (size_t i = 0; i < gguf->tensor_count; i++)
         free((void*)gguf->tensors[i].name);
     free(gguf->tensors);
-    if (gguf->mapping)
-        munmap(gguf->mapping, gguf->mapping_bytes);
+    if (gguf->fd >= 0)
+        close(gguf->fd);
     free(gguf);
 }
 
@@ -538,23 +778,45 @@ const Q1_GgufTensor* Q1_GgufFindTensor(const Q1_Gguf* gguf, const char* name) {
     if (!gguf || !name)
         return NULL;
     for (size_t i = 0; i < gguf->tensor_count; i++) {
-        if (strcmp(gguf->tensors[i].name, name) == 0)
+        if (gguf->tensors[i].name && strcmp(gguf->tensors[i].name, name) == 0)
             return &gguf->tensors[i];
     }
     return NULL;
 }
 
-const Q1_GgufTensor* Q1_GgufFindTensorFmt(const Q1_Gguf* gguf, const char* fmt, ...) {
-    if (!gguf || !fmt)
-        return NULL;
-    char buf[128];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    if (n < 0 || (size_t)n >= sizeof buf)
-        return NULL;
-    return Q1_GgufFindTensor(gguf, buf);
+Q1_Status Q1_GgufReadTensorRange(const Q1_Gguf* gguf, const Q1_GgufTensor* tensor,
+                                 uint64_t byte_offset, void* dst, size_t bytes) {
+    if (!gguf || gguf->fd < 0 || !tensor)
+        return Q1_EINVAL;
+    if (byte_offset > (uint64_t)tensor->bytes ||
+        (uint64_t)bytes > (uint64_t)tensor->bytes - byte_offset)
+        return Q1_EINVAL;
+    if (bytes == 0)
+        return Q1_OK;
+    if (!dst)
+        return Q1_EINVAL;
+
+    uint8_t* out = (uint8_t*)dst;
+    uint64_t file_off = tensor->offset + byte_offset;
+    size_t done = 0;
+    while (done < bytes) {
+        ssize_t n = pread(gguf->fd, out + done, bytes - done, (off_t)(file_off + done));
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        return Q1_EIO;
+    }
+    return Q1_OK;
+}
+
+Q1_Status Q1_GgufReadTensor(const Q1_Gguf* gguf, const Q1_GgufTensor* tensor,
+                            void* dst, size_t buf_bytes) {
+    if (!tensor || buf_bytes < tensor->bytes)
+        return Q1_EINVAL;
+    return Q1_GgufReadTensorRange(gguf, tensor, 0u, dst, tensor->bytes);
 }
 
 Q1_Status Q1_GgufReadF32Tensor(const Q1_Gguf* gguf, float** out_values,
@@ -587,18 +849,29 @@ Q1_Status Q1_GgufReadF32Tensor(const Q1_Gguf* gguf, float** out_values,
         return Q1_ENOMEM;
 
     if (t->type == Q1_GGUF_TYPE_F32) {
-        memcpy(dst, t->data, expected_elems * sizeof(float));
-    } else if (t->type == Q1_GGUF_TYPE_F16) {
-        const uint8_t* p = (const uint8_t*)t->data;
-        for (size_t i = 0; i < expected_elems; i++) {
-            uint16_t raw = (uint16_t)p[i * 2u] | ((uint16_t)p[i * 2u + 1u] << 8);
-            dst[i] = q1_fp16_to_f32(raw);
+        Q1_Status st = Q1_GgufReadTensor(gguf, t, dst, expected_elems * sizeof(float));
+        if (st != Q1_OK) {
+            free(dst);
+            return st;
         }
-    } else if (t->type == Q1_GGUF_TYPE_BF16) {
-        const uint8_t* p = (const uint8_t*)t->data;
-        for (size_t i = 0; i < expected_elems; i++) {
-            uint16_t raw = (uint16_t)p[i * 2u] | ((uint16_t)p[i * 2u + 1u] << 8);
-            dst[i] = q1_bf16_to_f32(raw);
+    } else if (t->type == Q1_GGUF_TYPE_F16 || t->type == Q1_GGUF_TYPE_BF16) {
+        /* 将 16-bit 原始数据直接读入 dst 后半区并原地前向展开，零额外堆分配。 */
+        uint8_t* p = (uint8_t*)dst + expected_elems * 2u;
+        Q1_Status st = Q1_GgufReadTensor(gguf, t, p, expected_elems * 2u);
+        if (st != Q1_OK) {
+            free(dst);
+            return st;
+        }
+        if (t->type == Q1_GGUF_TYPE_F16) {
+            for (size_t i = 0; i < expected_elems; i++) {
+                uint16_t raw = (uint16_t)p[i * 2u] | ((uint16_t)p[i * 2u + 1u] << 8);
+                dst[i] = q1_fp16_to_f32(raw);
+            }
+        } else {
+            for (size_t i = 0; i < expected_elems; i++) {
+                uint16_t raw = (uint16_t)p[i * 2u] | ((uint16_t)p[i * 2u + 1u] << 8);
+                dst[i] = q1_bf16_to_f32(raw);
+            }
         }
     } else {
         free(dst);

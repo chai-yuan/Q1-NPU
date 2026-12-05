@@ -139,7 +139,7 @@ def byte_tokenizer():
     return TokenizerData(tokens, token_types, [], eos_id)
 
 
-def load_tokenizer_json(path):
+def load_tokenizer_json(path, eos_token="<|endoftext|>"):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     model = data["model"]
     vocabulary = model["vocab"]
@@ -159,9 +159,11 @@ def load_tokenizer_json(path):
 
     special_types = {text: kind for text, kind in SPECIAL_TOKENS}
     token_types = [special_types.get(token, 1) for token in tokens]
-    eos_id = vocabulary.get("<|endoftext|>")
+    eos_id = vocabulary.get(eos_token)
     if eos_id is None:
-        raise ValueError(f"{path}: tokenizer has no <|endoftext|> token")
+        eos_id = vocabulary.get("<|endoftext|>")
+    if eos_id is None:
+        raise ValueError(f"{path}: tokenizer has no {eos_token} or <|endoftext|> token")
     return TokenizerData(tokens, token_types, merges, eos_id)
 
 

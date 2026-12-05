@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Train a small Chinese Qwen3 model on CPU and export a Q1_0 GGUF.
+"""Resumable Q1_0 QAT trainer (Pretrain + Chat SFT) for small Chinese Qwen3 models.
 
-The model is trained in FP32.  Q1_0 packing happens only at export, matching
-the "train float, deploy binary" path used by train/MNIST-MLP.
+Key features:
+  - Q1_0 Quantization-Aware Training (STE) enabled by default so exported GGUFs
+    match training behavior without post-training quantization collapse.
+  - Two-stage workflow: ``--mode pretrain`` followed by ``--mode sft`` (using
+    the exact chat template from ``sw/qwen3/q1-qwen3.c`` and assistant-only loss mask).
+  - Bulletproof checkpoint resume (``--resume auto`` by default): atomic writes,
+    periodic time-based saves (``--save-minutes``), and graceful Ctrl-C / SIGTERM
+    saving so multi-day intermittent CPU training never loses progress.
 """
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import math
+import os
+import signal
 import time
 from pathlib import Path
 
@@ -17,52 +26,103 @@ import torch
 import torch.nn.functional as F
 from tokenizers import Tokenizer
 
+from prepare_minimind_data import format_chat_prompt
 from qwen3_gguf import Qwen3Config, export_trained, load_tokenizer_json
 from qwen3_torch import Qwen3Model
 
 BASE = Path(__file__).resolve().parent
 PRESETS = {
-    # hidden, layers, ffn, heads, kv_heads
+    # hidden, layers, ffn, heads, kv_heads  (all 128-aligned)
+    "micro": (256, 4, 768, 2, 2),
+    "nano": (256, 6, 768, 2, 2),
     "tiny": (512, 8, 1536, 4, 2),
     "small": (512, 12, 1536, 4, 2),
-    "medium": (768, 8, 2048, 6, 3),
-    "large": (768, 12, 2048, 6, 3),
 }
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preset", choices=sorted(PRESETS), default="medium")
-    parser.add_argument("--data-dir", type=Path, default=BASE / "data")
+    parser.add_argument("--mode", choices=["pretrain", "sft"], default="pretrain")
+    parser.add_argument("--preset", choices=sorted(PRESETS), default="nano")
+    parser.add_argument("--data-dir", type=Path, default=BASE / "data-minimind")
     parser.add_argument("--tokenizer", type=Path, default=None)
-    parser.add_argument("--out-dir", type=Path, default=BASE / "out" / "zh-run")
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--qat", action=argparse.BooleanOptionalAction, default=True)
+
+    # Sequence / batch / schedule
     parser.add_argument("--seq", type=int, default=256)
     parser.add_argument("--batch", type=int, default=8)
-    parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument("--steps", type=int, default=30000)
     parser.add_argument("--lr-period", type=int, default=0)
-    parser.add_argument("--lr", type=float, default=6e-4)
-    parser.add_argument("--min-lr", type=float, default=6e-5)
-    parser.add_argument("--warmup", type=int, default=100)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--min-lr", type=float, default=None)
+    parser.add_argument("--warmup", type=int, default=200)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--clip", type=float, default=1.0)
-    parser.add_argument("--eval-every", type=int, default=100)
+
+    # Logging / eval / checkpointing
+    parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-iters", type=int, default=10)
     parser.add_argument("--save-every", type=int, default=500)
-    parser.add_argument("--log-every", type=int, default=10)
-    parser.add_argument("--seed", type=int, default=20261025)
+    parser.add_argument(
+        "--save-minutes",
+        type=float,
+        default=15.0,
+        help="Also auto-save latest.pt whenever this many wall-clock minutes elapse",
+    )
+    parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=20261203)
     parser.add_argument("--threads", type=int, default=8)
-    parser.add_argument("--resume", type=Path, default=None)
+
+    # Resume / initialization / export
+    parser.add_argument(
+        "--resume",
+        default="auto",
+        help="'auto' resumes out-dir/latest.pt if present; 'none' starts fresh; or pass a .pt path",
+    )
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Initialize model weights from a prior checkpoint (e.g. pretrain final.pt for SFT)",
+    )
+    parser.add_argument("--eos-token", default=None)
     parser.add_argument("--export", type=Path, default=None)
     parser.add_argument("--no-export", action="store_true")
     parser.add_argument("--export-only", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
-    parser.add_argument("--sample-prompt", default="从前，有一个")
-    parser.add_argument("--sample-tokens", type=int, default=50)
+
+    # Sampling during eval
+    parser.add_argument("--sample-prompt", default=None)
+    parser.add_argument("--sample-tokens", type=int, default=80)
+    parser.add_argument("--sample-temp", type=float, default=0.7)
+    parser.add_argument("--sample-top-k", type=int, default=40)
     return parser.parse_args()
 
 
-def build_config(args, vocab_size):
+def resolve_device(choice: str) -> torch.device:
+    if choice == "cuda":
+        if not torch.cuda.is_available():
+            raise SystemExit("--device cuda requested, but CUDA is not available")
+        return torch.device("cuda")
+    if choice == "auto" and torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def resolve_tokenizer_path(args) -> Path:
+    if args.tokenizer is not None:
+        return args.tokenizer
+    for name in ("tokenizer.json", "tokenizer-zh-8192.json"):
+        candidate = args.data_dir / name
+        if candidate.is_file():
+            return candidate
+    return args.data_dir / "tokenizer.json"
+
+
+def build_config(args, vocab_size: int) -> Qwen3Config:
     hidden, layers, ffn, heads, kv_heads = PRESETS[args.preset]
     return Qwen3Config(
         vocab_size=vocab_size,
@@ -78,34 +138,18 @@ def build_config(args, vocab_size):
     )
 
 
-def get_batch(data, batch_size, block_size, generator):
-    starts = torch.randint(len(data) - block_size - 1, (batch_size,), generator=generator)
-    x = torch.stack(
-        [torch.from_numpy(data[i : i + block_size].astype(np.int64)) for i in starts.tolist()]
-    )
-    y = torch.stack(
-        [
-            torch.from_numpy(data[i + 1 : i + 1 + block_size].astype(np.int64))
-            for i in starts.tolist()
-        ]
-    )
-    return x, y
-
-
-def learning_rate(step, args, period):
-    if step < args.warmup:
-        return args.lr * (step + 1) / max(1, args.warmup)
-    progress = (step - args.warmup) / max(1, period - args.warmup)
+def learning_rate(step: int, lr: float, min_lr: float, warmup: int, period: int) -> float:
+    if step < warmup:
+        return lr * (step + 1) / max(1, warmup)
+    progress = (step - warmup) / max(1, period - warmup)
     progress = min(1.0, progress)
-    return args.min_lr + 0.5 * (args.lr - args.min_lr) * (
-        1.0 + math.cos(math.pi * progress)
-    )
+    return min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
-def make_optimizer(model, args):
+def make_optimizer(model: Qwen3Model, lr: float, weight_decay: float):
     decay = []
     no_decay = []
-    for name, parameter in model.named_parameters():
+    for parameter in model.parameters():
         if not parameter.requires_grad:
             continue
         if parameter.dim() >= 2:
@@ -114,240 +158,539 @@ def make_optimizer(model, args):
             no_decay.append(parameter)
     return torch.optim.AdamW(
         [
-            {"params": decay, "weight_decay": args.weight_decay},
+            {"params": decay, "weight_decay": weight_decay},
             {"params": no_decay, "weight_decay": 0.0},
         ],
-        lr=args.lr,
+        lr=lr,
         betas=(0.9, 0.95),
     )
 
 
-@torch.no_grad()
-def estimate_loss(model, data, args):
-    model.eval()
-    generator = torch.Generator().manual_seed(1234)
-    losses = []
-    for _ in range(args.eval_iters):
-        x, y = get_batch(data, args.batch, args.seq, generator)
-        logits = model(x)
-        losses.append(F.cross_entropy(logits.view(-1, model.config.vocab_size), y.view(-1)).item())
-    model.train()
-    return sum(losses) / len(losses)
-
-
-def save_checkpoint(path, model, optimizer, step, args, config, lr_period):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "step": step,
-            "config": dataclasses.asdict(config),
-            "preset": args.preset,
-            "data_dir": str(args.data_dir),
-            "tokenizer": str(args.tokenizer),
-            "lr_period": lr_period,
-        },
-        path,
+def get_pretrain_batch(data: np.ndarray, batch_size: int, seq_len: int, generator: torch.Generator):
+    starts = torch.randint(len(data) - seq_len - 1, (batch_size,), generator=generator)
+    x = torch.stack(
+        [torch.from_numpy(data[i : i + seq_len].astype(np.int64)) for i in starts.tolist()]
     )
+    y = torch.stack(
+        [torch.from_numpy(data[i + 1 : i + 1 + seq_len].astype(np.int64)) for i in starts.tolist()]
+    )
+    return x, y
 
 
-def export_model(model, config, tokenizer_path, out_path, preset):
-    tokenizer = load_tokenizer_json(tokenizer_path)
+class SFTDataset:
+    """Memory-mapped SFT conversations with exact assistant-only loss masks."""
+
+    def __init__(self, data_dir: Path, split: str, pad_id: int):
+        self.tokens = np.memmap(data_dir / f"sft_{split}_tokens.bin", dtype="<u2", mode="r")
+        self.masks = np.memmap(data_dir / f"sft_{split}_mask.bin", dtype=np.uint8, mode="r")
+        self.offsets = np.memmap(data_dir / f"sft_{split}_offsets.bin", dtype="<u4", mode="r")
+        self.count = len(self.offsets) - 1
+        self.pad_id = pad_id
+        if self.count <= 0:
+            raise SystemExit(f"empty SFT split: {split} in {data_dir}")
+
+    def sample_batch(self, batch_size: int, seq_len: int, indices: list[int]):
+        x = torch.full((batch_size, seq_len), self.pad_id, dtype=torch.long)
+        y = torch.full((batch_size, seq_len), -100, dtype=torch.long)
+        for row, idx in enumerate(indices):
+            start = int(self.offsets[idx])
+            end = int(self.offsets[idx + 1])
+            tok = self.tokens[start:end].astype(np.int64)
+            msk = self.masks[start:end]
+            n = min(len(tok) - 1, seq_len)
+            if n <= 0:
+                continue
+            x[row, :n] = torch.from_numpy(tok[:n])
+            targets = tok[1 : n + 1].copy()
+            targets[msk[1 : n + 1] == 0] = -100
+            y[row, :n] = torch.from_numpy(targets)
+        return x, y
+
+
+class SFTBatchCursor:
+    """Deterministic epoch-shuffling cursor that serializes cleanly into checkpoints."""
+
+    def __init__(self, count: int, seed: int):
+        self.count = count
+        self.seed = seed
+        self.epoch = 0
+        self.pos = 0
+        self._order = self._make_order(0)
+
+    def _make_order(self, epoch: int) -> np.ndarray:
+        rng = np.random.default_rng(self.seed + epoch * 1000003)
+        return rng.permutation(self.count)
+
+    def next_indices(self, n: int) -> list[int]:
+        out = []
+        while len(out) < n:
+            if self.pos >= self.count:
+                self.epoch += 1
+                self.pos = 0
+                self._order = self._make_order(self.epoch)
+            take = min(n - len(out), self.count - self.pos)
+            out.extend(self._order[self.pos : self.pos + take].tolist())
+            self.pos += take
+        return out
+
+    def state_dict(self) -> dict:
+        return {"epoch": self.epoch, "pos": self.pos, "seed": self.seed}
+
+    def load_state_dict(self, state: dict) -> None:
+        self.seed = int(state["seed"])
+        self.epoch = int(state["epoch"])
+        self.pos = int(state["pos"])
+        self._order = self._make_order(self.epoch)
+
+
+def autocast_ctx(device: torch.device):
+    if device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+@torch.no_grad()
+def estimate_loss(model, mode, data, args, device):
+    model.eval()
+    losses = []
+    if mode == "pretrain":
+        gen = torch.Generator().manual_seed(1234)
+        for _ in range(args.eval_iters):
+            x, y = get_pretrain_batch(data, args.batch, args.seq, gen)
+            x, y = x.to(device), y.to(device)
+            with autocast_ctx(device):
+                logits = model(x)
+                loss = F.cross_entropy(logits.view(-1, model.config.vocab_size), y.view(-1))
+            losses.append(loss.item())
+    else:
+        cursor = SFTBatchCursor(data.count, seed=1234)
+        for _ in range(args.eval_iters):
+            x, y = data.sample_batch(args.batch, args.seq, cursor.next_indices(args.batch))
+            x, y = x.to(device), y.to(device)
+            with autocast_ctx(device):
+                logits = model(x)
+                loss = F.cross_entropy(
+                    logits.view(-1, model.config.vocab_size),
+                    y.view(-1),
+                    ignore_index=-100,
+                )
+            if torch.isfinite(loss):
+                losses.append(loss.item())
+    model.train()
+    return sum(losses) / max(1, len(losses))
+
+
+def atomic_save_checkpoint(
+    path: Path,
+    model: Qwen3Model,
+    optimizer,
+    step: int,
+    elapsed_sec: float,
+    tokens_seen: int,
+    args,
+    config: Qwen3Config,
+    lr_period: int,
+    generator: torch.Generator,
+    sft_cursor: SFTBatchCursor | None,
+):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    payload = {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "step": step,
+        "elapsed_sec": elapsed_sec,
+        "tokens_seen": tokens_seen,
+        "config": dataclasses.asdict(config),
+        "preset": args.preset,
+        "mode": args.mode,
+        "qat": args.qat,
+        "data_dir": str(args.data_dir),
+        "tokenizer": str(args.tokenizer),
+        "lr_period": lr_period,
+        "rng_state": generator.get_state(),
+        "sft_cursor": sft_cursor.state_dict() if sft_cursor is not None else None,
+    }
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def export_model(model, config, tokenizer_path, out_path, name, eos_token):
+    tokenizer = load_tokenizer_json(tokenizer_path, eos_token=eos_token)
     if len(tokenizer.tokens) != config.vocab_size:
         raise ValueError("tokenizer and model vocabulary sizes differ")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    export_trained(
-        config,
-        out_path,
-        model.export_state(),
-        tokenizer,
-        name=f"qwen3-zh-{preset}",
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    export_trained(config, tmp, model.export_state(), tokenizer, name=name)
+    os.replace(tmp, out_path)
+    print(
+        f"exported {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, eos={eos_token}:{tokenizer.eos_id})",
+        flush=True,
     )
-    print(f"exported {out_path} ({out_path.stat().st_size / 1e6:.2f} MB)", flush=True)
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{seconds / 60:.1f}m"
+    return f"{seconds / 3600:.2f}h"
 
 
 def main():
     args = parse_args()
-    torch.set_num_threads(args.threads)
+    if args.out_dir is None:
+        args.out_dir = BASE / "out" / f"{args.preset}-{args.mode}"
+    if args.lr is None:
+        args.lr = 1.5e-3 if args.mode == "pretrain" else 1.5e-4
+    if args.min_lr is None:
+        args.min_lr = args.lr * 0.1
+    if args.eos_token is None:
+        args.eos_token = "<|im_end|>" if args.mode == "sft" else "<|endoftext|>"
+    if args.sample_prompt is None:
+        args.sample_prompt = "你好，请介绍一下你自己。" if args.mode == "sft" else "从前，有一个"
+
+    device = resolve_device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    if args.tokenizer is None:
-        args.tokenizer = args.data_dir / "tokenizer-zh-8192.json"
+
+    args.tokenizer = resolve_tokenizer_path(args)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.tokenizer.is_file():
         tokenizer = Tokenizer.from_file(str(args.tokenizer))
         vocab_size = tokenizer.get_vocab_size()
         eos_id = tokenizer.token_to_id("<|endoftext|>")
+        im_end_id = tokenizer.token_to_id("<|im_end|>")
     else:
         if not args.benchmark:
-            raise SystemExit(f"tokenizer not found: {args.tokenizer}")
+            raise SystemExit(
+                f"tokenizer not found: {args.tokenizer}\n"
+                f"Run prepare_minimind_data.py first or pass --data-dir / --tokenizer."
+            )
         tokenizer = None
-        vocab_size = 8192
+        vocab_size = 6400
         eos_id = 0
+        im_end_id = 2
+
     config = build_config(args, vocab_size)
-    model = Qwen3Model(config)
-    optimizer = make_optimizer(model, args)
+    model = Qwen3Model(config, qat=args.qat).to(device)
+    optimizer = make_optimizer(model, args.lr, args.weight_decay)
+
+    eff_tokens_per_step = args.batch * args.grad_accum * args.seq
     print(
-        f"preset={args.preset} params={model.parameter_count() / 1e6:.2f}M "
-        f"vocab={vocab_size} layers={config.num_hidden_layers} "
-        f"hidden={config.hidden_size} ffn={config.intermediate_size} "
-        f"seq={args.seq} batch={args.batch}",
+        f"mode={args.mode} preset={args.preset} qat={args.qat} device={device} "
+        f"params={model.parameter_count() / 1e6:.2f}M vocab={vocab_size} "
+        f"layers={config.num_hidden_layers} hidden={config.hidden_size} ffn={config.intermediate_size} "
+        f"seq={args.seq} batch={args.batch}x{args.grad_accum} ({eff_tokens_per_step} tok/step)",
         flush=True,
     )
-    print(f"tokenizer={args.tokenizer} eos={eos_id}", flush=True)
 
     if args.benchmark:
         model.train()
-        generator = torch.Generator().manual_seed(args.seed)
+        gen = torch.Generator().manual_seed(args.seed)
         for _ in range(2):
-            x, y = get_batch_tokens(vocab_size, args, generator)
-            logits = model(x)
-            F.cross_entropy(logits.view(-1, vocab_size), y.view(-1)).backward()
+            x = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
+            y = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
+            with autocast_ctx(device):
+                loss = F.cross_entropy(model(x).view(-1, vocab_size), y.view(-1))
+            loss.backward()
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
-        start = time.time()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.time()
+        n_iters = 5
         tokens = 0
-        for _ in range(3):
-            x, y = get_batch_tokens(vocab_size, args, generator)
-            logits = model(x)
-            loss = F.cross_entropy(logits.view(-1, vocab_size), y.view(-1))
+        for _ in range(n_iters):
+            x = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
+            y = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
+            with autocast_ctx(device):
+                loss = F.cross_entropy(model(x).view(-1, vocab_size), y.view(-1))
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             tokens += x.numel()
-        elapsed = time.time() - start
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.time() - t0
+        tps = tokens / elapsed
         print(
-            f"benchmark: {tokens / elapsed:.1f} tokens/s, "
-            f"{elapsed / 3:.2f} s/step, {tokens / 3 / args.batch:.0f} tokens/sample",
+            f"benchmark: {tps:.1f} tokens/s, {elapsed / n_iters:.3f} s/microbatch, "
+            f"24h ≈ {tps * 86400 / 1e6:.1f}M tokens, 72h ≈ {tps * 86400 * 3 / 1e6:.1f}M tokens",
             flush=True,
         )
         return
 
+    # Resolve resume checkpoint
+    resume_path: Path | None = None
+    if args.resume == "auto":
+        candidate = args.out_dir / "latest.pt"
+        if candidate.is_file():
+            resume_path = candidate
+    elif args.resume != "none":
+        resume_path = Path(args.resume)
+        if not resume_path.is_file():
+            raise SystemExit(f"resume checkpoint not found: {resume_path}")
+
     start_step = 0
+    prior_elapsed = 0.0
+    tokens_seen = 0
     lr_period = args.lr_period or args.steps
-    if args.resume:
-        checkpoint = torch.load(args.resume, map_location="cpu")
-        saved_config = checkpoint.get("config")
-        if saved_config != dataclasses.asdict(config):
-            raise SystemExit("checkpoint config does not match the selected preset")
-        model.load_state_dict(checkpoint["model"])
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        start_step = checkpoint["step"] + 1
+    generator = torch.Generator().manual_seed(args.seed)
+    saved_sft_cursor = None
+
+    if resume_path is not None:
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        if ckpt.get("config") != dataclasses.asdict(config):
+            raise SystemExit(
+                f"checkpoint config in {resume_path} does not match preset={args.preset} vocab={vocab_size}"
+            )
+        if ckpt.get("mode", args.mode) != args.mode:
+            raise SystemExit(
+                f"checkpoint mode is {ckpt.get('mode')}, but --mode is {args.mode}. "
+                f"Use --init-from {resume_path} with a new --out-dir to switch stages."
+            )
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        start_step = int(ckpt["step"]) + 1
+        prior_elapsed = float(ckpt.get("elapsed_sec", 0.0))
+        tokens_seen = int(ckpt.get("tokens_seen", start_step * eff_tokens_per_step))
         if not args.lr_period:
-            lr_period = checkpoint.get("lr_period", lr_period)
-        print(f"resumed {args.resume} at step {start_step}", flush=True)
-    print(f"lr period: {lr_period} steps", flush=True)
+            lr_period = int(ckpt.get("lr_period", lr_period))
+        if ckpt.get("rng_state") is not None:
+            generator.set_state(ckpt["rng_state"].cpu())
+        saved_sft_cursor = ckpt.get("sft_cursor")
+        print(
+            f"resumed {resume_path} at step {start_step}/{args.steps} "
+            f"(prior {format_duration(prior_elapsed)}, seen {tokens_seen / 1e6:.2f}M tok)",
+            flush=True,
+        )
+    elif args.init_from is not None:
+        ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
+        if ckpt.get("config") != dataclasses.asdict(config):
+            raise SystemExit(f"--init-from config in {args.init_from} does not match current model")
+        model.load_state_dict(ckpt["model"])
+        print(f"initialized model weights from {args.init_from} (fresh {args.mode} run)", flush=True)
 
     def run_export():
         if args.no_export:
             return
-        out_path = args.export or (args.out_dir / "qwen3-zh.gguf")
-        export_model(model, config, args.tokenizer, out_path, args.preset)
+        default_name = f"qwen3-zh-{args.preset}-{args.mode}.gguf"
+        out_path = args.export or (args.out_dir / default_name)
+        export_model(
+            model,
+            config,
+            args.tokenizer,
+            out_path,
+            name=f"qwen3-zh-{args.preset}-{args.mode}",
+            eos_token=args.eos_token,
+        )
 
     if args.export_only:
-        if not args.resume:
-            raise SystemExit("--export-only requires --resume")
+        if resume_path is None and args.init_from is None:
+            raise SystemExit("--export-only requires --resume or --init-from")
         run_export()
         return
 
-    train_data = np.memmap(args.data_dir / "train.bin", dtype=np.uint16, mode="r")
-    val_data = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
-    if len(train_data) <= args.seq + 2 or len(val_data) <= args.seq + 2:
-        raise SystemExit("data is too short for the requested sequence length")
-    print(
-        f"data: train={len(train_data)} tokens, val={len(val_data)} tokens",
-        flush=True,
-    )
+    # Load dataset
+    sft_cursor = None
+    if args.mode == "pretrain":
+        train_path = args.data_dir / "pretrain_train.bin"
+        val_path = args.data_dir / "pretrain_val.bin"
+        if not train_path.is_file():
+            train_path = args.data_dir / "train.bin"
+            val_path = args.data_dir / "val.bin"
+        train_data = np.memmap(train_path, dtype="<u2", mode="r")
+        val_data = np.memmap(val_path, dtype="<u2", mode="r")
+        if len(train_data) <= args.seq + 2 or len(val_data) <= args.seq + 2:
+            raise SystemExit("pretrain data is too short for --seq")
+        print(
+            f"pretrain data: train={len(train_data) / 1e6:.2f}M tok, val={len(val_data) / 1e6:.2f}M tok",
+            flush=True,
+        )
+    else:
+        pad_id = eos_id if eos_id is not None else 0
+        train_data = SFTDataset(args.data_dir, "train", pad_id=pad_id)
+        val_data = SFTDataset(args.data_dir, "val", pad_id=pad_id)
+        sft_cursor = SFTBatchCursor(train_data.count, seed=args.seed)
+        if saved_sft_cursor is not None:
+            sft_cursor.load_state_dict(saved_sft_cursor)
+        print(
+            f"sft data: train={train_data.count} convs, val={val_data.count} convs "
+            f"(epoch={sft_cursor.epoch}, pos={sft_cursor.pos})",
+            flush=True,
+        )
 
     if start_step >= args.steps:
+        print(f"already reached target steps ({start_step} >= {args.steps})", flush=True)
         run_export()
         return
 
-    generator = torch.Generator().manual_seed(args.seed + start_step)
+    # Graceful Ctrl-C / SIGTERM handler so intermittent training never loses progress
+    stop_requested = False
+
+    def handle_signal(signum, _frame):
+        nonlocal stop_requested
+        if not stop_requested:
+            stop_requested = True
+            print(
+                f"\nreceived signal {signum}, finishing current step and saving latest.pt...",
+                flush=True,
+            )
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    def run_sample():
+        if args.mode == "sft":
+            prompt_text = format_chat_prompt(args.sample_prompt)
+            stop_ids = [i for i in (im_end_id, eos_id) if i is not None]
+        else:
+            prompt_text = args.sample_prompt
+            stop_ids = [i for i in (eos_id, im_end_id) if i is not None]
+        prompt_ids = tokenizer.encode(prompt_text).ids
+        toks = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+        out = model.generate(
+            toks,
+            args.sample_tokens,
+            eos_ids=stop_ids,
+            temperature=args.sample_temp,
+            top_k=args.sample_top_k,
+        )
+        new_ids = out[0, len(prompt_ids) :].tolist()
+        reply = tokenizer.decode(new_ids, skip_special_tokens=True)
+        print(f"sample [{args.sample_prompt!r}] -> {reply!r}", flush=True)
+
     model.train()
-    start_time = time.time()
-    last_log_time = start_time
+    session_start = time.time()
+    last_log_time = session_start
+    last_save_time = session_start
     last_log_step = start_step - 1
+    last_completed_step = start_step - 1
+
     for step in range(start_step, args.steps):
-        lr = learning_rate(step, args, lr_period)
+        lr = learning_rate(step, args.lr, args.min_lr, args.warmup, lr_period)
         for group in optimizer.param_groups:
             group["lr"] = lr
 
-        x, y = get_batch(train_data, args.batch, args.seq, generator)
-        logits = model(x)
-        loss = F.cross_entropy(logits.view(-1, vocab_size), y.view(-1))
-        (loss / args.grad_accum).backward()
-        if (step + 1) % args.grad_accum == 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
+        optimizer.zero_grad(set_to_none=True)
+        step_loss = 0.0
+        for _ in range(args.grad_accum):
+            if args.mode == "pretrain":
+                x, y = get_pretrain_batch(train_data, args.batch, args.seq, generator)
+            else:
+                idx = sft_cursor.next_indices(args.batch)
+                x, y = train_data.sample_batch(args.batch, args.seq, idx)
+            x, y = x.to(device), y.to(device)
+            with autocast_ctx(device):
+                logits = model(x)
+                loss = F.cross_entropy(
+                    logits.view(-1, vocab_size),
+                    y.view(-1),
+                    ignore_index=-100,
+                )
+            if torch.isfinite(loss):
+                (loss / args.grad_accum).backward()
+                step_loss += loss.item() / args.grad_accum
 
-        if step % args.log_every == 0:
-            now = time.time()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+        optimizer.step()
+
+        last_completed_step = step
+        tokens_seen += eff_tokens_per_step
+        now = time.time()
+        total_elapsed = prior_elapsed + (now - session_start)
+
+        if step % args.log_every == 0 or step == start_step:
             steps_done = max(1, step - last_log_step)
-            rate = (args.batch * args.seq * steps_done) / max(now - last_log_time, 1e-9)
+            rate = (eff_tokens_per_step * steps_done) / max(now - last_log_time, 1e-9)
+            extra = f" epoch {sft_cursor.epoch}" if sft_cursor is not None else ""
             print(
-                f"step {step} loss {loss.item():.4f} lr {lr:.2e} "
-                f"tokens/s {rate:.0f} elapsed {now - start_time:.0f}s",
+                f"step {step}/{args.steps} loss {step_loss:.4f} lr {lr:.2e} "
+                f"tok/s {rate:.0f} seen {tokens_seen / 1e6:.2f}M total {format_duration(total_elapsed)}{extra}",
                 flush=True,
             )
             last_log_time = now
             last_log_step = step
+
         if step > start_step and step % args.eval_every == 0:
-            train_loss = estimate_loss(model, train_data, args)
-            val_loss = estimate_loss(model, val_data, args)
-            print(
-                f"eval step {step}: train {train_loss:.4f} val {val_loss:.4f}",
-                flush=True,
-            )
-            prompt_ids = tokenizer.encode(args.sample_prompt).ids
-            tokens = torch.tensor([prompt_ids], dtype=torch.long)
-            generated = model.generate(tokens, args.sample_tokens, eos_id)
-            sample = tokenizer.decode(generated[0].tolist(), skip_special_tokens=True)
-            print(f"sample: {sample!r}", flush=True)
+            tr_loss = estimate_loss(model, args.mode, train_data, args, device)
+            va_loss = estimate_loss(model, args.mode, val_data, args, device)
+            print(f"eval step {step}: train {tr_loss:.4f} val {va_loss:.4f}", flush=True)
+            run_sample()
             model.train()
-        if step > start_step and step % args.save_every == 0:
-            save_checkpoint(
+
+        need_step_save = step > start_step and step % args.save_every == 0
+        need_time_save = args.save_minutes > 0 and (now - last_save_time) >= args.save_minutes * 60.0
+        if need_step_save or need_time_save or stop_requested:
+            atomic_save_checkpoint(
                 args.out_dir / "latest.pt",
                 model,
                 optimizer,
                 step,
+                total_elapsed,
+                tokens_seen,
                 args,
                 config,
                 lr_period,
+                generator,
+                sft_cursor,
             )
-            print(f"saved {args.out_dir / 'latest.pt'}", flush=True)
+            last_save_time = now
+            print(f"saved {args.out_dir / 'latest.pt'} (step {step})", flush=True)
+            if stop_requested:
+                print(
+                    "stopped cleanly. Re-run the exact same command later to resume.",
+                    flush=True,
+                )
+                return
 
-    save_checkpoint(
+    total_elapsed = prior_elapsed + (time.time() - session_start)
+    atomic_save_checkpoint(
         args.out_dir / "final.pt",
         model,
         optimizer,
-        args.steps - 1,
+        last_completed_step,
+        total_elapsed,
+        tokens_seen,
         args,
         config,
         lr_period,
+        generator,
+        sft_cursor,
     )
-    with open(args.out_dir / "config.json", "w", encoding="utf-8") as file:
-        json.dump(
+    atomic_save_checkpoint(
+        args.out_dir / "latest.pt",
+        model,
+        optimizer,
+        last_completed_step,
+        total_elapsed,
+        tokens_seen,
+        args,
+        config,
+        lr_period,
+        generator,
+        sft_cursor,
+    )
+    (args.out_dir / "config.json").write_text(
+        json.dumps(
             {
                 "config": dataclasses.asdict(config),
-                "args": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+                "args": {
+                    k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
+                },
+                "total_elapsed_sec": total_elapsed,
+                "tokens_seen": tokens_seen,
             },
-            file,
             ensure_ascii=False,
             indent=2,
-        )
-    print(f"saved {args.out_dir / 'final.pt'}", flush=True)
+        ),
+        encoding="utf-8",
+    )
+    print(f"finished! saved {args.out_dir / 'final.pt'}", flush=True)
     run_export()
-
-
-def get_batch_tokens(vocab_size, args, generator):
-    x = torch.randint(0, vocab_size, (args.batch, args.seq), generator=generator)
-    y = torch.randint(0, vocab_size, (args.batch, args.seq), generator=generator)
-    return x, y
 
 
 if __name__ == "__main__":

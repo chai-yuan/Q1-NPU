@@ -243,13 +243,13 @@ module bnn_core_top #(
     wire [(IDMA_INT8_NUM*8)-1:0]     idma_data;
     wire [31:0]                      idma_scale;
     wire                             idma_dequant_en;
-    wire                             idma_valid /* verilator public_flat_rd */;
-    wire                             idma_ready /* verilator public_flat_rd */;
+    wire                             idma_valid;
+    wire                             idma_ready;
 
     wire [(ODMA_FP32_NUM*32)-1:0]    odma_data;
     wire                             odma_row_last; // 供波形与断言观测
-    wire                             odma_valid /* verilator public_flat_rd */;
-    wire                             odma_ready /* verilator public_flat_rd */;
+    wire                             odma_valid;
+    wire                             odma_ready;
     wire                             _unused_odma_row_last = &{1'b0, odma_row_last};
 
     wire                             osram_ren;

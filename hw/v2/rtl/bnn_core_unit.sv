@@ -374,7 +374,7 @@ module bnn_core_unit #(
     end
 
     // 合成观测状态（供 remote_sim / simple_test 探针准确统计点积活跃率）
-    state_t state /* verilator public_flat_rd */;
+    state_t state;
     always_comb begin
         if (reset)
             state = IDLE;

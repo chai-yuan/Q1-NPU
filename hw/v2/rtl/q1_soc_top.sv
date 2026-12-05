@@ -47,7 +47,7 @@ bnn_core_top 封装为符合 Xilinx Vivado IP Integrator (IPI) 规范的标准 A
                    m_axi_gmem_* (AXI4 Master, 默认 64b)
 ============================================================================
 */
-module bnn_soc_top #(
+module q1_soc_top #(
     // ------------------------------------------------------------------------
     // Xilinx Vivado IPI 标准 AXI 接口参数（遵循 C_S_AXI_* / C_M_AXI_* 命名规范）
     // ------------------------------------------------------------------------
@@ -201,24 +201,30 @@ module bnn_soc_top #(
     wire                             dma_axi_wr_err;
 
     wire                             core_mem_rd_cmd_valid;
-    wire                             core_mem_rd_cmd_ready /* verilator public_flat_rd */;
+    wire                             core_mem_rd_cmd_ready;
     wire [CORE_ADDR_WIDTH-1:0]       core_mem_rd_cmd_addr;
-    wire [DMA_LEN_WIDTH-1:0]         core_mem_rd_cmd_len /* verilator public_flat_rd */;
-    wire                             core_mem_rd_data_valid /* verilator public_flat_rd */;
+    wire [DMA_LEN_WIDTH-1:0]         core_mem_rd_cmd_len;
+    wire                             core_mem_rd_data_valid;
     wire                             core_mem_rd_data_ready;
     wire [DMA_DATA_WIDTH-1:0]        core_mem_rd_data;
     wire                             core_mem_rd_data_last;
 
     wire                             core_mem_wr_cmd_valid;
-    wire                             core_mem_wr_cmd_ready /* verilator public_flat_rd */;
+    wire                             core_mem_wr_cmd_ready;
     wire [CORE_ADDR_WIDTH-1:0]       core_mem_wr_cmd_addr;
     wire [DMA_LEN_WIDTH-1:0]         core_mem_wr_cmd_len;
-    wire                             core_mem_wr_data_valid /* verilator public_flat_rd */;
-    wire                             core_mem_wr_data_ready /* verilator public_flat_rd */;
+    wire                             core_mem_wr_data_valid;
+    wire                             core_mem_wr_data_ready;
     wire [DMA_DATA_WIDTH-1:0]        core_mem_wr_data;
     wire [(DMA_DATA_WIDTH/8)-1:0]    core_mem_wr_data_strb;
     wire                             core_mem_wr_data_last;
-    wire                             core_mem_wr_done /* verilator public_flat_rd */;
+    wire                             core_mem_wr_done;
+
+    // 统一仿真观测状态线（兼容共享仿真顶层）
+    wire                             soc_busy  = core_status_busy || dma_busy;
+    wire                             soc_done  = core_cmd_done;
+    wire                             soc_error = core_cmd_error || dma_axi_rd_err || dma_axi_wr_err;
+    wire                             _unused_soc_obs = &{1'b0, soc_busy, soc_done, soc_error};
 
     // ------------------------------------------------------------------------
     // 1. AXI4-Lite 控制寄存器与 MMIO 单条指令直推单元

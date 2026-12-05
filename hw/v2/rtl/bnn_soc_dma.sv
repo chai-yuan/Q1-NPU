@@ -359,7 +359,7 @@ module bnn_soc_dma #(
     end
 
     // 合成观测状态 rd_state（供仿真探针统计阶段占比）
-    rd_state_t rd_state /* verilator public_flat_rd */;
+    rd_state_t rd_state;
     always_comb begin
         if (reset) begin
             rd_state = RD_IDLE;

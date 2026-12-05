@@ -9,11 +9,9 @@ MODEL     ?= ../../../qwen3-zh-5k.gguf
 BUILD     := build
 DATA_DIR  := tests/case
 SIM       := $(BUILD)/Vbnn_sim_top
-PROFILE   := --trace $(BUILD)/case_trace.json --folded $(BUILD)/case_flame.folded \
-             --report $(DATA_DIR)/memory_profile.txt
 
-FP_PACKAGE := $(wildcard $(RTL_DIR)/bnn_fp_math.sv)
-CORE_RTL   := $(FP_PACKAGE) $(filter-out $(FP_PACKAGE),$(sort $(wildcard $(RTL_DIR)/*.sv)))
+PKG_RTL    := $(wildcard $(RTL_DIR)/q1_pkg.sv $(RTL_DIR)/q1_fp_math.sv $(RTL_DIR)/bnn_fp_math.sv)
+CORE_RTL   := $(PKG_RTL) $(filter-out $(PKG_RTL),$(sort $(wildcard $(RTL_DIR)/*.sv)))
 SIM_RTL    := $(sort $(wildcard ../sim_top/*.sv))
 
 .PHONY: all build test run gen check clean help
@@ -23,19 +21,23 @@ all: build
 build: $(SIM)
 
 $(SIM): $(SIM_RTL) $(CORE_RTL) simple_test_main.cpp Makefile
-	$(VERILATOR) --cc --exe --build --assert -Wall -j $(JOBS) \
+	$(VERILATOR) --cc --exe --build --assert -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -j $(JOBS) \
 		--Mdir $(BUILD) --top-module bnn_sim_top \
 		-CFLAGS "-std=c++17" \
 		$(SIM_RTL) $(CORE_RTL) simple_test_main.cpp
 
-# Run the committed Qwen3 W1A8 case and verify it within the recorded tolerance.
+# Run the regression test matching HW (v2: committed Qwen3 case, v3: end-to-end smoke suite).
 test: $(SIM)
-	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img $(PROFILE)
+ifeq ($(HW),v3)
+	$(PYTHON) tests/test_v3_smoke.py
+else
+	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img
 	$(PYTHON) tests/check_model_case.py $(DATA_DIR)
+endif
 
 # Run the committed case without checking.
 run: $(SIM)
-	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img $(PROFILE)
+	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img
 
 # Regenerate tests/case from the Qwen3 GGUF (requires numpy and the model).
 gen:

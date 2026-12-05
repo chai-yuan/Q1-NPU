@@ -147,7 +147,7 @@ module bnn_top_controller #(
     logic [GROUP_COUNT_WIDTH-1:0] groups;
     logic [ROW_COUNT_WIDTH-1:0] operation_rows, result_rows;
     logic accum, result_valid;
-    logic input_int8 /* verilator public_flat_rd */;
+    logic input_int8;
     logic [1:0] input_mode;
     wire [7:0] opcode = cmd_inst[7:0];
     wire [7:0] rows_m = cmd_inst[15:8];

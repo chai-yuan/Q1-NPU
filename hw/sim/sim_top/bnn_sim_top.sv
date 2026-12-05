@@ -113,14 +113,14 @@ module bnn_sim_top #(
     wire done;
     wire irq;
 
-    // 仿真白盒观测信号（不影响可综合 bnn_soc_top 端口）
-    wire soc_busy   = u_soc.u_soc_ctrl.busy;
+    // 仿真观测状态（通过 q1_soc_top 统一内部状态线，兼容 v2 与 v3）
+    wire soc_busy   = u_soc.soc_busy;
     wire busy       = !reset && (soc_busy || rd_busy || wr_busy);
 
     assign busy_out      = busy;
-    assign cmd_done_out  = !reset && u_soc.core_cmd_done;
-    assign cmd_error_out = !reset && u_soc.core_cmd_error;
-    assign error_out     = !reset && u_soc.u_soc_ctrl.error_flag;
+    assign cmd_done_out  = !reset && u_soc.soc_done;
+    assign cmd_error_out = !reset && u_soc.soc_error;
+    assign error_out     = !reset && u_soc.soc_error;
     assign irq_out       = irq;
 
     bnn_sim_cmd_stream #(
@@ -152,7 +152,7 @@ module bnn_sim_top #(
         .s_axi_control_RRESP   (s_axi_control_RRESP)
     );
 
-    bnn_soc_top #(
+    q1_soc_top #(
         .C_S_AXI_CONTROL_ADDR_WIDTH (C_S_AXI_CONTROL_ADDR_WIDTH),
         .C_S_AXI_CONTROL_DATA_WIDTH (C_S_AXI_CONTROL_DATA_WIDTH),
         .C_M_AXI_GMEM_ID_WIDTH      (C_M_AXI_GMEM_ID_WIDTH),

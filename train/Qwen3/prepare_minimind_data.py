@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Prepare MiniMind Chinese pretrain + SFT datasets and a Qwen2-compatible BPE tokenizer.
+"""Prepare Chinese pretrain + SFT datasets and a Qwen2-compatible BPE tokenizer.
 
-Downloads (streams) ``pretrain_hq.jsonl`` and ``sft_mini_512.jsonl`` from
-``jingyaogong/minimind_dataset`` (or reads local ``.jsonl`` files) and builds:
+Downloads (with resume support) MiniMind datasets such as ``pretrain_t2t.jsonl``
+and ``sft_t2t.jsonl`` (or ``pretrain_t2t_mini.jsonl`` / ``sft_t2t_mini.jsonl``)
+from ``jingyaogong/minimind_dataset`` / ModelScope (or reads one or more local
+``.jsonl`` / ``.jsonl.gz`` files) and streams them into:
 
   - ``tokenizer.json`` (Qwen2 pre-tokenization + ByteLevel BPE, matching sw/util/q1-bpe.c)
   - ``pretrain_train.bin`` / ``pretrain_val.bin`` (uint16 flat token arrays)
@@ -18,6 +20,7 @@ with loss mask = 1 only on ``{assistant}<|im_end|>``.
 """
 
 import argparse
+import gzip
 import json
 import random
 import shutil
@@ -50,6 +53,8 @@ CHAT_USER_PREFIX = "<|im_start|>user\n"
 CHAT_ASST_PREFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 CHAT_TURN_SUFFIX = "<|im_end|>\n"
 
+FLUSH_TOKENS = 1_000_000
+
 
 def format_chat_prompt(user_text: str) -> str:
     """Exact single-turn prompt format used by sw/qwen3/q1-qwen3.c."""
@@ -65,115 +70,143 @@ def clean_pretrain_text(text: str) -> str:
     return text
 
 
-def iter_jsonl_lines(local_path: Path | None, url: str):
-    if local_path is not None:
-        with open(local_path, "rb") as f:
-            for line in f:
-                yield line
-        return
+def build_dataset_url(args, filename: str) -> str:
+    if args.hf_endpoint:
+        endpoint = args.hf_endpoint.rstrip("/")
+        return f"{endpoint}/datasets/{HF_REPO}/resolve/main/{filename}"
+    if args.mirror or args.source == "mirror":
+        return f"https://hf-mirror.com/datasets/{HF_REPO}/resolve/main/{filename}"
+    if args.source == "modelscope":
+        return f"https://www.modelscope.cn/datasets/{MS_REPO}/resolve/master/{filename}"
+    return f"https://huggingface.co/datasets/{HF_REPO}/resolve/main/{filename}"
+
+
+def download_file(url: str, dest: Path, redownload: bool = False) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 0 and not redownload:
+        print(f"[download] reusing cached {dest} ({dest.stat().st_size / 1e6:.1f} MB)", flush=True)
+        return dest
+
+    part = dest.with_suffix(dest.suffix + ".part")
+    if redownload and part.exists():
+        part.unlink()
 
     curl = shutil.which("curl")
+    print(f"[download] fetching {url} -> {dest}", flush=True)
     if curl is not None:
-        proc = subprocess.Popen(
-            [
-                curl,
-                "-fSL",
-                "--retry",
-                "3",
-                "--connect-timeout",
-                "30",
-                "-A",
-                "q1-npu-qwen3-data/2.0",
-                url,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-        got_any = False
-        try:
-            for line in proc.stdout:
-                got_any = True
-                yield line
-        finally:
-            proc.stdout.close()
-            if proc.poll() is None:
-                proc.terminate()
+        cmd = [
+            curl,
+            "-fSL",
+            "-C",
+            "-",
+            "--retry",
+            "5",
+            "--connect-timeout",
+            "30",
+            "-A",
+            "q1-npu-qwen3-data/3.0",
+            "-o",
+            str(part),
+            url,
+        ]
+        subprocess.run(cmd, check=True)
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "q1-npu-qwen3-data/3.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp, open(part, "wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+
+    part.replace(dest)
+    print(f"[download] saved {dest} ({dest.stat().st_size / 1e6:.1f} MB)", flush=True)
+    return dest
+
+
+def open_jsonl(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rb")
+    return open(path, "rb")
+
+
+def iter_pretrain_docs(paths: list[Path], limit: int):
+    count = 0
+    for path in paths:
+        with open_jsonl(path) as f:
+            for raw in f:
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-            err = proc.stderr.read().decode("utf-8", errors="replace").strip()
-            proc.stderr.close()
-        if not got_any and proc.returncode not in (0, None):
-            raise RuntimeError(f"curl failed for {url}: {err}")
-        return
-
-    req = urllib.request.Request(url, headers={"User-Agent": "q1-npu-qwen3-data/2.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        for line in resp:
-            yield line
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                text = clean_pretrain_text(
+                    rec.get("text") or rec.get("content") or rec.get("story_zh") or ""
+                )
+                if len(text) < 20:
+                    continue
+                yield text
+                count += 1
+                if limit > 0 and count >= limit:
+                    return
 
 
-def load_pretrain_docs(local_path: Path | None, url: str, limit: int):
-    docs = []
-    for raw in iter_jsonl_lines(local_path, url):
-        try:
-            rec = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        text = clean_pretrain_text(rec.get("text") or rec.get("story_zh") or "")
-        if len(text) < 20:
-            continue
-        docs.append(text)
-        if len(docs) % 20000 == 0:
-            print(f"[pretrain] loaded {len(docs)} docs", flush=True)
-        if limit > 0 and len(docs) >= limit:
-            break
-    return docs
-
-
-def load_sft_conversations(local_path: Path | None, url: str, limit: int):
-    convs = []
-    for raw in iter_jsonl_lines(local_path, url):
-        try:
-            rec = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        turns = rec.get("conversations")
-        if not isinstance(turns, list) or len(turns) < 2:
-            continue
+def extract_sft_pairs(rec: dict) -> list[tuple[str, str]]:
+    turns = rec.get("conversations")
+    if isinstance(turns, list) and len(turns) >= 2:
         pairs = []
         i = 0
         while i + 1 < len(turns):
             u = turns[i]
             a = turns[i + 1]
-            if (
-                isinstance(u, dict)
-                and isinstance(a, dict)
-                and u.get("role") == "user"
-                and a.get("role") == "assistant"
-            ):
-                uc = (u.get("content") or "").strip()
-                ac = (a.get("content") or "").strip()
-                if uc and ac:
-                    pairs.append((uc, ac))
-                i += 2
-            else:
-                i += 1
-        if not pairs:
-            continue
-        convs.append(pairs)
-        if len(convs) % 20000 == 0:
-            print(f"[sft] loaded {len(convs)} conversations", flush=True)
-        if limit > 0 and len(convs) >= limit:
-            break
-    return convs
+            if isinstance(u, dict) and isinstance(a, dict):
+                u_role = u.get("role") or u.get("from")
+                a_role = a.get("role") or a.get("from")
+                if u_role in ("user", "human") and a_role in ("assistant", "gpt"):
+                    uc = (u.get("content") or u.get("value") or "").strip()
+                    ac = (a.get("content") or a.get("value") or "").strip()
+                    if uc and ac:
+                        pairs.append((uc, ac))
+                    i += 2
+                    continue
+            i += 1
+        return pairs
+
+    # Alpaca-style fallback: instruction / input / output
+    instruction = (rec.get("instruction") or "").strip()
+    output = (rec.get("output") or "").strip()
+    if instruction and output:
+        inp = (rec.get("input") or "").strip()
+        user_text = f"{instruction}\n{inp}" if inp else instruction
+        return [(user_text, output)]
+    return []
 
 
-def build_tokenizer(texts, vocab_size: int) -> Tokenizer:
+def iter_sft_conversations(paths: list[Path], limit: int):
+    count = 0
+    for path in paths:
+        with open_jsonl(path) as f:
+            for raw in f:
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                pairs = extract_sft_pairs(rec)
+                if not pairs:
+                    continue
+                yield pairs
+                count += 1
+                if limit > 0 and count >= limit:
+                    return
+
+
+def reservoir_add(reservoir: list[str], seen: int, item: str, k: int, rng: random.Random) -> int:
+    seen += 1
+    if k <= 0 or len(reservoir) < k:
+        reservoir.append(item)
+    else:
+        j = rng.randrange(seen)
+        if j < k:
+            reservoir[j] = item
+    return seen
+
+
+def build_tokenizer(texts: list[str], vocab_size: int) -> Tokenizer:
     tokenizer = Tokenizer(models.BPE())
     byte_level = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
@@ -196,72 +229,173 @@ def build_tokenizer(texts, vocab_size: int) -> Tokenizer:
     return tokenizer
 
 
-def encode_pretrain(tokenizer: Tokenizer, docs) -> np.ndarray:
+def stream_encode_pretrain(
+    tokenizer: Tokenizer,
+    paths: list[Path],
+    limit: int,
+    val_ratio: float,
+    seed: int,
+    out_dir: Path,
+):
     eos_id = tokenizer.token_to_id("<|endoftext|>")
     if eos_id is None:
         raise RuntimeError("tokenizer is missing <|endoftext|>")
-    ids = array("H")
-    for idx, text in enumerate(docs):
-        ids.extend(tokenizer.encode(text).ids)
-        ids.append(eos_id)
-        if (idx + 1) % 50000 == 0:
-            print(f"[pretrain] tokenized {idx + 1} docs -> {len(ids)} tokens", flush=True)
-    return np.asarray(ids, dtype="<u2")
+
+    rng = random.Random(seed)
+    train_buf = array("H")
+    val_buf = array("H")
+    train_tokens = 0
+    val_tokens = 0
+    docs_seen = 0
+
+    train_path = out_dir / "pretrain_train.bin"
+    val_path = out_dir / "pretrain_val.bin"
+    with open(train_path, "wb") as f_tr, open(val_path, "wb") as f_va:
+        for text in iter_pretrain_docs(paths, limit):
+            ids = tokenizer.encode(text).ids
+            is_val = rng.random() < val_ratio
+            buf = val_buf if is_val else train_buf
+            buf.extend(ids)
+            buf.append(eos_id)
+            docs_seen += 1
+
+            if len(train_buf) >= FLUSH_TOKENS:
+                np.asarray(train_buf, dtype="<u2").tofile(f_tr)
+                train_tokens += len(train_buf)
+                train_buf = array("H")
+            if len(val_buf) >= FLUSH_TOKENS:
+                np.asarray(val_buf, dtype="<u2").tofile(f_va)
+                val_tokens += len(val_buf)
+                val_buf = array("H")
+
+            if docs_seen % 100000 == 0:
+                print(
+                    f"[pretrain] tokenized {docs_seen} docs -> "
+                    f"train={(train_tokens + len(train_buf)) / 1e6:.1f}M, "
+                    f"val={(val_tokens + len(val_buf)) / 1e6:.2f}M tokens",
+                    flush=True,
+                )
+
+        if train_buf:
+            np.asarray(train_buf, dtype="<u2").tofile(f_tr)
+            train_tokens += len(train_buf)
+        if val_buf:
+            np.asarray(val_buf, dtype="<u2").tofile(f_va)
+            val_tokens += len(val_buf)
+
+    if docs_seen < 100:
+        raise RuntimeError(f"too few pretrain docs loaded: {docs_seen}")
+    print(
+        f"[pretrain] saved {docs_seen} docs -> train={train_tokens} tokens, val={val_tokens} tokens",
+        flush=True,
+    )
+    return docs_seen, train_tokens, val_tokens
 
 
-def encode_sft(tokenizer: Tokenizer, convs, max_tokens: int):
+class _SFTWriter:
+    def __init__(self, out_dir: Path, split: str):
+        self.f_tok = open(out_dir / f"sft_{split}_tokens.bin", "wb")
+        self.f_msk = open(out_dir / f"sft_{split}_mask.bin", "wb")
+        self.f_off = open(out_dir / f"sft_{split}_offsets.bin", "wb")
+        self.tok_buf = array("H")
+        self.msk_buf = array("B")
+        self.off_buf = array("I", [0])
+        self.total_tokens = 0
+        self.kept = 0
+
+    def add_sample(self, seq_tokens: list[int], seq_masks: list[int]):
+        if len(seq_tokens) < 8 or sum(seq_masks) <= 0:
+            return
+        next_total = self.total_tokens + len(seq_tokens)
+        if next_total >= (1 << 32):
+            raise RuntimeError("SFT token count exceeds uint32 offset limit")
+        self.tok_buf.extend(seq_tokens)
+        self.msk_buf.extend(seq_masks)
+        self.total_tokens = next_total
+        self.off_buf.append(self.total_tokens)
+        self.kept += 1
+        if len(self.tok_buf) >= FLUSH_TOKENS:
+            self.flush()
+
+    def flush(self):
+        if self.tok_buf:
+            np.asarray(self.tok_buf, dtype="<u2").tofile(self.f_tok)
+            np.asarray(self.msk_buf, dtype=np.uint8).tofile(self.f_msk)
+            self.tok_buf = array("H")
+            self.msk_buf = array("B")
+        if self.off_buf:
+            np.asarray(self.off_buf, dtype="<u4").tofile(self.f_off)
+            self.off_buf = array("I")
+
+    def close(self):
+        self.flush()
+        self.f_tok.close()
+        self.f_msk.close()
+        self.f_off.close()
+
+
+def stream_encode_sft(
+    tokenizer: Tokenizer,
+    paths: list[Path],
+    limit: int,
+    max_tokens: int,
+    val_ratio: float,
+    seed: int,
+    out_dir: Path,
+):
     im_end_id = tokenizer.token_to_id("<|im_end|>")
     if im_end_id is None:
         raise RuntimeError("tokenizer is missing <|im_end|>")
     newline_ids = tokenizer.encode("\n").ids
 
-    all_tokens = array("H")
-    all_masks = array("B")
-    offsets = array("I", [0])
-    kept = 0
+    rng = random.Random(seed + 1)
+    tr = _SFTWriter(out_dir, "train")
+    va = _SFTWriter(out_dir, "val")
+    convs_seen = 0
     dropped = 0
 
-    def flush(seq_tokens, seq_masks):
-        nonlocal kept
-        if len(seq_tokens) >= 8 and sum(seq_masks) > 0:
-            all_tokens.extend(seq_tokens)
-            all_masks.extend(seq_masks)
-            offsets.append(len(all_tokens))
-            kept += 1
+    try:
+        for pairs in iter_sft_conversations(paths, limit):
+            writer = va if rng.random() < val_ratio else tr
+            seq_tokens = []
+            seq_masks = []
+            for user_text, asst_text in pairs:
+                prompt_ids = tokenizer.encode(format_chat_prompt(user_text)).ids
+                asst_ids = tokenizer.encode(asst_text).ids + [im_end_id]
+                turn_tokens = prompt_ids + asst_ids + newline_ids
+                turn_masks = [0] * len(prompt_ids) + [1] * len(asst_ids) + [0] * len(newline_ids)
 
-    for idx, pairs in enumerate(convs):
-        seq_tokens = []
-        seq_masks = []
-        for user_text, asst_text in pairs:
-            prompt_ids = tokenizer.encode(format_chat_prompt(user_text)).ids
-            asst_ids = tokenizer.encode(asst_text).ids + [im_end_id]
-            turn_tokens = prompt_ids + asst_ids + newline_ids
-            turn_masks = [0] * len(prompt_ids) + [1] * len(asst_ids) + [0] * len(newline_ids)
+                if len(turn_tokens) > max_tokens:
+                    dropped += 1
+                    continue
+                if seq_tokens and len(seq_tokens) + len(turn_tokens) > max_tokens:
+                    writer.add_sample(seq_tokens, seq_masks)
+                    seq_tokens = []
+                    seq_masks = []
+                seq_tokens.extend(turn_tokens)
+                seq_masks.extend(turn_masks)
 
-            if len(turn_tokens) > max_tokens:
-                dropped += 1
-                continue
-            if seq_tokens and len(seq_tokens) + len(turn_tokens) > max_tokens:
-                flush(seq_tokens, seq_masks)
-                seq_tokens = []
-                seq_masks = []
-            seq_tokens.extend(turn_tokens)
-            seq_masks.extend(turn_masks)
+            writer.add_sample(seq_tokens, seq_masks)
+            convs_seen += 1
+            if convs_seen % 100000 == 0:
+                print(
+                    f"[sft] tokenized {convs_seen} convs -> "
+                    f"train={tr.kept} ({tr.total_tokens / 1e6:.1f}M tok), "
+                    f"val={va.kept} ({va.total_tokens / 1e6:.2f}M tok), dropped={dropped}",
+                    flush=True,
+                )
+    finally:
+        tr.close()
+        va.close()
 
-        flush(seq_tokens, seq_masks)
-        if (idx + 1) % 50000 == 0:
-            print(
-                f"[sft] tokenized {idx + 1} convs -> kept {kept} samples, {len(all_tokens)} tokens",
-                flush=True,
-            )
-
-    return (
-        np.asarray(all_tokens, dtype="<u2"),
-        np.asarray(all_masks, dtype=np.uint8),
-        np.asarray(offsets, dtype="<u4"),
-        kept,
-        dropped,
+    if convs_seen < 100:
+        raise RuntimeError(f"too few SFT conversations loaded: {convs_seen}")
+    print(
+        f"[sft] saved {convs_seen} convs -> train={tr.kept} ({tr.total_tokens} tokens), "
+        f"val={va.kept} ({va.total_tokens} tokens), dropped={dropped}",
+        flush=True,
     )
+    return tr.kept, tr.total_tokens, va.kept, va.total_tokens
 
 
 def main():
@@ -279,58 +413,74 @@ def main():
         action="store_true",
         help="Shortcut for --source mirror (hf-mirror.com)",
     )
-    parser.add_argument("--pretrain-file", type=Path, default=None)
-    parser.add_argument("--sft-file", type=Path, default=None)
-    parser.add_argument("--pretrain-docs", type=int, default=200000)
-    parser.add_argument("--sft-convs", type=int, default=100000)
+    parser.add_argument(
+        "--pretrain-dataset",
+        default="pretrain_t2t.jsonl",
+        help="Dataset filename in minimind_dataset repo (e.g. pretrain_t2t.jsonl, pretrain_t2t_mini.jsonl)",
+    )
+    parser.add_argument(
+        "--sft-dataset",
+        default="sft_t2t.jsonl",
+        help="Dataset filename in minimind_dataset repo (e.g. sft_t2t.jsonl, sft_t2t_mini.jsonl)",
+    )
+    parser.add_argument(
+        "--pretrain-file",
+        type=Path,
+        action="append",
+        default=None,
+        help="Local pretrain .jsonl/.jsonl.gz file (repeatable to merge multiple corpora)",
+    )
+    parser.add_argument(
+        "--sft-file",
+        type=Path,
+        action="append",
+        default=None,
+        help="Local SFT .jsonl/.jsonl.gz file (repeatable to merge multiple corpora)",
+    )
+    parser.add_argument("--redownload", action="store_true", help="Force re-downloading cached raw files")
+    parser.add_argument(
+        "--pretrain-docs",
+        type=int,
+        default=0,
+        help="Max pretrain docs to process (0 = all docs in source)",
+    )
+    parser.add_argument(
+        "--sft-convs",
+        type=int,
+        default=0,
+        help="Max SFT conversations to process (0 = all conversations in source)",
+    )
     parser.add_argument("--skip-pretrain", action="store_true")
     parser.add_argument("--skip-sft", action="store_true")
-    parser.add_argument("--vocab-size", type=int, default=6400)
+    parser.add_argument("--vocab-size", type=int, default=16384)
     parser.add_argument("--tokenizer", type=Path, default=None, help="Reuse an existing tokenizer.json")
-    parser.add_argument("--tokenizer-sample", type=int, default=60000)
-    parser.add_argument("--max-sft-tokens", type=int, default=384)
+    parser.add_argument("--tokenizer-sample", type=int, default=150000)
+    parser.add_argument("--max-sft-tokens", type=int, default=512)
     parser.add_argument("--val-ratio", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=20261203)
     args = parser.parse_args()
 
-    if args.hf_endpoint:
-        endpoint = args.hf_endpoint.rstrip("/")
-        pretrain_url = f"{endpoint}/datasets/{HF_REPO}/resolve/main/pretrain_t2t_mini.jsonl"
-        sft_url = f"{endpoint}/datasets/{HF_REPO}/resolve/main/sft_t2t_mini.jsonl"
-    elif args.mirror or args.source == "mirror":
-        pretrain_url = f"https://hf-mirror.com/datasets/{HF_REPO}/resolve/main/pretrain_t2t_mini.jsonl"
-        sft_url = f"https://hf-mirror.com/datasets/{HF_REPO}/resolve/main/sft_t2t_mini.jsonl"
-    elif args.source == "modelscope":
-        pretrain_url = f"https://www.modelscope.cn/datasets/{MS_REPO}/resolve/master/pretrain_t2t_mini.jsonl"
-        sft_url = f"https://www.modelscope.cn/datasets/{MS_REPO}/resolve/master/sft_t2t_mini.jsonl"
-    else:
-        pretrain_url = f"https://huggingface.co/datasets/{HF_REPO}/resolve/main/pretrain_t2t_mini.jsonl"
-        sft_url = f"https://huggingface.co/datasets/{HF_REPO}/resolve/main/sft_t2t_mini.jsonl"
+    if args.vocab_size > 65535:
+        raise SystemExit("--vocab-size must be <= 65535 (tokens are stored as uint16)")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    rng = random.Random(args.seed)
+    raw_dir = args.out_dir / "raw"
 
-    pretrain_docs = []
+    pretrain_paths: list[Path] = []
     if not args.skip_pretrain:
-        src = str(args.pretrain_file) if args.pretrain_file else pretrain_url
-        print(f"loading up to {args.pretrain_docs} pretrain docs from {src}", flush=True)
-        pretrain_docs = load_pretrain_docs(args.pretrain_file, pretrain_url, args.pretrain_docs)
-        if len(pretrain_docs) < 100:
-            raise RuntimeError(f"too few pretrain docs loaded: {len(pretrain_docs)}")
-        print(
-            f"[pretrain] {len(pretrain_docs)} docs, "
-            f"{sum(map(len, pretrain_docs)) / 1e6:.1f}M chars",
-            flush=True,
-        )
+        if args.pretrain_file:
+            pretrain_paths = list(args.pretrain_file)
+        else:
+            url = build_dataset_url(args, args.pretrain_dataset)
+            pretrain_paths = [download_file(url, raw_dir / args.pretrain_dataset, args.redownload)]
 
-    sft_convs = []
+    sft_paths: list[Path] = []
     if not args.skip_sft:
-        src = str(args.sft_file) if args.sft_file else sft_url
-        print(f"loading up to {args.sft_convs} SFT conversations from {src}", flush=True)
-        sft_convs = load_sft_conversations(args.sft_file, sft_url, args.sft_convs)
-        if len(sft_convs) < 100:
-            raise RuntimeError(f"too few SFT conversations loaded: {len(sft_convs)}")
-        print(f"[sft] {len(sft_convs)} conversations loaded", flush=True)
+        if args.sft_file:
+            sft_paths = list(args.sft_file)
+        else:
+            url = build_dataset_url(args, args.sft_dataset)
+            sft_paths = [download_file(url, raw_dir / args.sft_dataset, args.redownload)]
 
     tokenizer_path = args.out_dir / "tokenizer.json"
     if args.tokenizer is not None:
@@ -338,16 +488,27 @@ def main():
         tokenizer_path.write_text(tokenizer.to_str(), encoding="utf-8")
         print(f"reused tokenizer from {args.tokenizer} (vocab={tokenizer.get_vocab_size()})", flush=True)
     else:
-        corpus = list(pretrain_docs)
-        for pairs in sft_convs[: min(len(sft_convs), 30000)]:
-            for u, a in pairs:
-                corpus.append(u + "\n" + a)
-        if not corpus:
+        rng = random.Random(args.seed)
+        reservoir: list[str] = []
+        seen = 0
+        if pretrain_paths:
+            print(f"[tokenizer] sampling from {len(pretrain_paths)} pretrain file(s)...", flush=True)
+            for text in iter_pretrain_docs(pretrain_paths, args.pretrain_docs):
+                seen = reservoir_add(reservoir, seen, text, args.tokenizer_sample, rng)
+        if sft_paths:
+            print(f"[tokenizer] sampling from {len(sft_paths)} SFT file(s)...", flush=True)
+            sft_cap = min(args.sft_convs, 60000) if args.sft_convs > 0 else 60000
+            for pairs in iter_sft_conversations(sft_paths, sft_cap):
+                for u, a in pairs:
+                    seen = reservoir_add(reservoir, seen, u + "\n" + a, args.tokenizer_sample, rng)
+        if not reservoir:
             raise RuntimeError("no texts available to train tokenizer")
-        if args.tokenizer_sample and len(corpus) > args.tokenizer_sample:
-            corpus = rng.sample(corpus, args.tokenizer_sample)
-        print(f"training BPE vocab={args.vocab_size} on {len(corpus)} samples", flush=True)
-        tokenizer = build_tokenizer(corpus, args.vocab_size)
+        print(
+            f"[tokenizer] training BPE vocab={args.vocab_size} on {len(reservoir)} sampled texts "
+            f"(from {seen} total)",
+            flush=True,
+        )
+        tokenizer = build_tokenizer(reservoir, args.vocab_size)
         tokenizer_path.write_text(tokenizer.to_str(), encoding="utf-8")
 
     meta = {
@@ -357,48 +518,28 @@ def main():
         "im_end_id": tokenizer.token_to_id("<|im_end|>"),
     }
 
-    if pretrain_docs:
-        rng.shuffle(pretrain_docs)
-        val_n = max(50, int(len(pretrain_docs) * args.val_ratio))
-        val_docs = pretrain_docs[:val_n]
-        train_docs = pretrain_docs[val_n:]
-        train_ids = encode_pretrain(tokenizer, train_docs)
-        val_ids = encode_pretrain(tokenizer, val_docs)
-        train_ids.tofile(args.out_dir / "pretrain_train.bin")
-        val_ids.tofile(args.out_dir / "pretrain_val.bin")
-        meta["pretrain_train_tokens"] = int(len(train_ids))
-        meta["pretrain_val_tokens"] = int(len(val_ids))
-        print(
-            f"[pretrain] saved train={len(train_ids)} tokens, val={len(val_ids)} tokens",
-            flush=True,
+    if pretrain_paths:
+        docs_seen, tr_tok, va_tok = stream_encode_pretrain(
+            tokenizer, pretrain_paths, args.pretrain_docs, args.val_ratio, args.seed, args.out_dir
         )
+        meta["pretrain_docs"] = int(docs_seen)
+        meta["pretrain_train_tokens"] = int(tr_tok)
+        meta["pretrain_val_tokens"] = int(va_tok)
 
-    if sft_convs:
-        rng.shuffle(sft_convs)
-        val_n = max(50, int(len(sft_convs) * args.val_ratio))
-        val_convs = sft_convs[:val_n]
-        train_convs = sft_convs[val_n:]
-        tr_tok, tr_msk, tr_off, tr_kept, tr_drop = encode_sft(
-            tokenizer, train_convs, args.max_sft_tokens
+    if sft_paths:
+        tr_kept, tr_tok, va_kept, va_tok = stream_encode_sft(
+            tokenizer,
+            sft_paths,
+            args.sft_convs,
+            args.max_sft_tokens,
+            args.val_ratio,
+            args.seed,
+            args.out_dir,
         )
-        va_tok, va_msk, va_off, va_kept, va_drop = encode_sft(
-            tokenizer, val_convs, args.max_sft_tokens
-        )
-        tr_tok.tofile(args.out_dir / "sft_train_tokens.bin")
-        tr_msk.tofile(args.out_dir / "sft_train_mask.bin")
-        tr_off.tofile(args.out_dir / "sft_train_offsets.bin")
-        va_tok.tofile(args.out_dir / "sft_val_tokens.bin")
-        va_msk.tofile(args.out_dir / "sft_val_mask.bin")
-        va_off.tofile(args.out_dir / "sft_val_offsets.bin")
         meta["sft_train_convs"] = int(tr_kept)
-        meta["sft_train_tokens"] = int(len(tr_tok))
+        meta["sft_train_tokens"] = int(tr_tok)
         meta["sft_val_convs"] = int(va_kept)
-        meta["sft_val_tokens"] = int(len(va_tok))
-        print(
-            f"[sft] saved train={tr_kept} convs ({len(tr_tok)} tokens, dropped {tr_drop}), "
-            f"val={va_kept} convs ({len(va_tok)} tokens, dropped {va_drop})",
-            flush=True,
-        )
+        meta["sft_val_tokens"] = int(va_tok)
 
     (args.out_dir / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"

@@ -32,33 +32,63 @@ from qwen3_torch import Qwen3Model
 
 BASE = Path(__file__).resolve().parent
 PRESETS = {
-    # hidden, layers, ffn, heads, kv_heads  (all 128-aligned)
-    "micro": (256, 4, 768, 2, 2),
-    "nano": (256, 6, 768, 2, 2),
-    "tiny": (512, 8, 1536, 4, 2),
-    "small": (512, 12, 1536, 4, 2),
+    # hidden, layers, ffn, heads, kv_heads  (all 128-aligned for Q1_0 GGUF)
+    "micro": (256, 4, 768, 2, 2),      # ~5.0M  (vocab 6.4k)
+    "nano": (256, 6, 768, 2, 2),       # ~6.8M  (vocab 6.4k)
+    "tiny": (512, 8, 1536, 4, 2),      # ~34M   (vocab 16k)
+    "small": (512, 12, 1536, 4, 2),    # ~47M   (vocab 16k)
+    "medium": (768, 12, 2048, 6, 2),   # ~88M   (vocab 16k)
+    "base": (768, 16, 2304, 6, 2),     # ~123M  (vocab 16k)
+    "large": (1024, 20, 2816, 8, 2),   # ~242M  (vocab 16k)
+    "xl": (1024, 28, 3072, 8, 4),      # ~369M  (vocab 16k)
+}
+PRESET_DEFAULT_LR = {
+    "micro": (1.5e-3, 1.5e-4),
+    "nano": (1.5e-3, 1.5e-4),
+    "tiny": (1.0e-3, 1.0e-4),
+    "small": (1.0e-3, 1.0e-4),
+    "medium": (6.0e-4, 6.0e-5),
+    "base": (6.0e-4, 6.0e-5),
+    "large": (4.0e-4, 4.0e-5),
+    "xl": (4.0e-4, 4.0e-5),
 }
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["pretrain", "sft"], default="pretrain")
-    parser.add_argument("--preset", choices=sorted(PRESETS), default="nano")
+    parser.add_argument("--preset", choices=list(PRESETS), default="medium")
     parser.add_argument("--data-dir", type=Path, default=BASE / "data-minimind")
     parser.add_argument("--tokenizer", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument(
+        "--dtype",
+        choices=["auto", "fp32", "fp16", "bf16"],
+        default="auto",
+        help="Compute precision on CUDA ('auto' selects bf16 on sm>=80, fp16 on sm>=70, fp32 on older GPUs)",
+    )
     parser.add_argument("--qat", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--grad-checkpoint",
+        action="store_true",
+        help="Enable activation gradient checkpointing to cut VRAM usage on larger models / FP32 GPUs",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Use torch.compile() on the model (best on newer CUDA GPUs)",
+    )
 
     # Sequence / batch / schedule
-    parser.add_argument("--seq", type=int, default=256)
+    parser.add_argument("--seq", type=int, default=512)
     parser.add_argument("--batch", type=int, default=8)
-    parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--steps", type=int, default=30000)
     parser.add_argument("--lr-period", type=int, default=0)
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--min-lr", type=float, default=None)
-    parser.add_argument("--warmup", type=int, default=200)
+    parser.add_argument("--warmup", type=int, default=500)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--clip", type=float, default=1.0)
 
@@ -243,22 +273,49 @@ class SFTBatchCursor:
         self._order = self._make_order(self.epoch)
 
 
-def autocast_ctx(device: torch.device):
+def resolve_dtype(choice: str, device: torch.device) -> str:
+    if device.type != "cuda":
+        return "fp32"
+    if choice == "auto":
+        major, _minor = torch.cuda.get_device_capability(device)
+        if major >= 8 and torch.cuda.is_bf16_supported():
+            return "bf16"
+        if major >= 7:
+            return "fp16"
+        return "fp32"
+    if choice == "bf16" and not torch.cuda.is_bf16_supported():
+        raise SystemExit(
+            "--dtype bf16 requested, but this GPU does not support bfloat16; "
+            "use --dtype fp32 or --dtype auto"
+        )
+    return choice
+
+
+def autocast_ctx(device: torch.device, dtype_name: str):
     if device.type == "cuda":
-        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if dtype_name == "bf16":
+            return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if dtype_name == "fp16":
+            return torch.amp.autocast(device_type="cuda", dtype=torch.float16)
     return contextlib.nullcontext()
 
 
+def to_device(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    if device.type == "cuda":
+        return tensor.pin_memory().to(device, non_blocking=True)
+    return tensor.to(device)
+
+
 @torch.no_grad()
-def estimate_loss(model, mode, data, args, device):
+def estimate_loss(model, mode, data, args, device, dtype_name: str):
     model.eval()
     losses = []
     if mode == "pretrain":
         gen = torch.Generator().manual_seed(1234)
         for _ in range(args.eval_iters):
             x, y = get_pretrain_batch(data, args.batch, args.seq, gen)
-            x, y = x.to(device), y.to(device)
-            with autocast_ctx(device):
+            x, y = to_device(x, device), to_device(y, device)
+            with autocast_ctx(device, dtype_name):
                 logits = model(x)
                 loss = F.cross_entropy(logits.view(-1, model.config.vocab_size), y.view(-1))
             losses.append(loss.item())
@@ -266,8 +323,8 @@ def estimate_loss(model, mode, data, args, device):
         cursor = SFTBatchCursor(data.count, seed=1234)
         for _ in range(args.eval_iters):
             x, y = data.sample_batch(args.batch, args.seq, cursor.next_indices(args.batch))
-            x, y = x.to(device), y.to(device)
-            with autocast_ctx(device):
+            x, y = to_device(x, device), to_device(y, device)
+            with autocast_ctx(device, dtype_name):
                 logits = model(x)
                 loss = F.cross_entropy(
                     logits.view(-1, model.config.vocab_size),
@@ -284,9 +341,11 @@ def atomic_save_checkpoint(
     path: Path,
     model: Qwen3Model,
     optimizer,
+    scaler,
     step: int,
     elapsed_sec: float,
     tokens_seen: int,
+    best_val_loss: float,
     args,
     config: Qwen3Config,
     lr_period: int,
@@ -298,9 +357,11 @@ def atomic_save_checkpoint(
     payload = {
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict() if scaler.is_enabled() else None,
         "step": step,
         "elapsed_sec": elapsed_sec,
         "tokens_seen": tokens_seen,
+        "best_val_loss": best_val_loss,
         "config": dataclasses.asdict(config),
         "preset": args.preset,
         "mode": args.mode,
@@ -340,7 +401,8 @@ def main():
     if args.out_dir is None:
         args.out_dir = BASE / "out" / f"{args.preset}-{args.mode}"
     if args.lr is None:
-        args.lr = 1.5e-3 if args.mode == "pretrain" else 1.5e-4
+        pretrain_lr, sft_lr = PRESET_DEFAULT_LR[args.preset]
+        args.lr = pretrain_lr if args.mode == "pretrain" else sft_lr
     if args.min_lr is None:
         args.min_lr = args.lr * 0.1
     if args.eos_token is None:
@@ -349,8 +411,12 @@ def main():
         args.sample_prompt = "你好，请介绍一下你自己。" if args.mode == "sft" else "从前，有一个"
 
     device = resolve_device(args.device)
+    dtype_name = resolve_dtype(args.dtype, device)
     if device.type == "cpu":
         torch.set_num_threads(args.threads)
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
@@ -369,33 +435,46 @@ def main():
                 f"Run prepare_minimind_data.py first or pass --data-dir / --tokenizer."
             )
         tokenizer = None
-        vocab_size = 6400
+        vocab_size = 16384
         eos_id = 0
         im_end_id = 2
 
     config = build_config(args, vocab_size)
-    model = Qwen3Model(config, qat=args.qat).to(device)
-    optimizer = make_optimizer(model, args.lr, args.weight_decay)
+    raw_model = Qwen3Model(config, qat=args.qat, grad_checkpoint=args.grad_checkpoint).to(device)
+    model = torch.compile(raw_model) if args.compile else raw_model
+    optimizer = make_optimizer(raw_model, args.lr, args.weight_decay)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and dtype_name == "fp16"))
 
     eff_tokens_per_step = args.batch * args.grad_accum * args.seq
+    gpu_info = ""
+    if device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        gpu_info = (
+            f" gpu={props.name!r} sm={props.major}.{props.minor} "
+            f"vram={props.total_memory / (1024 ** 3):.1f}GB"
+        )
     print(
-        f"mode={args.mode} preset={args.preset} qat={args.qat} device={device} "
-        f"params={model.parameter_count() / 1e6:.2f}M vocab={vocab_size} "
+        f"mode={args.mode} preset={args.preset} qat={args.qat} device={device} dtype={dtype_name}"
+        f"{gpu_info} grad_ckpt={args.grad_checkpoint}\n"
+        f"params={raw_model.parameter_count() / 1e6:.2f}M vocab={vocab_size} "
         f"layers={config.num_hidden_layers} hidden={config.hidden_size} ffn={config.intermediate_size} "
-        f"seq={args.seq} batch={args.batch}x{args.grad_accum} ({eff_tokens_per_step} tok/step)",
+        f"seq={args.seq} batch={args.batch}x{args.grad_accum} ({eff_tokens_per_step} tok/step) lr={args.lr:.2e}",
         flush=True,
     )
 
     if args.benchmark:
         model.train()
         gen = torch.Generator().manual_seed(args.seed)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
         for _ in range(2):
-            x = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
-            y = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
-            with autocast_ctx(device):
+            x = to_device(torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen), device)
+            y = to_device(torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen), device)
+            with autocast_ctx(device, dtype_name):
                 loss = F.cross_entropy(model(x).view(-1, vocab_size), y.view(-1))
-            loss.backward()
-            optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
             optimizer.zero_grad(set_to_none=True)
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -403,21 +482,27 @@ def main():
         n_iters = 5
         tokens = 0
         for _ in range(n_iters):
-            x = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
-            y = torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen).to(device)
-            with autocast_ctx(device):
+            x = to_device(torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen), device)
+            y = to_device(torch.randint(0, vocab_size, (args.batch, args.seq), generator=gen), device)
+            with autocast_ctx(device, dtype_name):
                 loss = F.cross_entropy(model(x).view(-1, vocab_size), y.view(-1))
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-            optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.clip)
+            scaler.step(optimizer)
+            scaler.update()
             optimizer.zero_grad(set_to_none=True)
             tokens += x.numel()
         if device.type == "cuda":
             torch.cuda.synchronize()
         elapsed = time.time() - t0
         tps = tokens / elapsed
+        mem_str = ""
+        if device.type == "cuda":
+            peak_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+            mem_str = f", peak_vram={peak_gb:.2f}GB"
         print(
-            f"benchmark: {tps:.1f} tokens/s, {elapsed / n_iters:.3f} s/microbatch, "
+            f"benchmark: {tps:.1f} tokens/s, {elapsed / n_iters:.3f} s/microbatch{mem_str}, "
             f"24h ≈ {tps * 86400 / 1e6:.1f}M tokens, 72h ≈ {tps * 86400 * 3 / 1e6:.1f}M tokens",
             flush=True,
         )
@@ -437,6 +522,7 @@ def main():
     start_step = 0
     prior_elapsed = 0.0
     tokens_seen = 0
+    best_val_loss = float("inf")
     lr_period = args.lr_period or args.steps
     generator = torch.Generator().manual_seed(args.seed)
     saved_sft_cursor = None
@@ -452,11 +538,14 @@ def main():
                 f"checkpoint mode is {ckpt.get('mode')}, but --mode is {args.mode}. "
                 f"Use --init-from {resume_path} with a new --out-dir to switch stages."
             )
-        model.load_state_dict(ckpt["model"])
+        raw_model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
+        if scaler.is_enabled() and ckpt.get("scaler") is not None:
+            scaler.load_state_dict(ckpt["scaler"])
         start_step = int(ckpt["step"]) + 1
         prior_elapsed = float(ckpt.get("elapsed_sec", 0.0))
         tokens_seen = int(ckpt.get("tokens_seen", start_step * eff_tokens_per_step))
+        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
         if not args.lr_period:
             lr_period = int(ckpt.get("lr_period", lr_period))
         if ckpt.get("rng_state") is not None:
@@ -471,7 +560,7 @@ def main():
         ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
         if ckpt.get("config") != dataclasses.asdict(config):
             raise SystemExit(f"--init-from config in {args.init_from} does not match current model")
-        model.load_state_dict(ckpt["model"])
+        raw_model.load_state_dict(ckpt["model"])
         print(f"initialized model weights from {args.init_from} (fresh {args.mode} run)", flush=True)
 
     def run_export():
@@ -480,7 +569,7 @@ def main():
         default_name = f"qwen3-zh-{args.preset}-{args.mode}.gguf"
         out_path = args.export or (args.out_dir / default_name)
         export_model(
-            model,
+            raw_model,
             config,
             args.tokenizer,
             out_path,
@@ -552,13 +641,14 @@ def main():
             stop_ids = [i for i in (eos_id, im_end_id) if i is not None]
         prompt_ids = tokenizer.encode(prompt_text).ids
         toks = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-        out = model.generate(
-            toks,
-            args.sample_tokens,
-            eos_ids=stop_ids,
-            temperature=args.sample_temp,
-            top_k=args.sample_top_k,
-        )
+        with autocast_ctx(device, dtype_name):
+            out = raw_model.generate(
+                toks,
+                args.sample_tokens,
+                eos_ids=stop_ids,
+                temperature=args.sample_temp,
+                top_k=args.sample_top_k,
+            )
         new_ids = out[0, len(prompt_ids) :].tolist()
         reply = tokenizer.decode(new_ids, skip_special_tokens=True)
         print(f"sample [{args.sample_prompt!r}] -> {reply!r}", flush=True)
@@ -583,8 +673,8 @@ def main():
             else:
                 idx = sft_cursor.next_indices(args.batch)
                 x, y = train_data.sample_batch(args.batch, args.seq, idx)
-            x, y = x.to(device), y.to(device)
-            with autocast_ctx(device):
+            x, y = to_device(x, device), to_device(y, device)
+            with autocast_ctx(device, dtype_name):
                 logits = model(x)
                 loss = F.cross_entropy(
                     logits.view(-1, vocab_size),
@@ -592,11 +682,13 @@ def main():
                     ignore_index=-100,
                 )
             if torch.isfinite(loss):
-                (loss / args.grad_accum).backward()
+                scaler.scale(loss / args.grad_accum).backward()
                 step_loss += loss.item() / args.grad_accum
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-        optimizer.step()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.clip)
+        scaler.step(optimizer)
+        scaler.update()
 
         last_completed_step = step
         tokens_seen += eff_tokens_per_step
@@ -607,6 +699,9 @@ def main():
             steps_done = max(1, step - last_log_step)
             rate = (eff_tokens_per_step * steps_done) / max(now - last_log_time, 1e-9)
             extra = f" epoch {sft_cursor.epoch}" if sft_cursor is not None else ""
+            if device.type == "cuda":
+                vram_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+                extra += f" vram {vram_gb:.2f}GB"
             print(
                 f"step {step}/{args.steps} loss {step_loss:.4f} lr {lr:.2e} "
                 f"tok/s {rate:.0f} seen {tokens_seen / 1e6:.2f}M total {format_duration(total_elapsed)}{extra}",
@@ -616,9 +711,28 @@ def main():
             last_log_step = step
 
         if step > start_step and step % args.eval_every == 0:
-            tr_loss = estimate_loss(model, args.mode, train_data, args, device)
-            va_loss = estimate_loss(model, args.mode, val_data, args, device)
-            print(f"eval step {step}: train {tr_loss:.4f} val {va_loss:.4f}", flush=True)
+            tr_loss = estimate_loss(raw_model, args.mode, train_data, args, device, dtype_name)
+            va_loss = estimate_loss(raw_model, args.mode, val_data, args, device, dtype_name)
+            marker = ""
+            if va_loss < best_val_loss:
+                best_val_loss = va_loss
+                atomic_save_checkpoint(
+                    args.out_dir / "best.pt",
+                    raw_model,
+                    optimizer,
+                    scaler,
+                    step,
+                    total_elapsed,
+                    tokens_seen,
+                    best_val_loss,
+                    args,
+                    config,
+                    lr_period,
+                    generator,
+                    sft_cursor,
+                )
+                marker = " [best]"
+            print(f"eval step {step}: train {tr_loss:.4f} val {va_loss:.4f}{marker}", flush=True)
             run_sample()
             model.train()
 
@@ -627,11 +741,13 @@ def main():
         if need_step_save or need_time_save or stop_requested:
             atomic_save_checkpoint(
                 args.out_dir / "latest.pt",
-                model,
+                raw_model,
                 optimizer,
+                scaler,
                 step,
                 total_elapsed,
                 tokens_seen,
+                best_val_loss,
                 args,
                 config,
                 lr_period,
@@ -650,11 +766,13 @@ def main():
     total_elapsed = prior_elapsed + (time.time() - session_start)
     atomic_save_checkpoint(
         args.out_dir / "final.pt",
-        model,
+        raw_model,
         optimizer,
+        scaler,
         last_completed_step,
         total_elapsed,
         tokens_seen,
+        best_val_loss,
         args,
         config,
         lr_period,
@@ -663,11 +781,13 @@ def main():
     )
     atomic_save_checkpoint(
         args.out_dir / "latest.pt",
-        model,
+        raw_model,
         optimizer,
+        scaler,
         last_completed_step,
         total_elapsed,
         tokens_seen,
+        best_val_loss,
         args,
         config,
         lr_period,
@@ -681,6 +801,8 @@ def main():
                 "args": {
                     k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
                 },
+                "dtype": dtype_name,
+                "best_val_loss": best_val_loss if math.isfinite(best_val_loss) else None,
                 "total_elapsed_sec": total_elapsed,
                 "tokens_seen": tokens_seen,
             },

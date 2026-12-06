@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Qwen3-shaped PyTorch model with Q1_0 QAT (STE) for GGUF export."""
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from qwen3_gguf import GROUP, Qwen3Config
 
@@ -16,7 +19,7 @@ def fake_q1_0(weight: torch.Tensor) -> torch.Tensor:
     Gradients pass straight through to the latent FP32 master weights.
     """
     w_g = weight.view(weight.shape[0], -1, GROUP)
-    scale = w_g.abs().mean(dim=-1, keepdim=True)
+    scale = w_g.float().abs().mean(dim=-1, keepdim=True).to(weight.dtype)
     q = torch.where(w_g >= 0, scale, -scale).view_as(weight)
     return weight + (q - weight).detach()
 
@@ -40,7 +43,9 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+        x_f = x.float()
+        y = x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + self.eps)
+        return y.to(x.dtype) * self.weight
 
 
 def build_rope(head_dim: int, max_seq: int, base: float):
@@ -112,11 +117,12 @@ class Block(nn.Module):
 
 
 class Qwen3Model(nn.Module):
-    def __init__(self, config: Qwen3Config, qat: bool = True):
+    def __init__(self, config: Qwen3Config, qat: bool = True, grad_checkpoint: bool = False):
         super().__init__()
         config.validate()
         self.config = config
         self.qat = qat
+        self.grad_checkpoint = grad_checkpoint
         self.token_embd = nn.Embedding(config.vocab_size, config.hidden_size)
         self.blocks = nn.ModuleList(
             [Block(config, qat=qat) for _ in range(config.num_hidden_layers)]
@@ -126,6 +132,11 @@ class Qwen3Model(nn.Module):
         self.lm_head.weight = self.token_embd.weight
 
         self.apply(self._init_weights)
+        # Scale residual output projections for stable training in deeper models
+        resid_std = 0.02 / math.sqrt(2.0 * config.num_hidden_layers)
+        for block in self.blocks:
+            nn.init.normal_(block.attn.wo.weight, mean=0.0, std=resid_std)
+            nn.init.normal_(block.ffn_down.weight, mean=0.0, std=resid_std)
         self.lm_head.weight = self.token_embd.weight
         cos, sin = build_rope(
             config.head_dim, config.max_position_embeddings, config.rope_theta
@@ -155,7 +166,10 @@ class Qwen3Model(nn.Module):
         cos = self.rope_cos[:seq][None, None, :, :].to(dtype=x.dtype)
         sin = self.rope_sin[:seq][None, None, :, :].to(dtype=x.dtype)
         for block in self.blocks:
-            x = block(x, cos, sin)
+            if self.grad_checkpoint and self.training:
+                x = checkpoint(block, x, cos, sin, use_reentrant=False)
+            else:
+                x = block(x, cos, sin)
         return F.linear(self.output_norm(x), emb_w)
 
     @torch.no_grad()

@@ -251,6 +251,26 @@ static void print_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const Q1_L
             st.accel.submit_calls, st.accel.matmul_ops, st.accel.epilogue_sw_ops,
             st.accel.logical_macs,
             st.accel.hw_insns, st.accel.hw_cycles);
+
+    if (st.accel.hw_counter_count > 0u) {
+        fprintf(stderr, "HW Perf Counters:\n");
+        for (uint32_t i = 0; i < st.accel.hw_counter_count; i++) {
+            const Q1_PerfCounter* c = &st.accel.hw_counters[i];
+            const char* name = c->name ? c->name : "unknown";
+            if (c->unit == Q1_COUNTER_CYCLES &&
+                strcmp(name, "cycles") != 0 &&
+                st.accel.hw_cycles > 0u) {
+                double pct = 100.0 * (double)c->value / (double)st.accel.hw_cycles;
+                fprintf(stderr, "  %-17s : %12" PRIu64 " (%5.1f%% of cycles)\n",
+                        name, c->value, pct);
+            } else if (c->unit == Q1_COUNTER_BYTES) {
+                fprintf(stderr, "  %-17s : %12" PRIu64 " B (%.2f MiB)\n",
+                        name, c->value, (double)c->value / (1024.0 * 1024.0));
+            } else {
+                fprintf(stderr, "  %-17s : %12" PRIu64 "\n", name, c->value);
+            }
+        }
+    }
 }
 
 int main(int argc, char** argv) {

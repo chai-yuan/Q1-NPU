@@ -136,13 +136,18 @@ typedef struct {
     uint32_t tile_k;         /* 单次硬件点积特征组宽 */
 } Q1_Caps;
 
+#define Q1_MAX_HW_COUNTERS 16u
+
 typedef struct {
     uint64_t submit_calls;    /* 硬件指令流提交次数（反映跨算子合并度） */
     uint64_t matmul_ops;      /* 累计执行的逻辑 MatMul 算子个数 */
     uint64_t epilogue_sw_ops; /* 触发后端软件后处理兜底的算子个数 */
     uint64_t logical_macs;    /* 累计逻辑乘加数 sum(M * N * K) */
     uint64_t hw_insns;        /* 累计提交给硬件执行的指令条数（纯软件后端为 0） */
-    uint64_t hw_cycles;       /* 硬件周期计数器累计增量（纯软件后端为 0） */
+    uint64_t hw_cycles;       /* 硬件周期计数器累计值（纯软件后端为 0） */
+
+    uint32_t       hw_counter_count;                /* 硬件自描述计数器有效条数（纯软件后端为 0） */
+    Q1_PerfCounter hw_counters[Q1_MAX_HW_COUNTERS]; /* 底层硬件性能计数器快照（版本无关） */
 } Q1_Perf;
 
 /* 权重创建描述。Create 返回后，后端已完成设备侧重排/上传，data 可立即释放或解除映射。 */

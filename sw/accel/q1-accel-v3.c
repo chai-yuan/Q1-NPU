@@ -550,6 +550,22 @@ static Q1_Status v3_device_get_perf(Q1_Device device, Q1_Perf* out_perf) {
     if (!device || !out_perf)
         return Q1_EINVAL;
     *out_perf = device->perf;
+    out_perf->hw_counter_count = 0u;
+    if (device->drv_ops->perf_read) {
+        size_t total = 0u;
+        Q1_Status st = device->drv_ops->perf_read(device->drv,
+                                                  out_perf->hw_counters,
+                                                  Q1_MAX_HW_COUNTERS,
+                                                  &total);
+        if (st != Q1_OK)
+            return st;
+        out_perf->hw_counter_count = (uint32_t)(total < Q1_MAX_HW_COUNTERS ? total : Q1_MAX_HW_COUNTERS);
+        const Q1_PerfCounter* cyc = Q1_PerfFindCounter(out_perf->hw_counters,
+                                                       out_perf->hw_counter_count,
+                                                       "cycles");
+        if (cyc)
+            out_perf->hw_cycles = cyc->value;
+    }
     return Q1_OK;
 }
 
@@ -557,6 +573,8 @@ static Q1_Status v3_device_reset_perf(Q1_Device device) {
     if (!device)
         return Q1_EINVAL;
     memset(&device->perf, 0, sizeof device->perf);
+    if (device->drv_ops->perf_reset)
+        return device->drv_ops->perf_reset(device->drv);
     return Q1_OK;
 }
 
@@ -855,9 +873,8 @@ static Q1_Status v3_cmd_run(Q1_Cmd cmd) {
     const Q1_DrvOps* dops = dev->drv_ops;
     for (size_t s = 0; s < cmd->seg_count; s++) {
         const V3Segment* seg = &cmd->segs[s];
-        uint64_t cycles = 0;
         Q1_Status st = dops->submit(dev->drv, cmd->insn_mem,
-                                    seg->insn_offset, seg->insn_count, &cycles);
+                                    seg->insn_offset, seg->insn_count, NULL);
         if (st != Q1_OK)
             return st;
 
@@ -865,7 +882,6 @@ static Q1_Status v3_cmd_run(Q1_Cmd cmd) {
         dev->perf.matmul_ops   += seg->op_count;
         dev->perf.logical_macs += seg->logical_macs;
         dev->perf.hw_insns     += seg->insn_count;
-        dev->perf.hw_cycles    += cycles;
     }
     return Q1_OK;
 }
@@ -931,9 +947,8 @@ static Q1_Status v3_matmul(Q1_Device device,
 
     for (size_t s = 0; s < eb.seg_count; s++) {
         const V3Segment* seg = &eb.segs[s];
-        uint64_t cycles = 0;
         st = dops->submit(device->drv, device->eager_insn_mem,
-                          seg->insn_offset, seg->insn_count, &cycles);
+                          seg->insn_offset, seg->insn_count, NULL);
         if (st != Q1_OK) {
             emit_buf_free(&eb);
             return st;
@@ -942,7 +957,6 @@ static Q1_Status v3_matmul(Q1_Device device,
         device->perf.matmul_ops   += seg->op_count;
         device->perf.logical_macs += seg->logical_macs;
         device->perf.hw_insns     += seg->insn_count;
-        device->perf.hw_cycles    += cycles;
     }
 
     emit_buf_free(&eb);

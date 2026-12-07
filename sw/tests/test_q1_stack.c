@@ -5,6 +5,7 @@
 
 #include "../accel/q1-accel.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -219,12 +220,58 @@ static void test_q8_g128_multitile(Q1_Device dev) {
     Q1_WeightDestroy(w);
 }
 
+static void check_perf_counters(Q1_Device dev) {
+    Q1_Perf perf;
+    CHECK(Q1_DeviceGetPerf(dev, &perf) == Q1_OK);
+    CHECK(perf.matmul_ops > 0u);
+    CHECK(perf.logical_macs > 0u);
+
+    Q1_Driver drv = Q1_DeviceGetDriver(dev);
+    if (!drv) {
+        CHECK(perf.hw_counter_count == 0u);
+        CHECK(perf.hw_cycles == 0u);
+    } else {
+        Q1_DrvInfo info;
+        CHECK(Q1_DrvGetInfo(drv, &info) == Q1_OK);
+        CHECK(perf.hw_counter_count >= 2u);
+        CHECK(perf.hw_cycles > 0u);
+
+        const Q1_PerfCounter* c_cyc = Q1_PerfFindCounter(perf.hw_counters, perf.hw_counter_count, "cycles");
+        const Q1_PerfCounter* c_ret = Q1_PerfFindCounter(perf.hw_counters, perf.hw_counter_count, "insn_retired");
+        CHECK(c_cyc != NULL && c_cyc->value == perf.hw_cycles);
+        CHECK(c_ret != NULL && c_ret->value > 0u);
+
+        if (info.hw_id == Q1_HW_ID_V3) {
+            const Q1_PerfCounter* c_act   = Q1_PerfFindCounter(perf.hw_counters, perf.hw_counter_count, "comp_active");
+            const Q1_PerfCounter* c_load  = Q1_PerfFindCounter(perf.hw_counters, perf.hw_counter_count, "load_busy");
+            const Q1_PerfCounter* c_stall = Q1_PerfFindCounter(perf.hw_counters, perf.hw_counter_count, "comp_stall");
+            CHECK(c_act != NULL && c_act->value > 0u);
+            CHECK(c_load != NULL && c_load->value > 0u);
+            CHECK(c_stall != NULL);
+        }
+
+        printf("HW Perf Counters (%u):", perf.hw_counter_count);
+        for (uint32_t i = 0; i < perf.hw_counter_count; i++) {
+            printf(" %s=%" PRIu64, perf.hw_counters[i].name, perf.hw_counters[i].value);
+        }
+        printf("\n");
+    }
+
+    CHECK(Q1_DeviceResetPerf(dev) == Q1_OK);
+    CHECK(Q1_DeviceGetPerf(dev, &perf) == Q1_OK);
+    CHECK(perf.matmul_ops == 0u);
+    CHECK(perf.hw_cycles == 0u);
+    for (uint32_t i = 0; i < perf.hw_counter_count; i++)
+        CHECK(perf.hw_counters[i].value == 0u);
+}
+
 int main(void) {
     Q1_Device dev = NULL;
     CHECK(Q1_DeviceOpen(0, &dev) == Q1_OK);
 
     test_bf16_matmul_and_cmd(dev);
     test_q8_g128_multitile(dev);
+    check_perf_counters(dev);
 
     for (int i = 0; i < 16; i++) {
         Q1_Buffer b = NULL;

@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,32 @@ typedef struct {
     uint32_t tile_k;      /* 硬件单次点积特征组宽（如 128） */
 } Q1_DrvInfo;
 
+/* 硬件性能计数器单位语义（用于上层版本无关格式化与分析）。 */
+typedef enum {
+    Q1_COUNTER_COUNT  = 0, /* 纯事件/指令计数 */
+    Q1_COUNTER_CYCLES = 1, /* 硬件时钟周期数 */
+    Q1_COUNTER_BYTES  = 2  /* 传输字节数 */
+} Q1_CounterUnit;
+
+/* 自描述硬件性能计数器条目（由 driver 按具体硬件版本动态表驱动填充）。 */
+typedef struct {
+    const char*    name;  /* 稳定键名（如 "cycles", "comp_active"），静态只读生命周期 */
+    uint64_t       value; /* 64-bit 累计值（driver 负责从硬件 32-bit 寄存器按需汇聚防溢出） */
+    Q1_CounterUnit unit;  /* 单位语义 */
+} Q1_PerfCounter;
+
+static inline const Q1_PerfCounter* Q1_PerfFindCounter(const Q1_PerfCounter* counters,
+                                                       size_t count,
+                                                       const char* name) {
+    if (!counters || !name)
+        return NULL;
+    for (size_t i = 0; i < count; i++) {
+        if (counters[i].name && strcmp(counters[i].name, name) == 0)
+            return &counters[i];
+    }
+    return NULL;
+}
+
 /*
  * 面向插件/推理包注入的驱动操作函数表（依赖倒置）。
  * 宿主打开设备后，通过 Q1_DrvGetOps() 获取本表并与 Q1_Driver 句柄一同传入推理包，
@@ -78,6 +105,11 @@ typedef struct {
                             size_t byte_offset,
                             uint32_t insn_count,
                             uint64_t* out_cycles);
+    Q1_Status     (*perf_read)(Q1_Driver drv,
+                               Q1_PerfCounter* out_counters,
+                               size_t capacity,
+                               size_t* out_count);
+    Q1_Status     (*perf_reset)(Q1_Driver drv);
 } Q1_DrvOps;
 
 /* ---------------- 设备生命周期 ---------------- */
@@ -108,6 +140,19 @@ Q1_Status Q1_DrvSubmit(Q1_Driver drv,
                        size_t byte_offset,
                        uint32_t insn_count,
                        uint64_t* out_cycles);
+
+/*
+ * 读取硬件性能计数器（按需触发一次硬件读清并汇入 64-bit 累加器）：
+ * - out_counters == NULL 时仅通过 out_count 返回计数器总数（不触发 MMIO）；
+ * - 否则写入 min(total, capacity) 条，并通过 out_count（若非 NULL）返回总数。
+ */
+Q1_Status Q1_DrvPerfRead(Q1_Driver drv,
+                         Q1_PerfCounter* out_counters,
+                         size_t capacity,
+                         size_t* out_count);
+
+/* 清零驱动 64-bit 累加器及全部硬件性能计数器寄存器。 */
+Q1_Status Q1_DrvPerfReset(Q1_Driver drv);
 
 const char* Q1_StatusString(Q1_Status status);
 

@@ -19,7 +19,11 @@
 #define REG_CMD_HI        0x0Cu /* v2: 64-bit 指令高 32 位；v3: INSN_COUNT */
 #define REG_DATA_BASE_LO  0x10u
 #define REG_DATA_BASE_HI  0x14u
+#define REG_INSN_RET_CNT  0x18u /* v2: CMD_DONE_CNT；v3: INSN_RET_CNT */
 #define REG_CORE_ID       0x20u
+#define REG_V3_COMP_ACT   0x24u /* v3: PERF_COMP_ACTIVE */
+#define REG_V3_LOAD_BUSY  0x28u /* v3: PERF_LOAD_BUSY */
+#define REG_V3_COMP_STALL 0x2Cu /* v3: PERF_COMP_STALL */
 
 #define CTRL_LAUNCH       (1u << 0)
 #define CTRL_DONE         (1u << 1)
@@ -27,11 +31,38 @@
 #define CTRL_ERROR        (1u << 3)
 #define CTRL_SOFT_RESET   (1u << 4)
 
+/* 防止超长推理下硬件 32-bit 计数器饱和的兜底刷回间隔（提交次数） */
+#define DRV_PERF_FLUSH_INTERVAL 1024u
+
+typedef struct {
+    uint32_t       reg_offset;
+    const char*    name;
+    Q1_CounterUnit unit;
+} DrvCounterDesc;
+
+static const DrvCounterDesc g_v2_counters[] = {
+    { REG_CYCLE_CNT,    "cycles",       Q1_COUNTER_CYCLES },
+    { REG_INSN_RET_CNT, "insn_retired", Q1_COUNTER_COUNT  }
+};
+
+static const DrvCounterDesc g_v3_counters[] = {
+    { REG_CYCLE_CNT,     "cycles",       Q1_COUNTER_CYCLES },
+    { REG_INSN_RET_CNT,  "insn_retired", Q1_COUNTER_COUNT  },
+    { REG_V3_COMP_ACT,   "comp_active",  Q1_COUNTER_CYCLES },
+    { REG_V3_LOAD_BUSY,  "load_busy",    Q1_COUNTER_CYCLES },
+    { REG_V3_COMP_STALL, "comp_stall",   Q1_COUNTER_CYCLES }
+};
+
 struct q1_driver {
     const Q1_TransportOps* tx;
     Q1_TransportCtx tx_ctx;
     Q1_DrvInfo info;
     size_t alloc_count;
+
+    const DrvCounterDesc* counter_descs;
+    size_t counter_count;
+    uint64_t* perf_accum;
+    uint32_t submits_since_flush;
 };
 
 struct q1_drv_mem {
@@ -42,6 +73,30 @@ struct q1_drv_mem {
 static uint32_t load_u32_le(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static Q1_Status drv_perf_clear_hw(Q1_Driver drv) {
+    for (size_t i = 0; i < drv->counter_count; i++) {
+        if (!drv->tx->mmio_write32(drv->tx_ctx, drv->counter_descs[i].reg_offset, 0u))
+            return Q1_EIO;
+    }
+    return Q1_OK;
+}
+
+static Q1_Status drv_perf_flush(Q1_Driver drv) {
+    for (size_t i = 0; i < drv->counter_count; i++) {
+        uint32_t val = 0u;
+        uint32_t reg = drv->counter_descs[i].reg_offset;
+        if (!drv->tx->mmio_read32(drv->tx_ctx, reg, &val))
+            return Q1_EIO;
+        if (val != 0u) {
+            drv->perf_accum[i] += (uint64_t)val;
+            if (!drv->tx->mmio_write32(drv->tx_ctx, reg, 0u))
+                return Q1_EIO;
+        }
+    }
+    drv->submits_since_flush = 0u;
+    return Q1_OK;
 }
 
 Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
@@ -69,16 +124,23 @@ Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
     info.dma_align = tx->dma_align;
     info.addr_bits = tx->addr_bits;
 
+    const DrvCounterDesc* counter_descs = NULL;
+    size_t counter_count = 0u;
+
     if (core_id == Q1_HW_ID_V2) {
         info.insn_bytes = 8u;
         info.tile_m     = 32u;
         info.tile_n     = 128u;
         info.tile_k     = 128u;
+        counter_descs   = g_v2_counters;
+        counter_count   = sizeof(g_v2_counters) / sizeof(g_v2_counters[0]);
     } else if (core_id == Q1_HW_ID_V3) {
         info.insn_bytes = 16u;
         info.tile_m     = 32u;
         info.tile_n     = 128u;
         info.tile_k     = 128u;
+        counter_descs   = g_v3_counters;
+        counter_count   = sizeof(g_v3_counters) / sizeof(g_v3_counters[0]);
     } else {
         tx->close(tx_ctx);
         return Q1_ENOTSUP;
@@ -92,14 +154,28 @@ Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
     }
 
     Q1_Driver drv = calloc(1, sizeof *drv);
-    if (!drv) {
+    uint64_t* perf_accum = counter_count ? calloc(counter_count, sizeof(uint64_t)) : NULL;
+    if (!drv || (counter_count && !perf_accum)) {
+        free(perf_accum);
+        free(drv);
         tx->close(tx_ctx);
         return Q1_ENOMEM;
     }
-    drv->tx     = tx;
-    drv->tx_ctx = tx_ctx;
-    drv->info   = info;
-    *out_drv    = drv;
+    drv->tx            = tx;
+    drv->tx_ctx        = tx_ctx;
+    drv->info          = info;
+    drv->counter_descs = counter_descs;
+    drv->counter_count = counter_count;
+    drv->perf_accum    = perf_accum;
+
+    if (drv_perf_clear_hw(drv) != Q1_OK) {
+        free(perf_accum);
+        free(drv);
+        tx->close(tx_ctx);
+        return Q1_EIO;
+    }
+
+    *out_drv = drv;
     return Q1_OK;
 }
 
@@ -110,6 +186,7 @@ Q1_Status Q1_DrvClose(Q1_Driver drv) {
         return Q1_EBUSY;
 
     Q1_Status st = drv->tx->close(drv->tx_ctx);
+    free(drv->perf_accum);
     free(drv);
     return st;
 }
@@ -251,8 +328,14 @@ Q1_Status Q1_DrvSubmit(Q1_Driver drv,
     if (byte_offset > mem_bytes || total_bytes > mem_bytes - byte_offset)
         return Q1_EINVAL;
 
-    if (out_cycles && !drv->tx->mmio_write32(drv->tx_ctx, REG_CYCLE_CNT, 0u))
-        return Q1_EIO;
+    uint64_t cycles_before = 0u;
+    if (out_cycles) {
+        Q1_Status fl = drv_perf_flush(drv);
+        if (fl != Q1_OK)
+            return fl;
+        if (drv->counter_count > 0u)
+            cycles_before = drv->perf_accum[0];
+    }
 
     Q1_Status st;
     if (drv->info.hw_id == Q1_HW_ID_V2)
@@ -266,12 +349,59 @@ Q1_Status Q1_DrvSubmit(Q1_Driver drv,
         return st;
 
     if (out_cycles) {
-        uint32_t cyc = 0;
-        if (!drv->tx->mmio_read32(drv->tx_ctx, REG_CYCLE_CNT, &cyc))
-            return Q1_EIO;
-        *out_cycles = cyc;
+        Q1_Status fl = drv_perf_flush(drv);
+        if (fl != Q1_OK)
+            return fl;
+        if (drv->counter_count > 0u)
+            *out_cycles = drv->perf_accum[0] - cycles_before;
+    } else {
+        drv->submits_since_flush++;
+        if (drv->submits_since_flush >= DRV_PERF_FLUSH_INTERVAL) {
+            Q1_Status fl = drv_perf_flush(drv);
+            if (fl != Q1_OK)
+                return fl;
+        }
     }
     return Q1_OK;
+}
+
+Q1_Status Q1_DrvPerfRead(Q1_Driver drv,
+                         Q1_PerfCounter* out_counters,
+                         size_t capacity,
+                         size_t* out_count) {
+    if (!drv)
+        return Q1_EINVAL;
+    if (!out_counters && capacity != 0u)
+        return Q1_EINVAL;
+
+    if (!out_counters) {
+        if (out_count)
+            *out_count = drv->counter_count;
+        return Q1_OK;
+    }
+
+    Q1_Status st = drv_perf_flush(drv);
+    if (st != Q1_OK)
+        return st;
+
+    size_t n = drv->counter_count < capacity ? drv->counter_count : capacity;
+    for (size_t i = 0; i < n; i++) {
+        out_counters[i].name  = drv->counter_descs[i].name;
+        out_counters[i].value = drv->perf_accum[i];
+        out_counters[i].unit  = drv->counter_descs[i].unit;
+    }
+    if (out_count)
+        *out_count = drv->counter_count;
+    return Q1_OK;
+}
+
+Q1_Status Q1_DrvPerfReset(Q1_Driver drv) {
+    if (!drv)
+        return Q1_EINVAL;
+    if (drv->perf_accum && drv->counter_count > 0u)
+        memset(drv->perf_accum, 0, drv->counter_count * sizeof(uint64_t));
+    drv->submits_since_flush = 0u;
+    return drv_perf_clear_hw(drv);
 }
 
 static const Q1_DrvOps g_drv_ops = {
@@ -282,7 +412,9 @@ static const Q1_DrvOps g_drv_ops = {
     .mem_phy_addr = Q1_DrvMemPhyAddr,
     .mem_size     = Q1_DrvMemSize,
     .mem_sync     = Q1_DrvMemSync,
-    .submit       = Q1_DrvSubmit
+    .submit       = Q1_DrvSubmit,
+    .perf_read    = Q1_DrvPerfRead,
+    .perf_reset   = Q1_DrvPerfReset
 };
 
 const Q1_DrvOps* Q1_DrvGetOps(void) {

@@ -9,15 +9,16 @@ q1_compute_engine (Q1-NPU v3 分块矩阵乘累加执行引擎)
   在满足信号量 pop_prev / pop_next 原子条件后启动执行，指令退休时发布对应 push 令牌。
 - 按 k_groups 迭代组织多 K 块连续计算，驱动内部 4x4 二维十字广播微阵列
   (q1_core_array) 以 II = 2 锁步吞吐 128 维二值点积：
-  - 激活读取：按行组从 Act Bank 单读口顺序读入当前 4 行激活与缩放因子至行缓冲
-  - 权重双宏预取：从 Wgt Bank 偶/奇两颗 1RW 宏同读 288-bit，2 拍凑齐 4 通道
-    576-bit 送入微阵列列向广播
+  - 激活后台影子预取：独立的 Act 预取器从 Act Bank 单读口顺序预取下一批 4 行激活与缩放因子
+    至 shadow_row[0..3]，在当前行组扫完通道窗内（64 拍）隐藏 32 拍加载延迟，切组零气泡
+  - 权重双拍预取：独立的 Wgt 预取器从 Wgt Bank 偶/奇两颗 1RW 宏同读 288-bit，2 拍拼装
+    4 通道 576-bit 压入 2 深预取 FIFO，与微阵列发射完全重叠实现精确 II = 2
   - Acc Bank 单端口读写交替与写回跟踪：独占所选 Acc Bank 的 4 颗行宏，偶拍 4 宏同读
     旧部分和（首轮且 accum_en == 0 时跳过累加直接覆盖），奇拍 4 宏同写新 uFP32 部分和；
     每次向微阵列发射握手时将 {acc_addr, row_mask, do_accum} 压入内部保序小 FIFO，
     随微阵列结果按序弹出确定写回位置与掩码（acc_bank 在整条 GEMM 期间单独锁存）
-  - 跨 K 轮同地址 RAW 防护：同一 K 轮内各通道组全流水发射，每轮 K 边界等待该轮最后一笔
-    Acc 写回完成后再启动下一轮 K，避免 M/N 较小时跨轮读取尚未写回的旧部分和
+  - 跨 K 轮全流水与末尾排空：因微阵列、meta/res FIFO 与单线程 Acc RMW 严格保序，
+    跨 K 轮无需中途排空；仅在整条 GEMM 最后一笔发射完后等待 Acc 写回全部落盘再退休
 - SRAM 固定下一拍返回。按读请求对齐返回有效位及对应元数据，并在发射计算前为结果和
   Acc 写回预留空间。阵列结果口没有 ready。
 - 对外输出 comp_busy、insn_retire 脉冲，以及 perf_comp_active 与 perf_comp_stall
@@ -86,19 +87,17 @@ module q1_compute_engine #(
     import q1_pkg::*;
     import q1_fp_math::*;
 
-    localparam int unsigned META_W    = ACC_ADDR_W + M_VEC + 1; // 8 + 4 + 1 = 13
-    localparam int unsigned RES_DATAW = M_VEC * N_VEC * 32;     // 512
-    localparam int unsigned RES_FIFO_W = META_W + RES_DATAW;    // 525
-    localparam int unsigned FIFO_D    = 16;
+    localparam int unsigned META_W     = ACC_ADDR_W + M_VEC + 1; // 8 + 4 + 1 = 13
+    localparam int unsigned RES_DATAW  = M_VEC * N_VEC * 32;     // 512
+    localparam int unsigned RES_FIFO_W = META_W + RES_DATAW;     // 525
+    localparam int unsigned WGT_GRP_W  = N_VEC * WEIGHT_WIDTH;   // 576
+    localparam int unsigned FIFO_D     = 16;
 
-    typedef enum logic [2:0] {
-        C_IDLE      = 3'd0,
-        C_LOAD_ACT  = 3'd1,
-        C_WGT_RD_LO = 3'd2,
-        C_WGT_RD_HI = 3'd3,
-        C_ISSUE_ARR = 3'd4,
-        C_DRAIN_K   = 3'd5,
-        C_RETIRE    = 3'd6
+    typedef enum logic [1:0] {
+        C_IDLE   = 2'd0,
+        C_RUN    = 2'd1,
+        C_DRAIN  = 2'd2,
+        C_RETIRE = 2'd3
     } comp_state_e;
 
     comp_state_e state;
@@ -112,36 +111,48 @@ module q1_compute_engine #(
     logic       accum_en_q;
     logic [3:0] k_groups_q;
     logic [7:0] rows_m_q;
-    logic [5:0] num_ch_grps_q; // ceil(cols_n / 4), 1..32
+    logic [5:0] num_ch_grps_q;  // ceil(cols_n / 4), 1..32
     logic [3:0] num_row_grps_q; // ceil(rows_m / 4), 1..8
     logic [6:0] act_slot_base_q;
     logic [6:0] act_k_stride_q;
     logic [1:0] wgt_slot_base_q;
 
-    // 循环索引
-    logic [2:0] kt_q;
-    logic [2:0] row_grp_q;
-    logic [4:0] ch_grp_q;
-
-    // Act 行缓冲加载状态
-    logic [1:0]                 act_ld_row_q;
-    logic [2:0]                 act_ld_slice_q;
-    logic                       act_ld_req_done_q;
-    logic                       act_rsp_valid_q;
-    logic [1:0]                 act_rsp_row_q;
-    logic [2:0]                 act_rsp_slice_q;
-    logic                       act_rsp_scale_q;
-
-    logic [M_VEC-1:0]           act_row_mask_q;
+    // 阵列发射端循环索引与活跃行缓冲
+    logic [2:0]                   kt_q;
+    logic [2:0]                   row_grp_q;
+    logic [4:0]                   ch_grp_q;
+    logic                         act_active_valid_q;
+    logic [M_VEC-1:0]             act_row_mask_q;
     logic [(M_VEC*K_GROUP*8)-1:0] act_row_data_q;
-    logic [(M_VEC*32)-1:0]      act_row_scale_q;
-    logic [M_VEC-1:0]           act_row_dequant_q;
+    logic [(M_VEC*32)-1:0]        act_row_scale_q;
+    logic [M_VEC-1:0]             act_row_dequant_q;
 
-    // 权重双宏拼装缓冲
-    logic [(2*WEIGHT_WIDTH)-1:0] wgt_lo_pair_q;
-    logic [(2*WEIGHT_WIDTH)-1:0] wgt_hi_pair_q;
-    logic                        wgt_rsp_is_lo_q;
-    logic                        wgt_rsp_is_hi_q;
+    // Act 后台影子预取器状态与影子行缓冲
+    logic                         act_pf_busy_q;
+    logic [2:0]                   act_pf_kt_q;
+    logic [2:0]                   act_pf_rg_q;
+    logic [1:0]                   act_ld_row_q;
+    logic [2:0]                   act_ld_slice_q;
+    logic                         act_ld_req_done_q;
+    logic                         act_rsp_valid_q;
+    logic [1:0]                   act_rsp_row_q;
+    logic [2:0]                   act_rsp_slice_q;
+    logic                         act_rsp_scale_q;
+    logic                         shadow_ready_q;
+    logic [M_VEC-1:0]             shadow_row_mask_q;
+    logic [(M_VEC*K_GROUP*8)-1:0] shadow_row_data_q;
+    logic [(M_VEC*32)-1:0]        shadow_row_scale_q;
+    logic [M_VEC-1:0]             shadow_row_dequant_q;
+
+    // Wgt 双拍预取器状态与拼装缓冲
+    logic                         wgt_pf_active_q;
+    logic [2:0]                   wgt_pf_kt_q;
+    logic [2:0]                   wgt_pf_rg_q;
+    logic [4:0]                   wgt_pf_cg_q;
+    logic                         wgt_pf_phase_hi_q;
+    logic [(2*WEIGHT_WIDTH)-1:0]  wgt_lo_pair_q;
+    logic                         wgt_rsp_is_lo_q;
+    logic                         wgt_rsp_is_hi_q;
 
     // 队头指令信号量检查
     wire       head_pop_prev = fifo_data[4];
@@ -185,15 +196,40 @@ module q1_compute_engine #(
     wire                     res_full;
     wire [4:0]               res_count;
 
+    wire                     wgt_fifo_in_ready;
+    wire                     wgt_fifo_out_valid;
+    wire [WGT_GRP_W-1:0]     wgt_fifo_out_data;
+    wire                     wgt_fifo_empty;
+    wire                     wgt_fifo_full;
+    wire [1:0]               wgt_fifo_count;
+
     // 发射前确保结果 FIFO 预留空间足够容纳所有在途计算
     wire [5:0] total_outstanding = {1'b0, meta_count} + {1'b0, res_count};
     wire       can_reserve_issue = (total_outstanding < 6'(FIFO_D - 2)) && meta_in_ready;
-    wire       arr_wgt_valid     = (state == C_ISSUE_ARR) && !wgt_rsp_is_hi_q && !abort && can_reserve_issue;
+    wire       arr_wgt_valid     = (state == C_RUN) && act_active_valid_q &&
+                                   wgt_fifo_out_valid && !abort && can_reserve_issue;
     wire       arr_issue_fire    = arr_wgt_valid && arr_wgt_ready;
 
     wire [ACC_ADDR_W-1:0] cur_acc_addr = {row_grp_q, ch_grp_q};
     wire                  cur_do_accum = accum_en_q || (kt_q != 3'd0);
     wire [META_W-1:0]     cur_meta     = {cur_acc_addr, act_row_mask_q, cur_do_accum};
+
+    q1_sync_fifo #(
+        .DATA_WIDTH (WGT_GRP_W),
+        .DEPTH      (2)
+    ) u_wgt_fifo (
+        .clock     (clock),
+        .reset     (reset || abort),
+        .in_valid  (wgt_rsp_is_hi_q),
+        .in_ready  (wgt_fifo_in_ready),
+        .in_data   ({wgt_rd_data, wgt_lo_pair_q}),
+        .out_valid (wgt_fifo_out_valid),
+        .out_ready (arr_issue_fire),
+        .out_data  (wgt_fifo_out_data),
+        .empty     (wgt_fifo_empty),
+        .full      (wgt_fifo_full),
+        .count     (wgt_fifo_count)
+    );
 
     q1_core_array #(
         .M_VEC        (M_VEC),
@@ -209,7 +245,7 @@ module q1_compute_engine #(
         .act_row_dequant    (act_row_dequant_q),
         .wgt_valid          (arr_wgt_valid),
         .wgt_ready          (arr_wgt_ready),
-        .wgt_group_data     ({wgt_hi_pair_q, wgt_lo_pair_q}),
+        .wgt_group_data     (wgt_fifo_out_data),
         .out_valid          (arr_out_valid),
         .out_ufp32          (arr_out_ufp32),
         .array_busy         (arr_busy),
@@ -250,7 +286,10 @@ module q1_compute_engine #(
         .count     (res_count)
     );
 
-    wire _unused_fifo_flags = &{1'b0, meta_full, res_in_ready, res_full};
+    wire _unused_fifo_flags = &{
+        1'b0, meta_full, res_in_ready, res_full,
+        wgt_fifo_in_ready, wgt_fifo_empty, wgt_fifo_full
+    };
     assign perf_comp_active = arr_active_pulse && !abort;
 
     // ------------------------------------------------------------------------
@@ -319,78 +358,114 @@ module q1_compute_engine #(
     end
 
     // ------------------------------------------------------------------------
-    // Act / Wgt SRAM 读口驱动
+    // Act 后台影子预取 / Wgt 双拍预取 SRAM 读口驱动
     // ------------------------------------------------------------------------
-    wire [7:0] cur_row_idx  = {3'd0, row_grp_q, 2'd0} + {6'd0, act_ld_row_q};
-    wire       cur_row_en   = (cur_row_idx < rows_m_q);
-    wire [6:0] cur_act_blk  = act_slot_base_q
-                            + 7'(kt_q * act_k_stride_q)
-                            + cur_row_idx[6:0];
+    wire [7:0] pf_row_idx  = {3'd0, act_pf_rg_q, 2'd0} + {6'd0, act_ld_row_q};
+    wire       pf_row_en   = (pf_row_idx < rows_m_q);
+    wire [6:0] pf_act_blk  = act_slot_base_q
+                           + 7'(act_pf_kt_q * act_k_stride_q)
+                           + pf_row_idx[6:0];
 
     assign act_rd_bank     = act_bank_q;
-    assign act_data_ren    = (state == C_LOAD_ACT) && !act_ld_req_done_q && cur_row_en && !abort;
-    assign act_data_raddr  = {cur_act_blk, act_ld_slice_q};
-    assign act_scale_ren   = (state == C_LOAD_ACT) && !act_ld_req_done_q && cur_row_en &&
-                             (act_ld_slice_q == 3'd0) && !abort;
-    assign act_scale_raddr = cur_act_blk;
+    assign act_data_ren    = (state == C_RUN) && act_pf_busy_q && !act_ld_req_done_q &&
+                             pf_row_en && !abort;
+    assign act_data_raddr  = {pf_act_blk, act_ld_slice_q};
+    assign act_scale_ren   = (state == C_RUN) && act_pf_busy_q && !act_ld_req_done_q &&
+                             pf_row_en && (act_ld_slice_q == 3'd0) && !abort;
+    assign act_scale_raddr = pf_act_blk;
 
-    wire [1:0] cur_wgt_slot = wgt_slot_base_q + kt_q[1:0];
-    assign wgt_rd_bank      = wgt_bank_q;
-    assign wgt_rd_en        = ((state == C_WGT_RD_LO) || (state == C_WGT_RD_HI)) && !abort;
-    assign wgt_rd_addr      = {cur_wgt_slot, ch_grp_q, (state == C_WGT_RD_HI)};
+    // 预留空间检查：当前 FIFO 占用 + 正在返回的 HI 对 < 2 时可发起新的 LO 读
+    wire [2:0] wgt_reserved     = {1'b0, wgt_fifo_count} + {2'd0, wgt_rsp_is_hi_q};
+    wire       wgt_can_start_lo = (state == C_RUN) && wgt_pf_active_q && !wgt_pf_phase_hi_q &&
+                                  (wgt_reserved < 3'd2) && !abort;
+    wire       wgt_do_hi        = (state == C_RUN) && wgt_pf_active_q && wgt_pf_phase_hi_q && !abort;
+    wire [1:0] wgt_pf_slot      = wgt_slot_base_q + wgt_pf_kt_q[1:0];
+
+    assign wgt_rd_bank          = wgt_bank_q;
+    assign wgt_rd_en            = wgt_can_start_lo || wgt_do_hi;
+    assign wgt_rd_addr          = {wgt_pf_slot, wgt_pf_cg_q, wgt_pf_phase_hi_q};
+
+    // 行组切换与指令结束判定
+    wire last_ch_of_rg  = ({1'b0, ch_grp_q}  + 6'd1 == num_ch_grps_q);
+    wire last_rg_of_kt  = ({1'b0, row_grp_q} + 4'd1 == num_row_grps_q);
+    wire last_kt        = ({1'b0, kt_q}      + 4'd1 == k_groups_q);
+    wire is_last_issue  = last_ch_of_rg && last_rg_of_kt && last_kt;
+
+    wire swap_from_idle = (state == C_RUN) && !act_active_valid_q && shadow_ready_q;
+    wire swap_on_issue  = (state == C_RUN) && arr_issue_fire && last_ch_of_rg &&
+                          !is_last_issue && shadow_ready_q;
+    wire do_shadow_swap = swap_from_idle || swap_on_issue;
 
     wire k_round_drained = !arr_busy && meta_empty && res_empty && (acc_state == ACC_IDLE);
 
     // ------------------------------------------------------------------------
-    // 主控制状态机
+    // 主控制状态机（Act 影子预取 + Wgt 双拍预取 + 阵列 II=2 并发发射）
     // ------------------------------------------------------------------------
     always_ff @(posedge clock) begin
         if (reset) begin
-            state             <= C_IDLE;
-            push_prev_q       <= 1'b0;
-            push_next_q       <= 1'b0;
-            act_bank_q        <= 1'b0;
-            wgt_bank_q        <= 1'b0;
-            acc_bank_q        <= 1'b0;
-            accum_en_q        <= 1'b0;
-            k_groups_q        <= 4'd0;
-            rows_m_q          <= 8'd0;
-            num_ch_grps_q     <= 6'd0;
-            num_row_grps_q    <= 4'd0;
-            act_slot_base_q   <= 7'd0;
-            act_k_stride_q    <= 7'd0;
-            wgt_slot_base_q   <= 2'd0;
-            kt_q              <= 3'd0;
-            row_grp_q         <= 3'd0;
-            ch_grp_q          <= 5'd0;
-            act_ld_row_q      <= 2'd0;
-            act_ld_slice_q    <= 3'd0;
-            act_ld_req_done_q <= 1'b0;
-            act_rsp_valid_q   <= 1'b0;
-            act_rsp_row_q     <= 2'd0;
-            act_rsp_slice_q   <= 3'd0;
-            act_rsp_scale_q   <= 1'b0;
-            act_row_mask_q    <= '0;
-            act_row_data_q    <= '0;
-            act_row_scale_q   <= '0;
-            act_row_dequant_q <= '0;
-            wgt_lo_pair_q     <= '0;
-            wgt_hi_pair_q     <= '0;
-            wgt_rsp_is_lo_q   <= 1'b0;
-            wgt_rsp_is_hi_q   <= 1'b0;
+            state                <= C_IDLE;
+            push_prev_q          <= 1'b0;
+            push_next_q          <= 1'b0;
+            act_bank_q           <= 1'b0;
+            wgt_bank_q           <= 1'b0;
+            acc_bank_q           <= 1'b0;
+            accum_en_q           <= 1'b0;
+            k_groups_q           <= 4'd0;
+            rows_m_q             <= 8'd0;
+            num_ch_grps_q        <= 6'd0;
+            num_row_grps_q       <= 4'd0;
+            act_slot_base_q      <= 7'd0;
+            act_k_stride_q       <= 7'd0;
+            wgt_slot_base_q      <= 2'd0;
+            kt_q                 <= 3'd0;
+            row_grp_q            <= 3'd0;
+            ch_grp_q             <= 5'd0;
+            act_active_valid_q   <= 1'b0;
+            act_row_mask_q       <= '0;
+            act_row_data_q       <= '0;
+            act_row_scale_q      <= '0;
+            act_row_dequant_q    <= '0;
+            act_pf_busy_q        <= 1'b0;
+            act_pf_kt_q          <= 3'd0;
+            act_pf_rg_q          <= 3'd0;
+            act_ld_row_q         <= 2'd0;
+            act_ld_slice_q       <= 3'd0;
+            act_ld_req_done_q    <= 1'b0;
+            act_rsp_valid_q      <= 1'b0;
+            act_rsp_row_q        <= 2'd0;
+            act_rsp_slice_q      <= 3'd0;
+            act_rsp_scale_q      <= 1'b0;
+            shadow_ready_q       <= 1'b0;
+            shadow_row_mask_q    <= '0;
+            shadow_row_data_q    <= '0;
+            shadow_row_scale_q   <= '0;
+            shadow_row_dequant_q <= '0;
+            wgt_pf_active_q      <= 1'b0;
+            wgt_pf_kt_q          <= 3'd0;
+            wgt_pf_rg_q          <= 3'd0;
+            wgt_pf_cg_q          <= 5'd0;
+            wgt_pf_phase_hi_q    <= 1'b0;
+            wgt_lo_pair_q        <= '0;
+            wgt_rsp_is_lo_q      <= 1'b0;
+            wgt_rsp_is_hi_q      <= 1'b0;
         end else if (abort) begin
-            state           <= C_IDLE;
-            act_rsp_valid_q <= 1'b0;
-            wgt_rsp_is_lo_q <= 1'b0;
-            wgt_rsp_is_hi_q <= 1'b0;
+            state              <= C_IDLE;
+            act_active_valid_q <= 1'b0;
+            act_pf_busy_q      <= 1'b0;
+            shadow_ready_q     <= 1'b0;
+            act_rsp_valid_q    <= 1'b0;
+            wgt_pf_active_q    <= 1'b0;
+            wgt_pf_phase_hi_q  <= 1'b0;
+            wgt_rsp_is_lo_q    <= 1'b0;
+            wgt_rsp_is_hi_q    <= 1'b0;
         end else begin
-            // 1 拍延迟 Act SRAM 返回采样
+            // 1 拍延迟 Act SRAM 返回写入影子行缓冲
             if (act_rsp_valid_q) begin
-                act_row_data_q[(act_rsp_row_q * K_GROUP * 8 + act_rsp_slice_q * 128) +: 128]
+                shadow_row_data_q[(act_rsp_row_q * K_GROUP * 8 + act_rsp_slice_q * 128) +: 128]
                     <= act_data_rdata;
                 if (act_rsp_scale_q) begin
-                    act_row_scale_q[act_rsp_row_q * 32 +: 32] <= act_scale_rdata;
-                    act_row_dequant_q[act_rsp_row_q]          <= act_dequant_rdata;
+                    shadow_row_scale_q[act_rsp_row_q * 32 +: 32] <= act_scale_rdata;
+                    shadow_row_dequant_q[act_rsp_row_q]          <= act_dequant_rdata;
                 end
             end
             act_rsp_valid_q <= act_data_ren;
@@ -398,11 +473,12 @@ module q1_compute_engine #(
             act_rsp_slice_q <= act_ld_slice_q;
             act_rsp_scale_q <= act_scale_ren;
 
-            // 1 拍延迟 Wgt SRAM 返回采样
-            if (wgt_rsp_is_lo_q) wgt_lo_pair_q <= wgt_rd_data;
-            if (wgt_rsp_is_hi_q) wgt_hi_pair_q <= wgt_rd_data;
-            wgt_rsp_is_lo_q <= (state == C_WGT_RD_LO);
-            wgt_rsp_is_hi_q <= (state == C_WGT_RD_HI);
+            // 1 拍延迟 Wgt SRAM 返回采样（HI 对直接组合拼装压入 u_wgt_fifo）
+            if (wgt_rsp_is_lo_q) begin
+                wgt_lo_pair_q <= wgt_rd_data;
+            end
+            wgt_rsp_is_lo_q <= wgt_can_start_lo;
+            wgt_rsp_is_hi_q <= wgt_do_hi;
 
             case (state)
                 C_IDLE: begin
@@ -427,88 +503,135 @@ module q1_compute_engine #(
                         if (head_opcode == Q1_OP_SYNC) begin
                             state <= C_RETIRE;
                         end else begin
-                            act_ld_row_q      <= 2'd0;
-                            act_ld_slice_q    <= 3'd0;
-                            act_ld_req_done_q <= 1'b0;
-                            act_row_mask_q    <= '0;
-                            act_row_data_q    <= '0;
-                            act_row_scale_q   <= '0;
-                            act_row_dequant_q <= '0;
-                            state             <= C_LOAD_ACT;
+                            act_active_valid_q   <= 1'b0;
+                            act_pf_busy_q        <= 1'b1;
+                            act_pf_kt_q          <= 3'd0;
+                            act_pf_rg_q          <= 3'd0;
+                            act_ld_row_q         <= 2'd0;
+                            act_ld_slice_q       <= 3'd0;
+                            act_ld_req_done_q    <= 1'b0;
+                            shadow_ready_q       <= 1'b0;
+                            shadow_row_mask_q    <= '0;
+                            wgt_pf_active_q      <= 1'b1;
+                            wgt_pf_kt_q          <= 3'd0;
+                            wgt_pf_rg_q          <= 3'd0;
+                            wgt_pf_cg_q          <= 5'd0;
+                            wgt_pf_phase_hi_q    <= 1'b0;
+                            state                <= C_RUN;
                         end
                     end
                 end
 
-                C_LOAD_ACT: begin
-                    if (!act_ld_req_done_q) begin
-                        if (cur_row_en) begin
-                            act_row_mask_q[act_ld_row_q] <= 1'b1;
-                        end
-                        if (act_ld_slice_q == 3'd7 || !cur_row_en) begin
-                            act_ld_slice_q <= 3'd0;
-                            if (act_ld_row_q == 2'd3) begin
-                                act_ld_req_done_q <= 1'b1;
+                C_RUN: begin
+                    // ---- 子单元 1：Wgt 双拍预取器 ----
+                    if (wgt_can_start_lo) begin
+                        wgt_pf_phase_hi_q <= 1'b1;
+                    end else if (wgt_do_hi) begin
+                        wgt_pf_phase_hi_q <= 1'b0;
+                        if ({1'b0, wgt_pf_cg_q} + 6'd1 == num_ch_grps_q) begin
+                            wgt_pf_cg_q <= 5'd0;
+                            if ({1'b0, wgt_pf_rg_q} + 4'd1 == num_row_grps_q) begin
+                                wgt_pf_rg_q <= 3'd0;
+                                if ({1'b0, wgt_pf_kt_q} + 4'd1 == k_groups_q) begin
+                                    wgt_pf_active_q <= 1'b0;
+                                end else begin
+                                    wgt_pf_kt_q <= wgt_pf_kt_q + 3'd1;
+                                end
                             end else begin
-                                act_ld_row_q <= act_ld_row_q + 2'd1;
+                                wgt_pf_rg_q <= wgt_pf_rg_q + 3'd1;
                             end
                         end else begin
-                            act_ld_slice_q <= act_ld_slice_q + 3'd1;
+                            wgt_pf_cg_q <= wgt_pf_cg_q + 5'd1;
                         end
-                    end else if (!act_rsp_valid_q) begin
-                        ch_grp_q <= 5'd0;
-                        state    <= C_WGT_RD_LO;
                     end
-                end
 
-                C_WGT_RD_LO: begin
-                    state <= C_WGT_RD_HI;
-                end
-
-                C_WGT_RD_HI: begin
-                    state <= C_ISSUE_ARR;
-                end
-
-                C_ISSUE_ARR: begin
-                    // 等 wgt_hi_pair_q 采样完成后即可向阵列发射
-                    if (!wgt_rsp_is_hi_q && arr_issue_fire) begin
-                        if ({1'b0, ch_grp_q} + 6'd1 == num_ch_grps_q) begin
-                            if ({1'b0, row_grp_q} + 4'd1 == num_row_grps_q) begin
-                                state <= C_DRAIN_K;
+                    // ---- 子单元 2：Act 后台影子预取器 ----
+                    if (act_pf_busy_q) begin
+                        if (!act_ld_req_done_q) begin
+                            if (pf_row_en) begin
+                                shadow_row_mask_q[act_ld_row_q] <= 1'b1;
+                                if (act_ld_slice_q == 3'd7) begin
+                                    act_ld_slice_q <= 3'd0;
+                                    if (act_ld_row_q == 2'd3) begin
+                                        act_ld_req_done_q <= 1'b1;
+                                    end else begin
+                                        act_ld_row_q <= act_ld_row_q + 2'd1;
+                                    end
+                                end else begin
+                                    act_ld_slice_q <= act_ld_slice_q + 3'd1;
+                                end
                             end else begin
-                                row_grp_q         <= row_grp_q + 3'd1;
+                                // 尾部空行：前一有效行末切片恰在本拍落盘，立即就绪
+                                act_ld_req_done_q <= 1'b1;
+                                act_pf_busy_q     <= 1'b0;
+                                shadow_ready_q    <= 1'b1;
+                            end
+                        end else begin
+                            // 4 行满组末切片恰在本拍落盘，立即就绪
+                            act_pf_busy_q  <= 1'b0;
+                            shadow_ready_q <= 1'b1;
+                        end
+                    end
+
+                    // ---- 子单元 3：影子行切入活跃行并启动下一组后台预取 ----
+                    if (do_shadow_swap) begin
+                        act_row_mask_q     <= shadow_row_mask_q;
+                        act_row_data_q     <= shadow_row_data_q;
+                        act_row_scale_q    <= shadow_row_scale_q;
+                        act_row_dequant_q  <= shadow_row_dequant_q;
+                        act_active_valid_q <= 1'b1;
+                        shadow_ready_q     <= 1'b0;
+
+                        if ({1'b0, act_pf_rg_q} + 4'd1 == num_row_grps_q) begin
+                            if ({1'b0, act_pf_kt_q} + 4'd1 == k_groups_q) begin
+                                act_pf_busy_q <= 1'b0;
+                            end else begin
+                                act_pf_kt_q       <= act_pf_kt_q + 3'd1;
+                                act_pf_rg_q       <= 3'd0;
+                                act_pf_busy_q     <= 1'b1;
                                 act_ld_row_q      <= 2'd0;
                                 act_ld_slice_q    <= 3'd0;
                                 act_ld_req_done_q <= 1'b0;
-                                act_row_mask_q    <= '0;
-                                act_row_data_q    <= '0;
-                                act_row_scale_q   <= '0;
-                                act_row_dequant_q <= '0;
-                                state             <= C_LOAD_ACT;
+                                shadow_row_mask_q <= '0;
+                            end
+                        end else begin
+                            act_pf_rg_q       <= act_pf_rg_q + 3'd1;
+                            act_pf_busy_q     <= 1'b1;
+                            act_ld_row_q      <= 2'd0;
+                            act_ld_slice_q    <= 3'd0;
+                            act_ld_req_done_q <= 1'b0;
+                            shadow_row_mask_q <= '0;
+                        end
+                    end
+
+                    // ---- 子单元 4：阵列发射索引推进 ----
+                    if (arr_issue_fire) begin
+                        if (last_ch_of_rg) begin
+                            ch_grp_q <= 5'd0;
+                            if (is_last_issue) begin
+                                act_active_valid_q <= 1'b0;
+                                state              <= C_DRAIN;
+                            end else begin
+                                if (last_rg_of_kt) begin
+                                    row_grp_q <= 3'd0;
+                                    kt_q      <= kt_q + 3'd1;
+                                end else begin
+                                    row_grp_q <= row_grp_q + 3'd1;
+                                end
+                                if (!shadow_ready_q) begin
+                                    act_active_valid_q <= 1'b0;
+                                end
                             end
                         end else begin
                             ch_grp_q <= ch_grp_q + 5'd1;
-                            state    <= C_WGT_RD_LO;
                         end
                     end
                 end
 
-                C_DRAIN_K: begin
-                    // K 轮边界排空：等待本轮最后一笔 Acc 写回完成
+                C_DRAIN: begin
+                    // 整条 GEMM 末尾排空：等待最后一笔 Acc 写回完成再退休发令牌
                     if (k_round_drained) begin
-                        if ({1'b0, kt_q} + 4'd1 == k_groups_q) begin
-                            state <= C_RETIRE;
-                        end else begin
-                            kt_q              <= kt_q + 3'd1;
-                            row_grp_q         <= 3'd0;
-                            act_ld_row_q      <= 2'd0;
-                            act_ld_slice_q    <= 3'd0;
-                            act_ld_req_done_q <= 1'b0;
-                            act_row_mask_q    <= '0;
-                            act_row_data_q    <= '0;
-                            act_row_scale_q   <= '0;
-                            act_row_dequant_q <= '0;
-                            state             <= C_LOAD_ACT;
-                        end
+                        state <= C_RETIRE;
                     end
                 end
 

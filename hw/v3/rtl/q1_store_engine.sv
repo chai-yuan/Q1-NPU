@@ -310,9 +310,9 @@ module q1_store_engine #(
                         ? ((state == S_ROW_STREAM) && wr_data_ready && !abort)
                         : (state == S_ROW_STREAM);
 
-    // Acc / Aux SRAM 读口控制（仅在下游可立即接收时才发读请求，避免丢失 1 拍返回数据）
+    // Acc / Aux SRAM 读口控制（ep_in_ready 为高时当前返回字本拍即被消费，可连续 II = 1 发读请求）
     wire can_issue_stream_rd = (state == S_ROW_STREAM) && !abort && !row_feed_done_q &&
-                               !sram_rsp_valid_q && ep_in_ready;
+                               ep_in_ready;
     wire need_aux_rd         = (fuse_mode_q != Q1_FUSE_NONE) && !rd_grp_q[0];
 
     assign acc_rd_bank    = acc_bank_q;

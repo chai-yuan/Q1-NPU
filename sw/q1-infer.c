@@ -1,17 +1,23 @@
 /*
- * q1-infer.c —— Q1-NPU 新版 Qwen3 极简命令行推理与软硬件剖析工具。
+ * q1-infer.c —— Q1-NPU 插件化推理与软硬件剖析宿主工具。
  *
  * 用法：
- *   ./q1-infer [llm] MODEL.gguf [--prompt TEXT | --ids FILE]
- *              [--steps N] [--ctx N] [--batch N] [--chat]
- *              [--dtype f32|bf16|f16] [--temp F] [--stats]
+ *   ./q1-infer PKG.so MODEL.gguf [options]
+ *   ./q1-infer --backend remote build/models/q1_qwen3_generic.so qwen3-zh-nano-sft.gguf --stats
+ *
+ * 设计特点：
+ * 1. 宿主负责打开底层 driver（--backend soft|remote，默认 soft），
+ *    并将 (Q1_Driver, const Q1_DrvOps*) 注入 .so 推理包，推理包不绑死传输层；
+ * 2. 通过 model/model.h 校验 ABI 版本、任务类型与硬件 CORE_ID 匹配，防止错配跑飞；
+ * 3. 面向 model/llm.h 统一调度任意自回归 LLM 推理包（generic / q1v2 / q1v3 ...）。
  */
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "qwen3/q1-qwen3.h"
+#include "driver/q1-driver.h"
+#include "model/llm.h"
 
-#include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -19,7 +25,9 @@
 #include <string.h>
 
 typedef struct {
+    const char* pkg_path;
     const char* model_path;
+    const char* backend;
     const char* prompt;
     const char* ids_path;
     uint32_t steps;
@@ -33,17 +41,18 @@ typedef struct {
 
 static void print_usage(const char* prog) {
     fprintf(stderr,
-            "Usage: %s [llm] MODEL.gguf [options]\n"
+            "Usage: %s PKG.so MODEL.gguf [options]\n"
             "Options:\n"
-            "  --prompt TEXT       Input prompt text (default: \"春天\")\n"
-            "  --ids FILE          Read whitespace-separated token IDs from file\n"
-            "  --steps N           Max new tokens to generate (default: 40)\n"
-            "  --ctx N             KV cache capacity (default: 1024)\n"
-            "  --batch N           Max prefill GEMM batch size (default: auto tile_m)\n"
-            "  --chat              Wrap prompt with Qwen3 chat template\n"
-            "  --dtype f32|bf16|f16 Activation/output dtype (default: f32)\n"
-            "  --temp FLOAT        Sampling temperature, 0 for greedy (default: 0)\n"
-            "  --stats             Print NPU/CPU breakdown & hardware cycle stats\n",
+            "  --backend soft|remote Device backend (default: $Q1_BACKEND or soft)\n"
+            "  --prompt TEXT         Input prompt text (default: \"春天\")\n"
+            "  --ids FILE            Read whitespace-separated token IDs from file\n"
+            "  --steps N             Max new tokens to generate (default: 40)\n"
+            "  --ctx N               KV cache capacity (default: 1024)\n"
+            "  --batch N             Max prefill GEMM batch size (default: auto tile_m)\n"
+            "  --chat                Wrap prompt with model chat template\n"
+            "  --dtype f32|bf16|f16  Activation/output dtype (default: bf16)\n"
+            "  --temp FLOAT          Sampling temperature, 0 for greedy (default: 0)\n"
+            "  --stats               Print NPU/CPU breakdown & hardware cycle stats\n",
             prog);
 }
 
@@ -66,16 +75,17 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
     a->dtype   = Q1_DTYPE_BF16;
     a->temp    = 0.0f;
 
-    int i = 1;
-    if (i < argc && strcmp(argv[i], "llm") == 0)
-        i++;
+    const char* env_be = getenv("Q1_BACKEND");
+    a->backend = (env_be && *env_be) ? env_be : "soft";
 
-    for (; i < argc; i++) {
+    for (int i = 1; i < argc; i++) {
         const char* arg = argv[i];
         if (strcmp(arg, "--chat") == 0) {
             a->chat = 1;
         } else if (strcmp(arg, "--stats") == 0) {
             a->show_stats = 1;
+        } else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
+            a->backend = argv[++i];
         } else if (strcmp(arg, "--prompt") == 0 && i + 1 < argc) {
             a->prompt = argv[++i];
         } else if (strcmp(arg, "--ids") == 0 && i + 1 < argc) {
@@ -96,13 +106,18 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
             char* end = NULL;
             a->temp = strtof(argv[++i], &end);
             if (!end || *end != '\0') return 0;
-        } else if (arg[0] != '-' && !a->model_path) {
-            a->model_path = arg;
+        } else if (arg[0] != '-') {
+            if (!a->pkg_path)
+                a->pkg_path = arg;
+            else if (!a->model_path)
+                a->model_path = arg;
+            else
+                return 0;
         } else {
             return 0;
         }
     }
-    return a->model_path != NULL && !(a->prompt && a->ids_path);
+    return a->pkg_path != NULL && a->model_path != NULL && !(a->prompt && a->ids_path);
 }
 
 static int on_token_stdout(int32_t token_id, const char* bytes, size_t len, void* user) {
@@ -115,9 +130,9 @@ static int on_token_stdout(int32_t token_id, const char* bytes, size_t len, void
     return 0;
 }
 
-static int run_from_ids_file(Q1_Qwen3* model, const CliArgs* a) {
-    Q1_Qwen3Config cfg;
-    Q1_Qwen3GetConfig(model, &cfg);
+static int run_from_ids_file(const Q1_LlmOps* ops, Q1_LlmCtx model, const CliArgs* a) {
+    Q1_LlmConfig cfg;
+    ops->get_config(model, &cfg);
 
     FILE* fp = fopen(a->ids_path, "r");
     if (!fp) {
@@ -154,8 +169,8 @@ static int run_from_ids_file(Q1_Qwen3* model, const CliArgs* a) {
         return 1;
     }
 
-    if (Q1_Qwen3Forward(model, ids, count, a->steps > 0 ? logits : NULL) != Q1_OK) {
-        fprintf(stderr, "error: %s\n", Q1_Qwen3LastError());
+    if (ops->forward(model, ids, count, a->steps > 0 ? logits : NULL) != Q1_OK) {
+        fprintf(stderr, "error: %s\n", ops->last_error());
         free(ids);
         free(logits);
         return 1;
@@ -168,19 +183,19 @@ static int run_from_ids_file(Q1_Qwen3* model, const CliArgs* a) {
                 best = i;
         }
         int32_t next = (int32_t)best;
-        if (Q1_Qwen3IsEog(model, next))
+        if (ops->is_eog(model, next))
             break;
 
         const char* piece = NULL;
         size_t plen = 0;
-        if (Q1_Qwen3TokenBytes(model, next, &piece, &plen) == Q1_OK && plen > 0) {
+        if (ops->token_bytes(model, next, &piece, &plen) == Q1_OK && plen > 0) {
             fwrite(piece, 1, plen, stdout);
             fflush(stdout);
         }
-        if (step + 1u == a->steps || Q1_Qwen3Pos(model) >= cfg.max_seq_len)
+        if (step + 1u == a->steps || ops->pos(model) >= cfg.max_seq_len)
             break;
-        if (Q1_Qwen3Forward(model, &next, 1u, logits) != Q1_OK) {
-            fprintf(stderr, "\nerror: %s\n", Q1_Qwen3LastError());
+        if (ops->forward(model, &next, 1u, logits) != Q1_OK) {
+            fprintf(stderr, "\nerror: %s\n", ops->last_error());
             free(ids);
             free(logits);
             return 1;
@@ -192,11 +207,11 @@ static int run_from_ids_file(Q1_Qwen3* model, const CliArgs* a) {
     return 0;
 }
 
-static void print_stats(const Q1_Qwen3* model) {
-    Q1_Qwen3Config cfg;
-    Q1_Qwen3Stats st;
-    Q1_Qwen3GetConfig(model, &cfg);
-    Q1_Qwen3GetStats(model, &st);
+static void print_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const Q1_LlmCtx model) {
+    Q1_LlmConfig cfg;
+    Q1_LlmStats st;
+    ops->get_config(model, &cfg);
+    ops->get_stats(model, &st);
 
     double load_ms    = (double)st.load_ns / 1e6;
     double prefill_ms = (double)st.prefill_ns / 1e6;
@@ -207,7 +222,7 @@ static void print_stats(const Q1_Qwen3* model) {
         compute_ns = 1.0;
 
     fprintf(stderr,
-            "\n--- Q1-Qwen3 Performance Summary ---\n"
+            "\n--- Q1-Infer Performance Summary (%s) ---\n"
             "Model       : L=%u C=%u FF=%u H=%u/%u HD=%u V=%u\n"
             "Load        : %.2f ms\n"
             "Prefill     : %" PRIu64 " tokens in %.2f ms (%.2f tok/s)\n"
@@ -221,6 +236,7 @@ static void print_stats(const Q1_Qwen3* model) {
             "  Submits / Ops     : %" PRIu64 " / %" PRIu64 " (SW Epilogues: %" PRIu64 ")\n"
             "  Logical MACs      : %" PRIu64 "\n"
             "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
+            pkg->pkg_name ? pkg->pkg_name : "unknown",
             cfg.n_layers, cfg.hidden_size, cfg.ffn_size,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
             load_ms,
@@ -244,40 +260,103 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    Q1_Device dev = NULL;
-    Q1_Status st = Q1_DeviceOpen(0, &dev);
-    if (st != Q1_OK) {
-        fprintf(stderr, "error: Q1_DeviceOpen: %s\n", Q1_StatusString(st));
+    /* 1. 加载推理包 .so 并校验 ABI 与任务类型 */
+    void* dl = dlopen(args.pkg_path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) {
+        fprintf(stderr, "error: dlopen('%s'): %s\n", args.pkg_path, dlerror());
         return 1;
     }
 
-    Q1_Qwen3Options opts;
-    Q1_Qwen3OptionsInit(&opts);
+    dlerror();
+    void* sym = dlsym(dl, Q1_MODEL_PKG_SYMBOL);
+    const char* dlerr = dlerror();
+    if (dlerr || !sym) {
+        fprintf(stderr, "error: dlsym('%s') in '%s': %s\n",
+                Q1_MODEL_PKG_SYMBOL, args.pkg_path, dlerr ? dlerr : "not found");
+        dlclose(dl);
+        return 1;
+    }
+
+    Q1_ModelPkgGetFn get_pkg = NULL;
+    memcpy(&get_pkg, &sym, sizeof get_pkg);
+    const Q1_ModelPkg* pkg = get_pkg();
+    if (!pkg || pkg->abi_version != Q1_MODEL_ABI_VERSION ||
+        pkg->task_kind != Q1_TASK_LLM || !pkg->ops) {
+        fprintf(stderr, "error: incompatible model package '%s'\n", args.pkg_path);
+        dlclose(dl);
+        return 1;
+    }
+    const Q1_LlmOps* ops = (const Q1_LlmOps*)pkg->ops;
+
+    /* 2. 根据 --backend 打开底层驱动（soft 时 drv == NULL），校验硬件版本匹配 */
+    Q1_Driver drv = NULL;
+    const Q1_DrvOps* drv_ops = NULL;
+    uint32_t hw_id = Q1_HW_ID_ANY;
+
+    if (strcmp(args.backend, "remote") == 0 || strcmp(args.backend, "hw") == 0) {
+        Q1_Status st = Q1_DrvOpen(0, &drv);
+        if (st != Q1_OK) {
+            fprintf(stderr, "error: Q1_DrvOpen: %s\n", Q1_StatusString(st));
+            dlclose(dl);
+            return 1;
+        }
+        drv_ops = Q1_DrvGetOps();
+        Q1_DrvInfo info;
+        if (drv_ops->get_info(drv, &info) != Q1_OK) {
+            fprintf(stderr, "error: Q1_DrvGetInfo failed\n");
+            Q1_DrvClose(drv);
+            dlclose(dl);
+            return 1;
+        }
+        hw_id = info.hw_id;
+    } else if (strcmp(args.backend, "soft") != 0) {
+        fprintf(stderr, "error: unsupported backend '%s' (use soft or remote)\n", args.backend);
+        dlclose(dl);
+        return 1;
+    }
+
+    if (pkg->required_hw_id != Q1_HW_ID_ANY && pkg->required_hw_id != hw_id) {
+        fprintf(stderr, "error: package '%s' requires hw_id=0x%08x, but current device has 0x%08x\n",
+                pkg->pkg_name ? pkg->pkg_name : args.pkg_path, pkg->required_hw_id, hw_id);
+        if (drv)
+            Q1_DrvClose(drv);
+        dlclose(dl);
+        return 1;
+    }
+
+    /* 3. 初始化模型并注入 (drv, drv_ops) */
+    Q1_LlmOptions opts;
+    Q1_LlmOptionsInit(&opts);
     opts.max_seq_len   = args.ctx_len;
     opts.max_batch_len = args.batch_len;
     opts.compute_dtype = args.dtype;
     opts.enable_stats  = args.show_stats;
 
-    Q1_Qwen3* model = NULL;
-    if (Q1_Qwen3Open(dev, args.model_path, &opts, &model) != Q1_OK) {
-        fprintf(stderr, "error: Q1_Qwen3Open: %s\n", Q1_Qwen3LastError());
-        Q1_DeviceClose(dev);
+    Q1_LlmCtx model = NULL;
+    Q1_Status st = ops->open(drv, drv_ops, args.model_path, &opts, &model);
+    if (st != Q1_OK) {
+        fprintf(stderr, "error: model open failed (%s): %s\n",
+                Q1_StatusString(st), ops->last_error ? ops->last_error() : "");
+        if (drv)
+            Q1_DrvClose(drv);
+        dlclose(dl);
         return 1;
     }
 
+    /* 4. 运行推理 */
     int rc = 0;
     if (args.ids_path) {
-        rc = run_from_ids_file(model, &args);
+        rc = run_from_ids_file(ops, model, &args);
     } else {
-        Q1_Qwen3GenParams gp;
-        Q1_Qwen3GenParamsInit(&gp);
+        Q1_LlmGenParams gp;
+        Q1_LlmGenParamsInit(&gp);
         gp.max_new_tokens    = args.steps;
         gp.use_chat_template = args.chat;
         gp.temperature       = args.temp;
 
         const char* prompt = args.prompt ? args.prompt : "春天";
-        if (Q1_Qwen3Generate(model, prompt, &gp, on_token_stdout, NULL, NULL) != Q1_OK) {
-            fprintf(stderr, "\nerror: %s\n", Q1_Qwen3LastError());
+        if (ops->generate(model, prompt, &gp, on_token_stdout, NULL, NULL) != Q1_OK) {
+            fprintf(stderr, "\nerror: %s\n", ops->last_error ? ops->last_error() : "generate failed");
             rc = 1;
         } else {
             putchar('\n');
@@ -285,10 +364,11 @@ int main(int argc, char** argv) {
     }
 
     if (rc == 0 && args.show_stats)
-        print_stats(model);
+        print_stats(pkg, ops, model);
 
-    Q1_Qwen3Close(model);
-    if (Q1_DeviceClose(dev) != Q1_OK)
-        fprintf(stderr, "warning: Q1_DeviceClose reported busy resources\n");
+    ops->close(model);
+    if (drv && Q1_DrvClose(drv) != Q1_OK)
+        fprintf(stderr, "warning: Q1_DrvClose reported busy resources\n");
+    dlclose(dl);
     return rc;
 }

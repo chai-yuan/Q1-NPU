@@ -2,13 +2,61 @@
 #define Q1_ACCEL_INTERNAL_H
 
 #include "q1-accel.h"
+#include "../util/q1-fp.h"
 
-/* 内部共享工具（仅 sw/accel/ 内部实现文件使用，不对外暴露）。 */
+/* 内部共享工具与后端虚表（仅 sw/accel/ 内部实现文件使用，不对外暴露）。 */
 
-float q1_fp16_to_f32(uint16_t h);
-uint16_t q1_f32_to_fp16(float f);
-float q1_bf16_to_f32(uint16_t b);
-uint16_t q1_f32_to_bf16(float f);
+typedef struct q1_accel_ops Q1_AccelOps;
+
+/* 各后端自定义句柄结构体的公共首部（确保首字段偏移为 0）。 */
+typedef struct {
+    const Q1_AccelOps* ops;
+    Q1_Driver owned_drv;
+    Q1_Status (*close_owned_drv)(Q1_Driver drv);
+} Q1_DeviceHeader;
+
+typedef struct {
+    const Q1_AccelOps* ops;
+} Q1_ObjHeader;
+
+struct q1_accel_ops {
+    const char* name;
+
+    Q1_Status (*wrap_driver)(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device* out_device);
+    Q1_Status (*device_close)(Q1_Device device);
+    Q1_Status (*device_get_caps)(Q1_Device device, Q1_Caps* out_caps);
+    Q1_Status (*device_get_perf)(Q1_Device device, Q1_Perf* out_perf);
+    Q1_Status (*device_reset_perf)(Q1_Device device);
+
+    Q1_Status (*weight_create)(Q1_Device device, const Q1_WeightDesc* desc, Q1_Weight* out_weight);
+    void      (*weight_destroy)(Q1_Weight weight);
+    void      (*weight_shape)(Q1_Weight weight, uint32_t* out_n, uint32_t* out_k);
+
+    Q1_Status (*buffer_alloc)(Q1_Device device, size_t bytes, Q1_Buffer* out_buffer);
+    void      (*buffer_free)(Q1_Buffer buffer);
+    void*     (*buffer_ptr)(Q1_Buffer buffer);
+    size_t    (*buffer_size)(Q1_Buffer buffer);
+    Q1_Status (*buffer_sync)(Q1_Buffer buffer, size_t offset, size_t bytes, Q1_SyncDir dir);
+
+    Q1_Status (*cmd_create)(Q1_Device device, Q1_Cmd* out_cmd);
+    void      (*cmd_destroy)(Q1_Cmd cmd);
+    Q1_Status (*cmd_reset)(Q1_Cmd cmd);
+    Q1_Status (*cmd_matmul)(Q1_Cmd cmd, Q1_Weight weight, const Q1_View* input,
+                            const Q1_View* output, uint32_t rows, const Q1_Epilogue* epilogue);
+    Q1_Status (*cmd_compile)(Q1_Cmd cmd);
+    Q1_Status (*cmd_run)(Q1_Cmd cmd);
+
+    Q1_Status (*matmul)(Q1_Device device, Q1_Weight weight, const Q1_View* input,
+                        const Q1_View* output, uint32_t rows, const Q1_Epilogue* epilogue);
+
+    Q1_Driver (*device_get_driver)(Q1_Device device);
+    Q1_DrvMem (*buffer_get_drv_mem)(Q1_Buffer buffer);
+    Q1_DrvMem (*cmd_get_insn_mem)(Q1_Cmd cmd, size_t* out_byte_offset, uint32_t* out_insn_count);
+};
+
+extern const Q1_AccelOps g_q1_accel_soft_ops;
+extern const Q1_AccelOps g_q1_accel_v2_ops;
+extern const Q1_AccelOps g_q1_accel_v3_ops;
 
 static inline uint32_t q1_weight_group_size(Q1_WeightFormat fmt) {
     switch (fmt) {
@@ -35,10 +83,6 @@ static inline int q1_has_epilogue(const Q1_Epilogue* ep) {
            ep->fuse         != Q1_FUSE_NONE;
 }
 
-/*
- * 校验 MatMul 输入、输出及可选 Epilogue 的形状、对齐、边界与区间重叠规则。
- * 返回成功后，*out_in_stride 与 *out_out_stride 写入解析后的有效行步长（字节）。
- */
 Q1_Status q1_validate_matmul(uint32_t align_bytes,
                              uint32_t in_dtypes_mask,
                              uint32_t out_dtypes_mask,
@@ -51,10 +95,6 @@ Q1_Status q1_validate_matmul(uint32_t align_bytes,
                              size_t* out_in_stride,
                              size_t* out_out_stride);
 
-/*
- * 在主机映射指针上执行 Epilogue 后处理（支持 F32 / F16 / BF16 输出视图）。
- * 调用方保证相关缓冲区已完成必要的同步。
- */
 void q1_exec_epilogue_sw(uint32_t rows,
                          uint32_t cols_n,
                          const Q1_View* output,

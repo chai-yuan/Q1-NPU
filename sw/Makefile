@@ -2,66 +2,104 @@
 # Q1-NPU Software Stack (sw/)
 #
 # Usage:
-#   make -C sw                 Build q1-infer with ACCE=soft (default)
-#   make -C sw ACCE=remote     Build q1-infer against remote_sim TCP RTL backend
-#   make -C sw test            Build & run unit tests (ACCE=soft or ACCE=remote)
+#   make -C sw                 Build q1-infer host + all model plugins (.so)
+#   make -C sw test            Build & run unit tests (soft backend)
+#   make -C sw test-remote     Build & run unit tests against hw/v2 Verilator sim
 # =============================================================================
 
-ACCE ?= soft
-
 CC ?= cc
-AR ?= ar
 CFLAGS ?= -O3 -Wall -Wextra -Wpedantic
-override CFLAGS += -std=c11
+override CFLAGS += -std=c11 -fPIC
 LDLIBS += -lm
 LINK_FLAGS := $(filter-out -std=c11,$(CFLAGS))
 
-ifeq ($(ACCE),soft)
-BUILD_DIR := build/soft
-ACCEL_SRCS := accel/q1-accel-common.c accel/q1-accel-soft.c
-else ifeq ($(ACCE),remote)
-BUILD_DIR := build/remote
-ACCEL_SRCS := accel/q1-accel-common.c accel/q1-driver-remote.c accel/q1-accel-hw.c
-else
-$(error Unsupported ACCE '$(ACCE)'; use ACCE=soft or ACCE=remote)
-endif
+BUILD_DIR  := build
+OBJ_DIR    := $(BUILD_DIR)/obj
+MODEL_DIR  := $(BUILD_DIR)/models
 
-CORE_SRCS := $(ACCEL_SRCS) util/q1-gguf.c util/q1-bpe.c qwen3/q1-qwen3.c
-CORE_OBJS := $(addprefix $(BUILD_DIR)/,$(CORE_SRCS:.c=.o))
-CLI_OBJ   := $(BUILD_DIR)/q1-infer.o
-TEST_OBJ  := $(BUILD_DIR)/tests/test_q1_stack.o
-LIB       := $(BUILD_DIR)/libq1.a
-TEST_BIN  := $(BUILD_DIR)/test_q1_stack
+# ---------------- 分层源文件 ----------------
 
-DEPS := $(CORE_OBJS:.o=.d) $(CLI_OBJ:.o=.d) $(TEST_OBJ:.o=.d)
+DRIVER_SRCS := \
+	driver/q1-driver-core.c \
+	driver/q1-transport-remote.c
 
-.PHONY: all q1-infer test test-remote clean
+ACCEL_CORE_SRCS := \
+	accel/q1-accel-common.c \
+	accel/q1-accel-soft.c \
+	accel/q1-accel-v2.c \
+	accel/q1-accel-v3.c \
+	isa/v3/q1-v3-verify.c
 
-all: q1-infer
+ACCEL_HOST_SRCS := \
+	$(ACCEL_CORE_SRCS) \
+	accel/q1-accel-host.c
 
-$(BUILD_DIR)/%.o: %.c
+UTIL_FP_SRCS := \
+	util/q1-fp.c
+
+UTIL_ALL_SRCS := \
+	util/q1-fp.c \
+	util/q1-gguf.c \
+	util/q1-bpe.c
+
+QWEN3_COMMON_SRCS := \
+	model/qwen3/common/q1-qwen3.c
+
+# ---------------- 目标产物 ----------------
+
+HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS)
+HOST_OBJS := $(addprefix $(OBJ_DIR)/,$(HOST_SRCS:.c=.o))
+
+TEST_SRCS := tests/test_q1_stack.c $(DRIVER_SRCS) $(ACCEL_HOST_SRCS) $(UTIL_FP_SRCS)
+TEST_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_SRCS:.c=.o))
+TEST_BIN  := $(BUILD_DIR)/tests/test_q1_stack
+
+QWEN3_GENERIC_SRCS := \
+	model/qwen3/generic/q1-qwen3-generic.c \
+	$(QWEN3_COMMON_SRCS) \
+	$(ACCEL_CORE_SRCS) \
+	$(UTIL_ALL_SRCS)
+QWEN3_GENERIC_OBJS := $(addprefix $(OBJ_DIR)/,$(QWEN3_GENERIC_SRCS:.c=.o))
+QWEN3_GENERIC_SO   := $(MODEL_DIR)/q1_qwen3_generic.so
+
+MODELS := $(QWEN3_GENERIC_SO)
+ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(QWEN3_GENERIC_OBJS))
+DEPS := $(ALL_OBJS:.o=.d)
+
+.PHONY: all models q1-infer test test-remote test-remote-v3 clean
+
+all: q1-infer models
+
+models: $(MODELS)
+
+$(OBJ_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(LIB): $(CORE_OBJS) Makefile
-	$(AR) rcs $@ $(CORE_OBJS)
+q1-infer: $(HOST_OBJS)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(HOST_OBJS) $(LDLIBS) -ldl
 
-q1-infer: $(CLI_OBJ) $(LIB)
-	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(CLI_OBJ) $(LIB) $(LDLIBS)
+$(QWEN3_GENERIC_SO): $(QWEN3_GENERIC_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -shared -Wl,-z,defs -o $@ $(QWEN3_GENERIC_OBJS) $(LDLIBS)
 
-$(TEST_BIN): $(TEST_OBJ) $(LIB)
-	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(TEST_OBJ) $(LIB) $(LDLIBS)
+$(TEST_BIN): $(TEST_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(TEST_OBJS) $(LDLIBS)
 
 test: $(TEST_BIN)
-	./$(TEST_BIN)
+	Q1_BACKEND=soft ./$(TEST_BIN)
 
-test-remote:
+test-remote: $(TEST_BIN)
 	$(MAKE) -C ../hw/sim/remote_sim build
-	$(MAKE) ACCE=remote build/remote/test_q1_stack
-	python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./build/remote/test_q1_stack
+	python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_BIN)
+
+test-remote-v3: $(TEST_BIN)
+	$(MAKE) -C ../hw/sim/remote_sim HW=v3 build
+	python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_BIN)
 
 clean:
 	$(RM) q1-infer
-	$(RM) -r build
+	$(RM) -r $(BUILD_DIR)
 
 -include $(DEPS)

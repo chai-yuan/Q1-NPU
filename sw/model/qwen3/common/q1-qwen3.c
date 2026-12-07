@@ -1,9 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "q1-qwen3.h"
-#include "../accel/q1-accel-internal.h"
-#include "../util/q1-bpe.h"
-#include "../util/q1-gguf.h"
+#include "../../../util/q1-fp.h"
+#include "../../../util/q1-bpe.h"
+#include "../../../util/q1-gguf.h"
 
 #include <math.h>
 #include <stdarg.h>

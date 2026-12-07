@@ -48,6 +48,7 @@ def main() -> int:
 
         env = os.environ.copy()
         env["Q1_REMOTE_ADDR"] = f"127.0.0.1:{port}"
+        env.setdefault("Q1_BACKEND", "remote")
         rc = subprocess.call(cmd, env=env)
         sim.wait(timeout=15)
         return rc if rc != 0 else sim.returncode

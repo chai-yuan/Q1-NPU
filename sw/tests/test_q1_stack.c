@@ -4,7 +4,6 @@
  */
 
 #include "../accel/q1-accel.h"
-#include "../qwen3/q1-qwen3.h"
 
 #include <math.h>
 #include <stdio.h>

@@ -10,7 +10,7 @@
  *    张量数据通过 Q1_GgufReadTensor / Q1_GgufReadTensorRange 按需读入调用方缓冲区。
  */
 
-#include "../accel/q1-driver.h"
+#include "../driver/q1-driver.h"
 #include <stddef.h>
 #include <stdint.h>
 

@@ -4,82 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
-const char* Q1_StatusString(Q1_Status status) {
-    switch (status) {
-    case Q1_OK:       return "success";
-    case Q1_EINVAL:   return "invalid argument or alignment";
-    case Q1_ENOMEM:   return "out of memory";
-    case Q1_ENOTSUP:  return "unsupported capability or format";
-    case Q1_EBUSY:    return "resource is still busy";
-    case Q1_EIO:      return "device I/O or execution error";
-    case Q1_ETIMEOUT: return "device timeout";
-    default:          return "unknown status";
-    }
-}
-
-float q1_fp16_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t exp  = (h >> 10) & 0x1fu;
-    uint32_t mant = h & 0x03ffu;
-    uint32_t bits;
-    if (exp == 0x1fu) {
-        bits = sign | 0x7f800000u | (mant << 13);
-    } else if (exp == 0u) {
-        if (mant == 0u) {
-            bits = sign;
-        } else {
-            int32_t e = 1;
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1;
-                e--;
-            }
-            mant &= 0x03ffu;
-            bits = sign | ((uint32_t)(e + 112) << 23) | (mant << 13);
-        }
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out;
-    memcpy(&out, &bits, sizeof out);
-    return out;
-}
-
-uint16_t q1_f32_to_fp16(float f) {
-    uint32_t bits;
-    memcpy(&bits, &f, sizeof bits);
-    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
-    int32_t exp   = (int32_t)((bits >> 23) & 0xffu) - 127 + 15;
-    uint32_t mant = bits & 0x7fffffu;
-    if (exp >= 31) {
-        if (((bits >> 23) & 0xffu) == 0xffu && mant != 0u)
-            return (uint16_t)(sign | 0x7e00u);
-        return (uint16_t)(sign | 0x7c00u);
-    }
-    if (exp <= 0) {
-        if (exp < -10)
-            return sign;
-        mant = (mant | 0x800000u) >> (1 - exp);
-        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
-    }
-    return (uint16_t)(sign | ((uint16_t)exp << 10) | ((mant + 0x1000u) >> 13));
-}
-
-float q1_bf16_to_f32(uint16_t b) {
-    uint32_t bits = (uint32_t)b << 16;
-    float out;
-    memcpy(&out, &bits, sizeof out);
-    return out;
-}
-
-uint16_t q1_f32_to_bf16(float f) {
-    uint32_t bits;
-    memcpy(&bits, &f, sizeof bits);
-    if (((bits >> 23) & 0xffu) != 0xffu) {
-        uint32_t lsb = (bits >> 16) & 1u;
-        bits += 0x7fffu + lsb;
-    }
-    return (uint16_t)(bits >> 16);
-}
+/* ---------------- 公共参数校验与软件 Epilogue 兜底 ---------------- */
 
 static int check_view_bounds(uint32_t align_bytes,
                              const Q1_View* v,
@@ -261,7 +186,6 @@ void q1_exec_epilogue_sw(uint32_t rows,
             : Q1_DefaultStride(cols_n, dt);
     }
 
-    /* F32 快速路径：直接 float* 寻址，便于编译器自动向量化。 */
     if (dt == Q1_DTYPE_F32) {
         const float* sp = (const float*)scale_base;
         const float* bp = (const float*)bias_base;
@@ -286,7 +210,7 @@ void q1_exec_epilogue_sw(uint32_t rows,
 
     for (uint32_t m = 0; m < rows; m++) {
         uint8_t* yrow = out_base + (size_t)m * out_stride;
-        const uint8_t* arow = aux_base ? (aux_base + (size_t)m * aux_stride) : NULL;
+        const uint8_t* arow = aux_base ? (const uint8_t*)aux_base + (size_t)m * aux_stride : NULL;
         for (uint32_t n = 0; n < cols_n; n++) {
             float v = read_elem_f32(yrow, n, dt);
             if (scale_base) v *= read_elem_f32(scale_base, n, dt);
@@ -300,4 +224,183 @@ void q1_exec_epilogue_sw(uint32_t rows,
             write_elem_f32(yrow, n, dt, v);
         }
     }
+}
+
+/* ---------------- 自动路由与虚表分发 ---------------- */
+
+static inline const Q1_AccelOps* dev_ops(Q1_Device dev) {
+    return dev ? ((const Q1_DeviceHeader*)dev)->ops : NULL;
+}
+
+static inline const Q1_AccelOps* obj_ops(const void* obj) {
+    return obj ? ((const Q1_ObjHeader*)obj)->ops : NULL;
+}
+
+Q1_Status Q1_DeviceWrapDriver(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device* out_device) {
+    if (!out_device)
+        return Q1_EINVAL;
+    *out_device = NULL;
+
+    if (!drv) {
+        return g_q1_accel_soft_ops.wrap_driver(NULL, NULL, out_device);
+    }
+    if (!drv_ops || !drv_ops->get_info)
+        return Q1_EINVAL;
+
+    Q1_DrvInfo info;
+    Q1_Status st = drv_ops->get_info(drv, &info);
+    if (st != Q1_OK)
+        return st;
+
+    if (info.hw_id == Q1_HW_ID_V2)
+        return g_q1_accel_v2_ops.wrap_driver(drv, drv_ops, out_device);
+    if (info.hw_id == Q1_HW_ID_V3)
+        return g_q1_accel_v3_ops.wrap_driver(drv, drv_ops, out_device);
+
+    return Q1_ENOTSUP;
+}
+
+Q1_Status Q1_DeviceClose(Q1_Device device) {
+    if (!device)
+        return Q1_EINVAL;
+    Q1_DeviceHeader hdr = *(const Q1_DeviceHeader*)device;
+    Q1_Status st = hdr.ops->device_close(device);
+    if (st != Q1_OK)
+        return st;
+    if (hdr.owned_drv && hdr.close_owned_drv)
+        return hdr.close_owned_drv(hdr.owned_drv);
+    return Q1_OK;
+}
+
+Q1_Status Q1_DeviceGetCaps(Q1_Device device, Q1_Caps* out_caps) {
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->device_get_caps(device, out_caps) : Q1_EINVAL;
+}
+
+Q1_Status Q1_DeviceGetPerf(Q1_Device device, Q1_Perf* out_perf) {
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->device_get_perf(device, out_perf) : Q1_EINVAL;
+}
+
+Q1_Status Q1_DeviceResetPerf(Q1_Device device) {
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->device_reset_perf(device) : Q1_EINVAL;
+}
+
+Q1_Status Q1_WeightCreate(Q1_Device device, const Q1_WeightDesc* desc, Q1_Weight* out_weight) {
+    if (out_weight)
+        *out_weight = NULL;
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->weight_create(device, desc, out_weight) : Q1_EINVAL;
+}
+
+void Q1_WeightDestroy(Q1_Weight weight) {
+    const Q1_AccelOps* ops = obj_ops(weight);
+    if (ops)
+        ops->weight_destroy(weight);
+}
+
+void Q1_WeightShape(Q1_Weight weight, uint32_t* out_n, uint32_t* out_k) {
+    const Q1_AccelOps* ops = obj_ops(weight);
+    if (ops) {
+        ops->weight_shape(weight, out_n, out_k);
+    } else {
+        if (out_n) *out_n = 0u;
+        if (out_k) *out_k = 0u;
+    }
+}
+
+Q1_Status Q1_BufferAlloc(Q1_Device device, size_t bytes, Q1_Buffer* out_buffer) {
+    if (out_buffer)
+        *out_buffer = NULL;
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->buffer_alloc(device, bytes, out_buffer) : Q1_EINVAL;
+}
+
+void Q1_BufferFree(Q1_Buffer buffer) {
+    const Q1_AccelOps* ops = obj_ops(buffer);
+    if (ops)
+        ops->buffer_free(buffer);
+}
+
+void* Q1_BufferPtr(Q1_Buffer buffer) {
+    const Q1_AccelOps* ops = obj_ops(buffer);
+    return ops ? ops->buffer_ptr(buffer) : NULL;
+}
+
+size_t Q1_BufferSize(Q1_Buffer buffer) {
+    const Q1_AccelOps* ops = obj_ops(buffer);
+    return ops ? ops->buffer_size(buffer) : 0u;
+}
+
+Q1_Status Q1_BufferSync(Q1_Buffer buffer, size_t offset, size_t bytes, Q1_SyncDir dir) {
+    const Q1_AccelOps* ops = obj_ops(buffer);
+    return ops ? ops->buffer_sync(buffer, offset, bytes, dir) : Q1_EINVAL;
+}
+
+Q1_Status Q1_CmdCreate(Q1_Device device, Q1_Cmd* out_cmd) {
+    if (out_cmd)
+        *out_cmd = NULL;
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->cmd_create(device, out_cmd) : Q1_EINVAL;
+}
+
+void Q1_CmdDestroy(Q1_Cmd cmd) {
+    const Q1_AccelOps* ops = obj_ops(cmd);
+    if (ops)
+        ops->cmd_destroy(cmd);
+}
+
+Q1_Status Q1_CmdReset(Q1_Cmd cmd) {
+    const Q1_AccelOps* ops = obj_ops(cmd);
+    return ops ? ops->cmd_reset(cmd) : Q1_EINVAL;
+}
+
+Q1_Status Q1_CmdMatMul(Q1_Cmd cmd,
+                       Q1_Weight weight,
+                       const Q1_View* input,
+                       const Q1_View* output,
+                       uint32_t rows,
+                       const Q1_Epilogue* epilogue) {
+    const Q1_AccelOps* ops = obj_ops(cmd);
+    return ops ? ops->cmd_matmul(cmd, weight, input, output, rows, epilogue) : Q1_EINVAL;
+}
+
+Q1_Status Q1_CmdCompile(Q1_Cmd cmd) {
+    const Q1_AccelOps* ops = obj_ops(cmd);
+    return ops ? ops->cmd_compile(cmd) : Q1_EINVAL;
+}
+
+Q1_Status Q1_CmdRun(Q1_Cmd cmd) {
+    const Q1_AccelOps* ops = obj_ops(cmd);
+    return ops ? ops->cmd_run(cmd) : Q1_EINVAL;
+}
+
+Q1_Status Q1_MatMul(Q1_Device device,
+                    Q1_Weight weight,
+                    const Q1_View* input,
+                    const Q1_View* output,
+                    uint32_t rows,
+                    const Q1_Epilogue* epilogue) {
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->matmul(device, weight, input, output, rows, epilogue) : Q1_EINVAL;
+}
+
+Q1_Driver Q1_DeviceGetDriver(Q1_Device device) {
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->device_get_driver(device) : NULL;
+}
+
+Q1_DrvMem Q1_BufferGetDrvMem(Q1_Buffer buffer) {
+    const Q1_AccelOps* ops = obj_ops(buffer);
+    return ops ? ops->buffer_get_drv_mem(buffer) : NULL;
+}
+
+Q1_DrvMem Q1_CmdGetInsnMem(Q1_Cmd cmd, size_t* out_byte_offset, uint32_t* out_insn_count) {
+    const Q1_AccelOps* ops = obj_ops(cmd);
+    if (ops)
+        return ops->cmd_get_insn_mem(cmd, out_byte_offset, out_insn_count);
+    if (out_byte_offset) *out_byte_offset = 0u;
+    if (out_insn_count)  *out_insn_count  = 0u;
+    return NULL;
 }

@@ -11,6 +11,7 @@
 #define SOFT_TILE_K 128u
 
 struct q1_device {
+    Q1_DeviceHeader hdr;
     size_t weight_count;
     size_t buffer_count;
     size_t cmd_count;
@@ -25,6 +26,7 @@ struct q1_device {
 };
 
 struct q1_weight {
+    Q1_ObjHeader hdr;
     Q1_Device owner;
     Q1_WeightFormat format;
     uint32_t n;
@@ -36,6 +38,7 @@ struct q1_weight {
 };
 
 struct q1_buffer {
+    Q1_ObjHeader hdr;
     Q1_Device owner;
     size_t bytes;
     void* data;
@@ -53,6 +56,7 @@ typedef struct {
 } SoftOp;
 
 struct q1_cmd {
+    Q1_ObjHeader hdr;
     Q1_Device owner;
     SoftOp* ops;
     size_t count;
@@ -266,21 +270,22 @@ static Q1_Status execute_soft_op(Q1_Device dev, const SoftOp* op) {
 
 /* ---------------- 设备管理 ---------------- */
 
-Q1_Status Q1_DeviceOpen(uint32_t device_index, Q1_Device* out_device) {
+static Q1_Status soft_wrap_driver(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device* out_device) {
+    (void)drv;
+    (void)drv_ops;
     if (!out_device)
         return Q1_EINVAL;
     *out_device = NULL;
-    if (device_index != 0)
-        return Q1_ENOTSUP;
 
     Q1_Device dev = calloc(1, sizeof *dev);
     if (!dev)
         return Q1_ENOMEM;
+    dev->hdr.ops = &g_q1_accel_soft_ops;
     *out_device = dev;
     return Q1_OK;
 }
 
-Q1_Status Q1_DeviceClose(Q1_Device device) {
+static Q1_Status soft_device_close(Q1_Device device) {
     if (!device)
         return Q1_EINVAL;
     if (device->weight_count != 0 || device->buffer_count != 0 || device->cmd_count != 0)
@@ -292,7 +297,7 @@ Q1_Status Q1_DeviceClose(Q1_Device device) {
     return Q1_OK;
 }
 
-Q1_Status Q1_DeviceGetCaps(Q1_Device device, Q1_Caps* out_caps) {
+static Q1_Status soft_device_get_caps(Q1_Device device, Q1_Caps* out_caps) {
     if (!device || !out_caps)
         return Q1_EINVAL;
     memset(out_caps, 0, sizeof *out_caps);
@@ -312,14 +317,14 @@ Q1_Status Q1_DeviceGetCaps(Q1_Device device, Q1_Caps* out_caps) {
     return Q1_OK;
 }
 
-Q1_Status Q1_DeviceGetPerf(Q1_Device device, Q1_Perf* out_perf) {
+static Q1_Status soft_device_get_perf(Q1_Device device, Q1_Perf* out_perf) {
     if (!device || !out_perf)
         return Q1_EINVAL;
     *out_perf = device->perf;
     return Q1_OK;
 }
 
-Q1_Status Q1_DeviceResetPerf(Q1_Device device) {
+static Q1_Status soft_device_reset_perf(Q1_Device device) {
     if (!device)
         return Q1_EINVAL;
     memset(&device->perf, 0, sizeof device->perf);
@@ -328,7 +333,7 @@ Q1_Status Q1_DeviceResetPerf(Q1_Device device) {
 
 /* ---------------- 静态权重 ---------------- */
 
-Q1_Status Q1_WeightCreate(Q1_Device device, const Q1_WeightDesc* desc, Q1_Weight* out_weight) {
+static Q1_Status soft_weight_create(Q1_Device device, const Q1_WeightDesc* desc, Q1_Weight* out_weight) {
     if (!out_weight)
         return Q1_EINVAL;
     *out_weight = NULL;
@@ -376,6 +381,7 @@ Q1_Status Q1_WeightCreate(Q1_Device device, const Q1_WeightDesc* desc, Q1_Weight
         }
     }
 
+    w->hdr.ops    = &g_q1_accel_soft_ops;
     w->owner      = device;
     w->format     = desc->format;
     w->n          = desc->out_features;
@@ -387,7 +393,7 @@ Q1_Status Q1_WeightCreate(Q1_Device device, const Q1_WeightDesc* desc, Q1_Weight
     return Q1_OK;
 }
 
-void Q1_WeightDestroy(Q1_Weight weight) {
+static void soft_weight_destroy(Q1_Weight weight) {
     if (!weight)
         return;
     weight->owner->weight_count--;
@@ -396,14 +402,14 @@ void Q1_WeightDestroy(Q1_Weight weight) {
     free(weight);
 }
 
-void Q1_WeightShape(Q1_Weight weight, uint32_t* out_n, uint32_t* out_k) {
+static void soft_weight_shape(Q1_Weight weight, uint32_t* out_n, uint32_t* out_k) {
     if (out_n) *out_n = weight ? weight->n : 0u;
     if (out_k) *out_k = weight ? weight->k : 0u;
 }
 
 /* ---------------- 零拷贝共享缓冲区 ---------------- */
 
-Q1_Status Q1_BufferAlloc(Q1_Device device, size_t bytes, Q1_Buffer* out_buffer) {
+static Q1_Status soft_buffer_alloc(Q1_Device device, size_t bytes, Q1_Buffer* out_buffer) {
     if (!out_buffer)
         return Q1_EINVAL;
     *out_buffer = NULL;
@@ -418,14 +424,15 @@ Q1_Status Q1_BufferAlloc(Q1_Device device, size_t bytes, Q1_Buffer* out_buffer) 
         free(buf);
         return Q1_ENOMEM;
     }
-    buf->owner = device;
-    buf->bytes = bytes;
+    buf->hdr.ops = &g_q1_accel_soft_ops;
+    buf->owner   = device;
+    buf->bytes   = bytes;
     device->buffer_count++;
     *out_buffer = buf;
     return Q1_OK;
 }
 
-void Q1_BufferFree(Q1_Buffer buffer) {
+static void soft_buffer_free(Q1_Buffer buffer) {
     if (!buffer)
         return;
     buffer->owner->buffer_count--;
@@ -433,15 +440,15 @@ void Q1_BufferFree(Q1_Buffer buffer) {
     free(buffer);
 }
 
-void* Q1_BufferPtr(Q1_Buffer buffer) {
+static void* soft_buffer_ptr(Q1_Buffer buffer) {
     return buffer ? buffer->data : NULL;
 }
 
-size_t Q1_BufferSize(Q1_Buffer buffer) {
+static size_t soft_buffer_size(Q1_Buffer buffer) {
     return buffer ? buffer->bytes : 0u;
 }
 
-Q1_Status Q1_BufferSync(Q1_Buffer buffer, size_t offset, size_t bytes, Q1_SyncDir dir) {
+static Q1_Status soft_buffer_sync(Q1_Buffer buffer, size_t offset, size_t bytes, Q1_SyncDir dir) {
     (void)dir;
     if (!buffer || offset > buffer->bytes || bytes > buffer->bytes - offset)
         return Q1_EINVAL;
@@ -467,7 +474,7 @@ static Q1_Status check_device_ownership(Q1_Device dev, Q1_Weight w,
     return Q1_OK;
 }
 
-Q1_Status Q1_CmdCreate(Q1_Device device, Q1_Cmd* out_cmd) {
+static Q1_Status soft_cmd_create(Q1_Device device, Q1_Cmd* out_cmd) {
     if (!out_cmd)
         return Q1_EINVAL;
     *out_cmd = NULL;
@@ -477,13 +484,14 @@ Q1_Status Q1_CmdCreate(Q1_Device device, Q1_Cmd* out_cmd) {
     Q1_Cmd cmd = calloc(1, sizeof *cmd);
     if (!cmd)
         return Q1_ENOMEM;
-    cmd->owner = device;
+    cmd->hdr.ops = &g_q1_accel_soft_ops;
+    cmd->owner   = device;
     device->cmd_count++;
     *out_cmd = cmd;
     return Q1_OK;
 }
 
-void Q1_CmdDestroy(Q1_Cmd cmd) {
+static void soft_cmd_destroy(Q1_Cmd cmd) {
     if (!cmd)
         return;
     cmd->owner->cmd_count--;
@@ -491,7 +499,7 @@ void Q1_CmdDestroy(Q1_Cmd cmd) {
     free(cmd);
 }
 
-Q1_Status Q1_CmdReset(Q1_Cmd cmd) {
+static Q1_Status soft_cmd_reset(Q1_Cmd cmd) {
     if (!cmd)
         return Q1_EINVAL;
     cmd->count    = 0;
@@ -499,17 +507,17 @@ Q1_Status Q1_CmdReset(Q1_Cmd cmd) {
     return Q1_OK;
 }
 
-Q1_Status Q1_CmdMatMul(Q1_Cmd cmd,
-                       Q1_Weight weight,
-                       const Q1_View* input,
-                       const Q1_View* output,
-                       uint32_t rows,
-                       const Q1_Epilogue* epilogue) {
+static Q1_Status soft_cmd_matmul(Q1_Cmd cmd,
+                                 Q1_Weight weight,
+                                 const Q1_View* input,
+                                 const Q1_View* output,
+                                 uint32_t rows,
+                                 const Q1_Epilogue* epilogue) {
     if (!cmd || cmd->compiled)
         return Q1_EINVAL;
 
     Q1_Caps caps;
-    Q1_DeviceGetCaps(cmd->owner, &caps);
+    soft_device_get_caps(cmd->owner, &caps);
     Q1_Status st = check_device_ownership(cmd->owner, weight, input, output, epilogue);
     if (st != Q1_OK)
         return st;
@@ -544,14 +552,14 @@ Q1_Status Q1_CmdMatMul(Q1_Cmd cmd,
     return Q1_OK;
 }
 
-Q1_Status Q1_CmdCompile(Q1_Cmd cmd) {
+static Q1_Status soft_cmd_compile(Q1_Cmd cmd) {
     if (!cmd || cmd->compiled || cmd->count == 0)
         return Q1_EINVAL;
     cmd->compiled = 1;
     return Q1_OK;
 }
 
-Q1_Status Q1_CmdRun(Q1_Cmd cmd) {
+static Q1_Status soft_cmd_run(Q1_Cmd cmd) {
     if (!cmd || !cmd->compiled)
         return Q1_EINVAL;
     for (size_t i = 0; i < cmd->count; i++) {
@@ -563,17 +571,17 @@ Q1_Status Q1_CmdRun(Q1_Cmd cmd) {
     return Q1_OK;
 }
 
-Q1_Status Q1_MatMul(Q1_Device device,
-                    Q1_Weight weight,
-                    const Q1_View* input,
-                    const Q1_View* output,
-                    uint32_t rows,
-                    const Q1_Epilogue* epilogue) {
+static Q1_Status soft_matmul(Q1_Device device,
+                             Q1_Weight weight,
+                             const Q1_View* input,
+                             const Q1_View* output,
+                             uint32_t rows,
+                             const Q1_Epilogue* epilogue) {
     if (!device)
         return Q1_EINVAL;
 
     Q1_Caps caps;
-    Q1_DeviceGetCaps(device, &caps);
+    soft_device_get_caps(device, &caps);
     Q1_Status st = check_device_ownership(device, weight, input, output, epilogue);
     if (st != Q1_OK)
         return st;
@@ -602,48 +610,46 @@ Q1_Status Q1_MatMul(Q1_Device device,
     return st;
 }
 
-/* ---------------- 逃生通道与纯软件后端的 Driver 桩 ---------------- */
-
-Q1_Driver Q1_DeviceGetDriver(Q1_Device device) {
+static Q1_Driver soft_device_get_driver(Q1_Device device) {
     (void)device;
     return NULL;
 }
 
-Q1_DrvMem Q1_BufferGetDrvMem(Q1_Buffer buffer) {
+static Q1_DrvMem soft_buffer_get_drv_mem(Q1_Buffer buffer) {
     (void)buffer;
     return NULL;
 }
 
-Q1_DrvMem Q1_CmdGetInsnMem(Q1_Cmd cmd, size_t* out_byte_offset, uint32_t* out_insn_count) {
+static Q1_DrvMem soft_cmd_get_insn_mem(Q1_Cmd cmd, size_t* out_byte_offset, uint32_t* out_insn_count) {
     (void)cmd;
     if (out_byte_offset) *out_byte_offset = 0u;
     if (out_insn_count)  *out_insn_count  = 0u;
     return NULL;
 }
 
-Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
-    (void)device_index;
-    if (out_drv) *out_drv = NULL;
-    return Q1_ENOTSUP;
-}
-
-Q1_Status Q1_DrvClose(Q1_Driver drv) { (void)drv; return Q1_ENOTSUP; }
-Q1_Status Q1_DrvGetInfo(Q1_Driver drv, Q1_DrvInfo* out_info) { (void)drv; (void)out_info; return Q1_ENOTSUP; }
-Q1_Status Q1_DrvMemAlloc(Q1_Driver drv, size_t bytes, Q1_DrvMem* out_mem) {
-    (void)drv; (void)bytes;
-    if (out_mem) *out_mem = NULL;
-    return Q1_ENOTSUP;
-}
-void Q1_DrvMemFree(Q1_DrvMem mem) { (void)mem; }
-void* Q1_DrvMemPtr(Q1_DrvMem mem) { (void)mem; return NULL; }
-q1_phy_addr_t Q1_DrvMemPhyAddr(Q1_DrvMem mem) { (void)mem; return 0u; }
-size_t Q1_DrvMemSize(Q1_DrvMem mem) { (void)mem; return 0u; }
-Q1_Status Q1_DrvMemSync(Q1_DrvMem mem, size_t offset, size_t bytes, Q1_SyncDir dir) {
-    (void)mem; (void)offset; (void)bytes; (void)dir;
-    return Q1_ENOTSUP;
-}
-Q1_Status Q1_DrvSubmit(Q1_Driver drv, Q1_DrvMem insn_mem, size_t byte_offset,
-                       uint32_t insn_count, uint64_t* out_cycles) {
-    (void)drv; (void)insn_mem; (void)byte_offset; (void)insn_count; (void)out_cycles;
-    return Q1_ENOTSUP;
-}
+const Q1_AccelOps g_q1_accel_soft_ops = {
+    .name               = "soft",
+    .wrap_driver        = soft_wrap_driver,
+    .device_close       = soft_device_close,
+    .device_get_caps    = soft_device_get_caps,
+    .device_get_perf    = soft_device_get_perf,
+    .device_reset_perf  = soft_device_reset_perf,
+    .weight_create      = soft_weight_create,
+    .weight_destroy     = soft_weight_destroy,
+    .weight_shape       = soft_weight_shape,
+    .buffer_alloc       = soft_buffer_alloc,
+    .buffer_free        = soft_buffer_free,
+    .buffer_ptr         = soft_buffer_ptr,
+    .buffer_size        = soft_buffer_size,
+    .buffer_sync        = soft_buffer_sync,
+    .cmd_create         = soft_cmd_create,
+    .cmd_destroy        = soft_cmd_destroy,
+    .cmd_reset          = soft_cmd_reset,
+    .cmd_matmul         = soft_cmd_matmul,
+    .cmd_compile        = soft_cmd_compile,
+    .cmd_run            = soft_cmd_run,
+    .matmul             = soft_matmul,
+    .device_get_driver  = soft_device_get_driver,
+    .buffer_get_drv_mem = soft_buffer_get_drv_mem,
+    .cmd_get_insn_mem   = soft_cmd_get_insn_mem
+};

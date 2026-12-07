@@ -15,7 +15,7 @@
  *    同时完整保留底层 Token/Logits 步进接口与软硬件细分性能剖析（Q1_Qwen3Stats）。
  */
 
-#include "../accel/q1-accel.h"
+#include "../../../accel/q1-accel.h"
 #include <stddef.h>
 #include <stdint.h>
 

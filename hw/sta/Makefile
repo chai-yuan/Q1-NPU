@@ -19,8 +19,25 @@ SHELL := /bin/bash
 
 PDK        ?= $(abspath ../icsprout55-pdk)
 HW         ?= v2
-RTL_DIR    ?= ../$(HW)/rtl
-TOP        ?= bnn_core_top
+HW_DIR     ?= ../$(HW)
+HW_STA_MK  ?= $(HW_DIR)/sta.mk
+RTL_DIR    ?= $(HW_DIR)/rtl
+
+# Load per-version target manifest (defines TOP, PKG_SV, SRAM_MACROS, etc.)
+ifneq ($(wildcard $(HW_STA_MK)),)
+include $(HW_STA_MK)
+else ifeq ($(strip $(TOP)),)
+ifeq ($(filter clean distclean help,$(MAKECMDGOALS)),)
+$(error Missing STA target config: $(HW_STA_MK) (create it or pass TOP=...))
+endif
+endif
+
+CLK_PORT   ?= clock
+PKG_SV     ?=
+SRAM_MACROS ?=
+SV2V_DEFS_EXTRA ?=
+STA_TCL    ?= sta.tcl
+
 FAMILY     ?= H7CR
 SRAM_MODE  ?= real
 MAP_CORNER ?= ss_rcworst_1p08_125
@@ -29,20 +46,28 @@ CORNERS    ?= typ_tt_1p2_25 ss_cworst_1p08_m40 ss_rcworst_1p08_125
 else
 CORNERS    ?= typ_tt_1p2_25 ss_cworst_1p08_m40 ss_rcworst_1p08_125 ss_rcworst_1p2_m40
 endif
-CLK_PORT   ?= clock
 CLK_PERIOD ?= 100.0
 CLK_UNC    ?= 0.1
 TOP_N      ?= 10
 IO_DELAY   ?=
 OUT_LOAD   ?=
-RUN        ?= $(shell date +%Y%m%d-%H%M%S)
+RUN        ?= $(HW)-$(shell date +%Y%m%d-%H%M%S)
 
 YOSYS  ?= yosys
+YOSYS_SYNTH_FLAGS ?= -noshare -noabc
+YOSYS_ABC_FLAGS   ?=
+MEM_LIMIT_GB      ?= 8
 SV2V   ?= sv2v
 STA    ?= sta
 PYTHON ?= python3
 
-BUILD      := build
+ifneq ($(strip $(MEM_LIMIT_GB)),)
+ifneq ($(MEM_LIMIT_GB),0)
+ULIMIT_CMD := ulimit -v $$(( $(MEM_LIMIT_GB) * 1048576 ));
+endif
+endif
+
+BUILD      := build/$(HW)
 REPORT_DIR := reports/$(RUN)
 
 STD_ROOT   := $(PDK)/IP/STD_cell/ics55_LLSC_H7C_V1p10C100
@@ -54,7 +79,6 @@ BUF_CELL   := BUFX2H7$(FAM_SUFFIX)
 
 # Real ICS55 SRAM macros (used when SRAM_MODE=real)
 SRAM_ROOT  := $(PDK)/IP/SRAM
-SRAM_MACROS ?= ics55_ecos_sram_128x144_m4_ww ics55_ecos_sram_1024x128_m4
 
 # Map standard-cell corner names to SRAM Liberty corner suffixes:
 #   typ_tt_1p2_25       -> tt1p2v25cctyp
@@ -65,13 +89,13 @@ sram_corner_for = $(if $(filter typ_tt_1p2_25,$(1)),tt1p2v25cctyp,$(if $(filter 
 sram_libs_for   = $(foreach m,$(SRAM_MACROS),$(SRAM_ROOT)/$(m)/lib/$(m)_$(call sram_corner_for,$(1)).lib)
 
 ifeq ($(SRAM_MODE),real)
-SV2V_DEFS      ?= -D SYNTHESIS -D TARGET_ASIC
+SV2V_DEFS      ?= -D SYNTHESIS -D TARGET_ASIC $(SV2V_DEFS_EXTRA)
 SRAM_STUBS     := $(foreach m,$(SRAM_MACROS),$(SRAM_ROOT)/$(m)/verilog/$(m)_stub.v)
 SRAM_MAP_LIBS  := $(call sram_libs_for,$(MAP_CORNER))
 YOSYS_READ_LIB := $(foreach s,$(SRAM_STUBS),read_verilog -lib $(s);)
 YOSYS_STAT_LIB := $(foreach l,$(SRAM_MAP_LIBS),-liberty $(l))
 else ifeq ($(SRAM_MODE),stub)
-SV2V_DEFS      ?= -D SYNTHESIS -D TARGET_ASIC_STUB
+SV2V_DEFS      ?= -D SYNTHESIS -D TARGET_ASIC_STUB $(SV2V_DEFS_EXTRA)
 SRAM_STUBS     :=
 SRAM_MAP_LIBS  :=
 YOSYS_READ_LIB :=
@@ -80,13 +104,16 @@ else
 $(error Unsupported SRAM_MODE '$(SRAM_MODE)'; use 'real' or 'stub')
 endif
 
-CORE_SV    := $(sort $(wildcard $(RTL_DIR)/*.sv))
-CONV_V     := $(BUILD)/$(TOP)_conv.v
-RAW_NET    := $(BUILD)/$(TOP)_raw.v
-NETLIST    := $(BUILD)/$(TOP)_sta.v
-SYNTH_LOG  := $(BUILD)/synth.log
-ABC_CONSTR := $(BUILD)/abc.constr
-CONFIG     := $(BUILD)/config.mk
+PKG_SV_PATHS := $(foreach f,$(PKG_SV),$(RTL_DIR)/$(f))
+ALL_SV       := $(sort $(wildcard $(RTL_DIR)/*.sv))
+CORE_SV      := $(PKG_SV_PATHS) $(filter-out $(PKG_SV_PATHS),$(ALL_SV))
+CONV_V       := $(BUILD)/$(TOP)_conv.v
+RAW_NET      := $(BUILD)/$(TOP)_raw.v
+NETLIST      := $(BUILD)/$(TOP)_sta.v
+SYNTH_LOG    := $(BUILD)/synth.log
+ABC_CONSTR   := $(BUILD)/abc.constr
+ABC_SCRIPT   := $(BUILD)/abc.script
+CONFIG       := $(BUILD)/config.mk
 
 .PHONY: all report synth sta summarize tools-check clean distclean help print-config force
 
@@ -101,6 +128,18 @@ $(BUILD):
 
 $(ABC_CONSTR): Makefile | $(BUILD)
 	@printf 'set_driving_cell %s\nset_load 0.01\n' '$(BUF_CELL)' > $@
+
+# Bounded resyn2 + NF mapping + time-bounded sizing: avoids exponential SAT/sizing
+# hangs (&fraig -x / dc2 / &dch -f / unbounded upsize) on wide FP multiplier cones.
+$(ABC_SCRIPT): Makefile | $(BUILD)
+	@printf '%s\n' \
+		'strash' \
+		'balance; rewrite; refactor; balance; rewrite; rewrite -z; balance; refactor -z; rewrite -z; balance' \
+		'&get -n; &nf; &put' \
+		'buffer' \
+		'upsize -I 50 -T 3' \
+		'dnsize -I 5 -T 3' \
+		'stime -p' > $@
 
 $(CONFIG): force | $(BUILD)
 	@printf '%s\n' \
@@ -131,17 +170,19 @@ tools-check:
 
 synth: $(NETLIST)
 
-$(NETLIST): $(CORE_SV) $(SRAM_STUBS) Makefile $(CONFIG) $(ABC_CONSTR) | tools-check $(BUILD)
+$(NETLIST): $(CORE_SV) $(SRAM_STUBS) Makefile $(wildcard $(HW_STA_MK)) $(CONFIG) $(ABC_CONSTR) $(ABC_SCRIPT) | tools-check $(BUILD)
 	@mkdir -p $(BUILD)
-	$(SV2V) $(SV2V_DEFS) $(CORE_SV) > $(CONV_V).tmp
+	$(ULIMIT_CMD) $(SV2V) $(SV2V_DEFS) $(CORE_SV) > $(CONV_V).tmp
 	@mv $(CONV_V).tmp $(CONV_V)
-	@set -o pipefail; $(YOSYS) -p "\
+	@set -o pipefail; $(ULIMIT_CMD) $(YOSYS) -p "\
 		$(YOSYS_READ_LIB) \
 		read_verilog -sv $(CONV_V); \
 		hierarchy -check -top $(TOP); \
-		synth -top $(TOP) -flatten; \
+		synth -top $(TOP) $(YOSYS_SYNTH_FLAGS); \
 		dfflibmap -liberty $(MAP_LIB); \
-		abc -liberty $(MAP_LIB) $(YOSYS_STAT_LIB) -constr $(ABC_CONSTR); \
+		abc -liberty $(MAP_LIB) -constr $(ABC_CONSTR) -script $(ABC_SCRIPT) $(YOSYS_ABC_FLAGS); \
+		read_liberty -lib $(MAP_LIB); \
+		flatten; \
 		opt_clean; \
 		stat -liberty $(MAP_LIB) $(YOSYS_STAT_LIB); \
 		rename -unescape; \
@@ -152,7 +193,7 @@ $(NETLIST): $(CORE_SV) $(SRAM_STUBS) Makefile $(CONFIG) $(ABC_CONSTR) | tools-ch
 
 sta: $(NETLIST)
 	@mkdir -p $(REPORT_DIR)
-	@set -e; for c in $(CORNERS); do \
+	@set -e; $(ULIMIT_CMD) for c in $(CORNERS); do \
 		lib="$(STD_DIR)/liberty/$(LIB_PREFIX)_$${c}_nldm.lib"; \
 		test -f "$$lib" || { echo "ERROR: missing liberty file: $$lib" >&2; exit 1; }; \
 		extra_libs=""; \
@@ -175,7 +216,7 @@ sta: $(NETLIST)
 		IO_DELAY="$(IO_DELAY)" OUT_LOAD="$(OUT_LOAD)" \
 		JSON_OUT="$(REPORT_DIR)/sta_$${c}.json" \
 		RPT_OUT="$(REPORT_DIR)/sta_$${c}.rpt" \
-		$(STA) -no_init -no_splash -exit sta.tcl \
+		$(STA) -no_init -no_splash -exit $(STA_TCL) \
 			> "$(REPORT_DIR)/sta_$${c}.log" 2>&1; \
 	done
 	@echo "raw STA reports: $(REPORT_DIR)"
@@ -188,6 +229,7 @@ summarize:
 	}
 	$(PYTHON) summarize.py \
 		--run-dir '$(REPORT_DIR)' \
+		--hw '$(HW)' \
 		--top '$(TOP)' \
 		--family '$(FAMILY)' \
 		--sram-mode '$(SRAM_MODE)' \
@@ -209,7 +251,7 @@ report: sta summarize
 	@echo "report: $(REPORT_DIR)/report.md"
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build
 
 distclean: clean
 	rm -rf reports
@@ -218,8 +260,11 @@ print-config:
 	@printf '%s\n' \
 		'PDK=$(PDK)' \
 		'HW=$(HW)' \
+		'HW_STA_MK=$(HW_STA_MK)' \
 		'RTL_DIR=$(RTL_DIR)' \
+		'BUILD=$(BUILD)' \
 		'TOP=$(TOP)' \
+		'PKG_SV=$(PKG_SV)' \
 		'FAMILY=$(FAMILY)' \
 		'SRAM_MODE=$(SRAM_MODE)' \
 		'SRAM_MACROS=$(SRAM_MACROS)' \
@@ -229,6 +274,7 @@ print-config:
 		'CLK_PERIOD=$(CLK_PERIOD)' \
 		'CLK_UNC=$(CLK_UNC)' \
 		'TOP_N=$(TOP_N)' \
+		'MEM_LIMIT_GB=$(MEM_LIMIT_GB)' \
 		'MAP_LIB=$(MAP_LIB)' \
 		'RUN=$(RUN)'
 

@@ -161,6 +161,9 @@ module q1_input_quantizer #(
 
     logic [15:0]         bf16_buf [0:127];
     logic [127:0]        slice_buf [0:7];
+    logic [255:0]        quant_input_q;
+    logic [2:0]          quant_slice_q;
+    logic                quant_valid_q, quant_feed_done_q;
 
     logic [14:0]         max_bf16_q;
     logic [15:0]         recip_q;
@@ -210,6 +213,8 @@ module q1_input_quantizer #(
             recip_q      <= 16'd0;
             scale_q      <= 32'd0;
             dequant_q    <= 1'b0;
+            quant_valid_q <= 1'b0;
+            quant_feed_done_q <= 1'b0;
         end else begin
             blk_done_q <= 1'b0;
 
@@ -275,24 +280,32 @@ module q1_input_quantizer #(
                     scale_q     <= calc_bf16_div127(max_bf16_q);
                     recip_q     <= recip127_lut(max_bf16_q[6:0]);
                     slice_cnt_q <= 3'd0;
+                    quant_valid_q <= 1'b0;
+                    quant_feed_done_q <= 1'b0;
                     state       <= Q_QUANT;
                 end
 
                 Q_QUANT: begin
-                    // 每拍量化 16 个 BF16（拼成一个 128-bit 切片），8 拍完成整块
-                    for (int i = 0; i < 16; i++) begin
-                        slice_buf[slice_cnt_q][i*8 +: 8] <= quant_bf16_elem(
-                            bf16_buf[{slice_cnt_q, i[3:0]}],
-                            max_bf16_q[14:7],
-                            max_bf16_q[6:0],
-                            recip_q
-                        );
+                    // Register the BF16 read mux, then quantize one 16-element slice per cycle.
+                    quant_valid_q <= !quant_feed_done_q;
+                    if (!quant_feed_done_q) begin
+                        for (int i = 0; i < 16; i++) begin
+                            quant_input_q[i*16 +: 16] <= bf16_buf[{slice_cnt_q, i[3:0]}];
+                        end
+                        quant_slice_q <= slice_cnt_q;
+                        if (slice_cnt_q == 3'd7) quant_feed_done_q <= 1'b1;
+                        else slice_cnt_q <= slice_cnt_q + 3'd1;
                     end
-                    if (slice_cnt_q == 3'd7) begin
-                        slice_cnt_q <= 3'd0;
-                        state       <= Q_EMIT;
-                    end else begin
-                        slice_cnt_q <= slice_cnt_q + 3'd1;
+                    if (quant_valid_q) begin
+                        for (int i = 0; i < 16; i++) begin
+                            slice_buf[quant_slice_q][i*8 +: 8] <= quant_bf16_elem(
+                                quant_input_q[i*16 +: 16], max_bf16_q[14:7], max_bf16_q[6:0], recip_q
+                            );
+                        end
+                        if (quant_slice_q == 3'd7) begin
+                            slice_cnt_q <= 3'd0;
+                            state       <= Q_EMIT;
+                        end
                     end
                 end
 

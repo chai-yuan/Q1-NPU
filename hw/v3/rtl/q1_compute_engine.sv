@@ -17,8 +17,8 @@ q1_compute_engine (Q1-NPU v3 分块矩阵乘累加执行引擎)
     旧部分和（首轮且 accum_en == 0 时跳过累加直接覆盖），奇拍 4 宏同写新 uFP32 部分和；
     每次向微阵列发射握手时将 {acc_addr, row_mask, do_accum} 压入内部保序小 FIFO，
     随微阵列结果按序弹出确定写回位置与掩码（acc_bank 在整条 GEMM 期间单独锁存）
-  - 跨 K 轮全流水与末尾排空：因微阵列、meta/res FIFO 与单线程 Acc RMW 严格保序，
-    跨 K 轮无需中途排空；仅在整条 GEMM 最后一笔发射完后等待 Acc 写回全部落盘再退休
+  - 跨 K 轮保序与末尾排空：不同地址可同时进入 Acc 流水线，同一地址须等前一次写回。
+    GEMM 最后一笔发射后等待全部 Acc 写回落盘再退休
 - SRAM 固定下一拍返回。按读请求对齐返回有效位及对应元数据，并在发射计算前为结果和
   Acc 写回预留空间。阵列结果口没有 ready。
 - 对外输出 comp_busy、insn_retire 脉冲，以及 perf_comp_active 与 perf_comp_stall
@@ -92,6 +92,7 @@ module q1_compute_engine #(
     localparam int unsigned RES_FIFO_W = META_W + RES_DATAW;     // 525
     localparam int unsigned WGT_GRP_W  = N_VEC * WEIGHT_WIDTH;   // 576
     localparam int unsigned FIFO_D     = 16;
+    localparam int unsigned RES_FIFO_D = 8;
 
     typedef enum logic [1:0] {
         C_IDLE   = 2'd0,
@@ -138,6 +139,12 @@ module q1_compute_engine #(
     logic [1:0]                   act_rsp_row_q;
     logic [2:0]                   act_rsp_slice_q;
     logic                         act_rsp_scale_q;
+    logic                         act_capture_valid_q;
+    logic [1:0]                   act_capture_row_q;
+    logic [2:0]                   act_capture_slice_q;
+    logic                         act_capture_scale_q;
+    logic [127:0]                 act_capture_data_q;
+    logic [32:0]                  act_capture_scale_data_q;
     logic                         shadow_ready_q;
     logic [M_VEC-1:0]             shadow_row_mask_q;
     logic [(M_VEC*K_GROUP*8)-1:0] shadow_row_data_q;
@@ -205,7 +212,7 @@ module q1_compute_engine #(
 
     // 发射前确保结果 FIFO 预留空间足够容纳所有在途计算
     wire [5:0] total_outstanding = {1'b0, meta_count} + {1'b0, res_count};
-    wire       can_reserve_issue = (total_outstanding < 6'(FIFO_D - 2)) && meta_in_ready;
+    wire       can_reserve_issue = (total_outstanding < 6'(RES_FIFO_D - 2)) && meta_in_ready;
     wire       arr_wgt_valid     = (state == C_RUN) && act_active_valid_q &&
                                    wgt_fifo_out_valid && !abort && can_reserve_issue;
     wire       arr_issue_fire    = arr_wgt_valid && arr_wgt_ready;
@@ -271,7 +278,8 @@ module q1_compute_engine #(
 
     q1_sync_fifo #(
         .DATA_WIDTH (RES_FIFO_W),
-        .DEPTH      (FIFO_D)
+        .DEPTH      (RES_FIFO_D),
+        .COUNT_WIDTH(5)
     ) u_res_fifo (
         .clock     (clock),
         .reset     (reset || abort),
@@ -293,68 +301,61 @@ module q1_compute_engine #(
     assign perf_comp_active = arr_active_pulse && !abort;
 
     // ------------------------------------------------------------------------
-    // Acc Bank 单端口读改写状态机（直接覆盖 1 拍，累加 2 拍：偶拍读 -> 奇拍加写）
+    // Acc Bank 交替分配读写时隙，多笔累加可以同时通过浮点流水线。
     // ------------------------------------------------------------------------
-    typedef enum logic {
-        ACC_IDLE = 1'b0,
-        ACC_WR   = 1'b1
-    } acc_state_e;
+    // Request, SRAM response capture, then five registered adder stages.
+    // A read slot reaches writeback seven clocks later, in a write slot.
+    localparam int ACC_STAGES = 7;
+    logic                   acc_write_slot_q;
+    logic                   acc_head_valid_q;
+    logic [RES_FIFO_W-1:0]  acc_head_q;
+    logic [ACC_STAGES-1:0]  acc_valid_q;
+    logic [META_W-1:0]      acc_meta_q [0:ACC_STAGES-1];
+    logic [RES_DATAW-1:0]   acc_new_q, acc_operand_q, acc_old_q;
 
-    acc_state_e               acc_state;
-    logic [META_W-1:0]        acc_pend_meta_q;
-    logic [RES_DATAW-1:0]     acc_pend_new_q;
+    wire [ACC_ADDR_W-1:0] head_addr = acc_head_q[RES_DATAW+M_VEC+1 +: ACC_ADDR_W];
+    wire [M_VEC-1:0]      head_mask = acc_head_q[RES_DATAW+1 +: M_VEC];
+    wire                 head_accum = acc_head_q[RES_DATAW];
+    wire [META_W-1:0]     write_meta = acc_meta_q[ACC_STAGES-1];
+    wire [ACC_ADDR_W-1:0] write_addr = write_meta[M_VEC+1 +: ACC_ADDR_W];
+    wire [M_VEC-1:0]      write_mask = write_meta[1 +: M_VEC];
 
-    wire [META_W-1:0]         res_head_meta  = res_out_data[RES_DATAW +: META_W];
-    wire [RES_DATAW-1:0]      res_head_data  = res_out_data[RES_DATAW-1:0];
-    wire [ACC_ADDR_W-1:0]     res_head_addr  = res_head_meta[M_VEC+1 +: ACC_ADDR_W];
-    wire [M_VEC-1:0]          res_head_rmask = res_head_meta[1 +: M_VEC];
-    wire                      res_head_accum = res_head_meta[0];
-
-    wire [ACC_ADDR_W-1:0]     pend_addr      = acc_pend_meta_q[M_VEC+1 +: ACC_ADDR_W];
-    wire [M_VEC-1:0]          pend_rmask     = acc_pend_meta_q[1 +: M_VEC];
-
-    wire acc_direct_wr = (acc_state == ACC_IDLE) && res_out_valid && !res_head_accum && !abort;
-    wire acc_start_rd  = (acc_state == ACC_IDLE) && res_out_valid &&  res_head_accum && !abort;
-    wire acc_do_rmw_wr = (acc_state == ACC_WR)   && !abort;
-    wire acc_pop_res   = acc_direct_wr || acc_start_rd;
-
-    logic [RES_DATAW-1:0] acc_sum_c;
-    always_comb begin
-        for (int i = 0; i < M_VEC * N_VEC; i++) begin
-            acc_sum_c[i*32 +: 32] = ufp32_add(acc_rdata[i*32 +: 32], acc_pend_new_q[i*32 +: 32]);
-        end
+    wire [ACC_STAGES-1:0] acc_conflict;
+    for (genvar s = 0; s < ACC_STAGES; s++) begin : g_acc_hazard
+        assign acc_conflict[s] = acc_valid_q[s] && (acc_meta_q[s][M_VEC+1 +: ACC_ADDR_W] == head_addr);
     end
 
-    assign acc_bank  = acc_bank_q;
-    assign acc_en    = acc_do_rmw_wr ? pend_rmask
-                     : (acc_direct_wr || acc_start_rd) ? res_head_rmask
-                     : {M_VEC{1'b0}};
-    assign acc_we    = acc_do_rmw_wr ? pend_rmask
-                     : acc_direct_wr ? res_head_rmask
-                     : {M_VEC{1'b0}};
-    assign acc_addr  = acc_do_rmw_wr ? pend_addr : res_head_addr;
-    assign acc_wdata = acc_do_rmw_wr ? acc_sum_c : res_head_data;
+    wire acc_issue = !acc_write_slot_q && acc_head_valid_q && !(|acc_conflict) && !abort && !reset;
+    wire acc_read  = acc_issue && head_accum;
+    wire acc_write = acc_valid_q[ACC_STAGES-1] && !abort && !reset;
+    wire acc_pop_res = res_out_valid && (!acc_head_valid_q || acc_issue) && !abort;
+
+    q1_ufp32_add_pipe #(.LANES(M_VEC * N_VEC)) u_acc_add (
+        .clock(clock), .advance(1'b1), .bypass(!acc_meta_q[1][0]),
+        .a(acc_operand_q), .b(acc_old_q), .result(acc_wdata)
+    );
+
+    assign acc_bank = acc_bank_q;
+    assign acc_en   = acc_write ? write_mask : acc_read ? head_mask : '0;
+    assign acc_we   = acc_write ? write_mask : '0;
+    assign acc_addr = acc_write ? write_addr : head_addr;
 
     always_ff @(posedge clock) begin
         if (reset || abort) begin
-            acc_state       <= ACC_IDLE;
-            acc_pend_meta_q <= '0;
-            acc_pend_new_q  <= '0;
+            acc_write_slot_q <= 1'b0;
+            acc_head_valid_q <= 1'b0;
+            acc_valid_q      <= '0;
         end else begin
-            case (acc_state)
-                ACC_IDLE: begin
-                    if (acc_start_rd) begin
-                        acc_pend_meta_q <= res_head_meta;
-                        acc_pend_new_q  <= res_head_data;
-                        acc_state       <= ACC_WR;
-                    end
-                end
-                ACC_WR: begin
-                    acc_state <= ACC_IDLE;
-                end
-                default: acc_state <= ACC_IDLE;
-            endcase
+            acc_write_slot_q <= !acc_write_slot_q;
+            acc_valid_q <= {acc_valid_q[ACC_STAGES-2:0], acc_issue};
+            if (acc_pop_res || acc_issue) acc_head_valid_q <= acc_pop_res;
         end
+        if (acc_pop_res) acc_head_q <= res_out_data;
+        acc_meta_q[0] <= acc_head_q[RES_DATAW +: META_W];
+        for (int s = 1; s < ACC_STAGES; s++) acc_meta_q[s] <= acc_meta_q[s-1];
+        acc_new_q     <= acc_head_q[RES_DATAW-1:0];
+        acc_operand_q <= acc_new_q;
+        acc_old_q     <= acc_rdata;
     end
 
     // ------------------------------------------------------------------------
@@ -396,7 +397,7 @@ module q1_compute_engine #(
                           !is_last_issue && shadow_ready_q;
     wire do_shadow_swap = swap_from_idle || swap_on_issue;
 
-    wire k_round_drained = !arr_busy && meta_empty && res_empty && (acc_state == ACC_IDLE);
+    wire k_round_drained = !arr_busy && meta_empty && res_empty && !acc_head_valid_q && !(|acc_valid_q);
 
     // ------------------------------------------------------------------------
     // 主控制状态机（Act 影子预取 + Wgt 双拍预取 + 阵列 II=2 并发发射）
@@ -435,6 +436,7 @@ module q1_compute_engine #(
             act_rsp_row_q        <= 2'd0;
             act_rsp_slice_q      <= 3'd0;
             act_rsp_scale_q      <= 1'b0;
+            act_capture_valid_q  <= 1'b0;
             shadow_ready_q       <= 1'b0;
             shadow_row_mask_q    <= '0;
             shadow_row_data_q    <= '0;
@@ -454,20 +456,27 @@ module q1_compute_engine #(
             act_pf_busy_q      <= 1'b0;
             shadow_ready_q     <= 1'b0;
             act_rsp_valid_q    <= 1'b0;
+            act_capture_valid_q <= 1'b0;
             wgt_pf_active_q    <= 1'b0;
             wgt_pf_phase_hi_q  <= 1'b0;
             wgt_rsp_is_lo_q    <= 1'b0;
             wgt_rsp_is_hi_q    <= 1'b0;
         end else begin
-            // 1 拍延迟 Act SRAM 返回写入影子行缓冲
-            if (act_rsp_valid_q) begin
-                shadow_row_data_q[(act_rsp_row_q * K_GROUP * 8 + act_rsp_slice_q * 128) +: 128]
-                    <= act_data_rdata;
-                if (act_rsp_scale_q) begin
-                    shadow_row_scale_q[act_rsp_row_q * 32 +: 32] <= act_scale_rdata;
-                    shadow_row_dequant_q[act_rsp_row_q]          <= act_dequant_rdata;
+            // Capture the SRAM return before driving the wide shadow-row write mux.
+            if (act_capture_valid_q) begin
+                shadow_row_data_q[(act_capture_row_q * K_GROUP * 8 + act_capture_slice_q * 128) +: 128]
+                    <= act_capture_data_q;
+                if (act_capture_scale_q) begin
+                    shadow_row_scale_q[act_capture_row_q * 32 +: 32] <= act_capture_scale_data_q[31:0];
+                    shadow_row_dequant_q[act_capture_row_q]          <= act_capture_scale_data_q[32];
                 end
             end
+            act_capture_valid_q      <= act_rsp_valid_q;
+            act_capture_row_q        <= act_rsp_row_q;
+            act_capture_slice_q      <= act_rsp_slice_q;
+            act_capture_scale_q      <= act_rsp_scale_q;
+            act_capture_data_q       <= act_data_rdata;
+            act_capture_scale_data_q <= {act_dequant_rdata, act_scale_rdata};
             act_rsp_valid_q <= act_data_ren;
             act_rsp_row_q   <= act_ld_row_q;
             act_rsp_slice_q <= act_ld_slice_q;
@@ -561,13 +570,11 @@ module q1_compute_engine #(
                                     act_ld_slice_q <= act_ld_slice_q + 3'd1;
                                 end
                             end else begin
-                                // 尾部空行：前一有效行末切片恰在本拍落盘，立即就绪
+                                // 尾部空行：停止发读请求，等待最后的返回字落盘
                                 act_ld_req_done_q <= 1'b1;
-                                act_pf_busy_q     <= 1'b0;
-                                shadow_ready_q    <= 1'b1;
                             end
-                        end else begin
-                            // 4 行满组末切片恰在本拍落盘，立即就绪
+                        end else if (!act_rsp_valid_q) begin
+                            // 本拍写完已经捕获的最后一个返回字
                             act_pf_busy_q  <= 1'b0;
                             shadow_ready_q <= 1'b1;
                         end

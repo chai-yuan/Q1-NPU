@@ -86,11 +86,15 @@ module q1_fetch_unit #(
     logic [63:0]             insn_lo_q;
     logic [63:0]             insn_hi_q;
     logic                    decode_err_q;
+    logic                    insn_legal_q;
+    logic [7:0]              act_steps_q, act_stride_q;
+    logic [9:0]              act_space_q;
 
     // 静态合法性检查函数
     function automatic logic check_insn_legal(
         input logic [127:0] insn,
-        input logic         is_last
+        input logic         is_last,
+        input logic         act_range_ok
     );
         logic [3:0]  op;
         logic [2:0]  dst_target;
@@ -112,7 +116,6 @@ module q1_fetch_unit #(
         logic [1:0]  fuse_mode;
         logic        out_fmt;
         logic [1:0]  target_q;
-        int unsigned max_act_idx;
 
         op = insn[3:0];
 
@@ -155,11 +158,7 @@ module q1_fetch_unit #(
                         if (cnt_outer < 8'd1 || cnt_outer > 8'd32) return 1'b0;
                         if (cnt_inner < 16'd1 || cnt_inner > 16'd128) return 1'b0;
                         if (act_stride > 8'd127) return 1'b0;
-                        max_act_idx = int'(sram_slot)
-                                    + (int'(cnt_inner) - 1) * int'(act_stride)
-                                    + (int'(cnt_outer) - 1);
-                        if (max_act_idx > 127) return 1'b0;
-                        return 1'b1;
+                        return act_range_ok;
                     end
                     Q1_DST_AUX_MAT: begin
                         if (src_fmt != 2'd0 || sram_slot != 8'd0 || act_stride != 8'd0) return 1'b0;
@@ -196,11 +195,7 @@ module q1_fetch_unit #(
                 if (cols_n_g < 8'd1 || cols_n_g > 8'd128) return 1'b0;
                 if (act_base > 8'd127 || gemm_stride > 8'd127) return 1'b0;
                 if (({3'd0, wgt_base} + {1'b0, k_groups}) > 5'd4) return 1'b0;
-                max_act_idx = int'(act_base)
-                            + (int'(k_groups) - 1) * int'(gemm_stride)
-                            + (int'(rows_m) - 1);
-                if (max_act_idx > 127) return 1'b0;
-                return 1'b1;
+                return act_range_ok;
             end
 
             Q1_OP_STORE: begin
@@ -236,14 +231,21 @@ module q1_fetch_unit #(
     wire [3:0]   cur_op        = insn_lo_q[3:0];
     wire [1:0]   cur_sync_q    = insn_lo_q[9:8];
     wire         cur_is_last   = (rem_insns_q == 32'd1);
-    wire         cur_legal     = check_insn_legal(cur_insn, cur_is_last);
+    // The Act address bounds use only the low beat. Prepare the operands
+    // during that beat and latch the final decode when the high beat arrives.
+    wire         low_is_gemm  = rd_data[3:0] == Q1_OP_GEMM;
+    wire [7:0]   low_act_base = low_is_gemm ? rd_data[39:32] : rd_data[23:16];
+    wire [7:0]   low_act_rows = low_is_gemm ? rd_data[23:16] : rd_data[31:24];
+    wire [7:0]   low_act_k    = low_is_gemm ? {4'd0, rd_data[15:12]} : rd_data[39:32];
+    wire [15:0]  act_span     = act_steps_q * act_stride_q;
+    wire         act_range_ok = !act_space_q[9] && (act_span <= {6'd0, act_space_q});
 
     wire dst_is_load  = (cur_op == Q1_OP_LOAD) || ((cur_op == Q1_OP_SYNC) && (cur_sync_q == Q1_QUEUE_LOAD));
     wire dst_is_comp  = (cur_op == Q1_OP_GEMM) || ((cur_op == Q1_OP_SYNC) && (cur_sync_q == Q1_QUEUE_COMPUTE));
     wire dst_is_store = (cur_op == Q1_OP_STORE) || (cur_op == Q1_OP_FINISH) ||
                         ((cur_op == Q1_OP_SYNC) && (cur_sync_q == Q1_QUEUE_STORE));
 
-    wire disp_valid = (state == F_DISPATCH) && !abort && !decode_err_q && cur_legal;
+    wire disp_valid = (state == F_DISPATCH) && !abort && !decode_err_q && insn_legal_q;
     wire disp_ready = (dst_is_load  && load_fifo_ready) ||
                       (dst_is_comp  && comp_fifo_ready) ||
                       (dst_is_store && store_fifo_ready);
@@ -308,6 +310,9 @@ module q1_fetch_unit #(
                 F_RECV_LO: begin
                     if (rd_data_valid && rd_data_ready) begin
                         insn_lo_q <= rd_data;
+                        act_steps_q  <= low_act_k - 8'd1;
+                        act_stride_q <= low_is_gemm ? rd_data[47:40] : rd_data[55:48];
+                        act_space_q  <= 10'd128 - {2'd0, low_act_base} - {2'd0, low_act_rows};
                         state     <= F_RECV_HI;
                     end
                 end
@@ -315,12 +320,13 @@ module q1_fetch_unit #(
                 F_RECV_HI: begin
                     if (rd_data_valid && rd_data_ready) begin
                         insn_hi_q <= rd_data;
+                        insn_legal_q <= check_insn_legal({rd_data, insn_lo_q}, cur_is_last, act_range_ok);
                         state     <= F_DISPATCH;
                     end
                 end
 
                 F_DISPATCH: begin
-                    if (!cur_legal) begin
+                    if (!insn_legal_q) begin
                         decode_err_q <= 1'b1;
                         state        <= F_IDLE;
                     end else if (disp_ready) begin

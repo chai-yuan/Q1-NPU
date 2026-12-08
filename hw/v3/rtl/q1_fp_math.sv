@@ -57,163 +57,262 @@ package q1_fp_math;
     endfunction
 
     function automatic logic [15:0] ufp32_to_bf16(input logic [31:0] val);
-        logic [31:0] rounded;
+        logic [14:0] rounded;
+        logic        round_up;
         if (val[30:23] == 8'h00) begin
             return 16'h0000;
         end else if (val[30:23] == 8'hFF) begin
             return {val[31], BF16_MAX_MAG};
         end else begin
-            rounded = {1'b0, val[30:0]} + 32'h0000_7FFF + {31'd0, val[16]};
-            if (rounded[30:23] == 8'hFF) begin
+            round_up = val[15] && ((|val[14:0]) || val[16]);
+            rounded  = val[30:16] + {14'd0, round_up};
+            if (rounded[14:7] == 8'hFF) begin
                 return {val[31], BF16_MAX_MAG};
             end else begin
-                return {val[31], rounded[30:16]};
+                return {val[31], rounded};
             end
         end
     endfunction
 
-    function automatic logic [31:0] ufp32_mul(
+    typedef struct packed {
+        logic [35:0] hi;
+        logic [35:0] lo;
+        logic signed [9:0] exponent;
+        logic sign;
+        logic is_zero;
+    } ufp32_mul_parts_t;
+
+    typedef struct packed {
+        logic [24:0] significand;
+        logic signed [9:0] exponent;
+        logic sign;
+        logic is_zero;
+    } ufp32_mul_product_t;
+
+    function automatic ufp32_mul_parts_t ufp32_mul_parts(
         input logic [31:0] a,
         input logic [31:0] b
     );
-        logic              sign_res;
-        logic [47:0]       prod;
+        ufp32_mul_parts_t parts;
+        logic [23:0] a_sig;
+        a_sig          = {1'b1, a[22:0]};
+        parts.hi       = a_sig * {1'b1, b[22:12]};
+        parts.lo       = a_sig * b[11:0];
+        parts.exponent = $signed({2'b00, a[30:23]}) + $signed({2'b00, b[30:23]}) - 10'sd127;
+        parts.sign     = a[31] ^ b[31];
+        parts.is_zero  = (a[30:23] == 8'd0) || (b[30:23] == 8'd0);
+        return parts;
+    endfunction
+
+    function automatic ufp32_mul_product_t ufp32_mul_combine(input ufp32_mul_parts_t parts);
+        ufp32_mul_product_t product;
+        logic [35:0] upper_product;
+        upper_product       = parts.hi + {12'd0, parts.lo[35:12]};
+        product.significand = upper_product[35:11];
+        product.exponent    = parts.exponent;
+        product.sign        = parts.sign;
+        product.is_zero     = parts.is_zero;
+        return product;
+    endfunction
+
+    function automatic logic [31:0] ufp32_mul_finish(input ufp32_mul_product_t product);
         logic signed [9:0] exp_sum;
-        logic [22:0]       mant_res;
-        if (a[30:23] == 8'h00 || b[30:23] == 8'h00) begin
-            return UFP32_ZERO;
-        end
-        sign_res = a[31] ^ b[31];
-        prod     = {24'd0, 1'b1, a[22:0]} * {24'd0, 1'b1, b[22:0]};
-        exp_sum  = $signed({2'b00, a[30:23]}) + $signed({2'b00, b[30:23]})
-                   - 10'sd127 + $signed({9'd0, prod[47]});
-        if (exp_sum <= 10'sd0) begin
+        logic [22:0] mant_res;
+        exp_sum = $signed(product.exponent) + $signed({9'd0, product.significand[24]});
+        if (product.is_zero || exp_sum <= 10'sd0) begin
             return UFP32_ZERO;
         end else if (exp_sum >= 10'sd255) begin
-            return {sign_res, UFP32_MAX_MAG};
+            return {product.sign, UFP32_MAX_MAG};
         end else begin
-            mant_res = prod[47] ? prod[46:24] : prod[45:23];
-            return {sign_res, exp_sum[7:0], mant_res};
+            mant_res = product.significand[24] ? product.significand[23:1] : product.significand[22:0];
+            return {product.sign, exp_sum[7:0], mant_res};
         end
     endfunction
 
-    function automatic logic [31:0] ufp32_add(
-        input logic [31:0] a,
-        input logic [31:0] b
-    );
-        logic              a_ge_b;
-        logic              sign_hi, sign_lo;
-        logic [7:0]        exp_hi, exp_lo;
-        logic [22:0]       mant_hi, mant_lo;
-        logic [7:0]        exp_diff;
-        logic [26:0]       sig_hi, sig_lo, sub_sig, norm_sig;
-        logic [27:0]       sum_sig;
-        logic signed [9:0] exp_res;
-        int                msb_pos;
-        int                lz;
+    function automatic logic [31:0] ufp32_mul(input logic [31:0] a, input logic [31:0] b);
+        return ufp32_mul_finish(ufp32_mul_combine(ufp32_mul_parts(a, b)));
+    endfunction
 
-        if (a[30:23] == 8'h00) begin
-            return (b[30:23] == 8'h00) ? UFP32_ZERO : b;
-        end
-        if (b[30:23] == 8'h00) begin
-            return a;
-        end
+    typedef struct packed {
+        logic [7:0] exponent;
+        logic sign;
+        logic subtract;
+        logic passthrough;
+    } ufp32_add_control_t;
+
+    typedef struct packed {
+        ufp32_add_control_t control;
+        logic [26:0] hi;
+        logic [26:0] lo;
+        logic [7:0]  distance;
+    } ufp32_add_prepare_t;
+
+    typedef struct packed {
+        ufp32_add_control_t control;
+        logic [26:0] hi;
+        logic [26:0] lo;
+    } ufp32_add_align_t;
+
+    typedef struct packed {
+        ufp32_add_control_t control;
+        logic [27:0] magnitude;
+    } ufp32_add_sum_t;
+
+    typedef struct packed {
+        ufp32_add_sum_t sum;
+        logic [4:0] leading_zeros;
+    } ufp32_add_normal_t;
+
+    function automatic ufp32_add_prepare_t ufp32_add_prepare(
+        input logic [31:0] a,
+        input logic [31:0] b,
+        input logic        bypass
+    );
+        ufp32_add_prepare_t prepared;
+        logic [31:0] hi, lo;
+        logic a_ge_b;
 
         a_ge_b  = (a[30:0] >= b[30:0]);
-        sign_hi = a_ge_b ? a[31]    : b[31];
-        sign_lo = a_ge_b ? b[31]    : a[31];
-        exp_hi  = a_ge_b ? a[30:23] : b[30:23];
-        exp_lo  = a_ge_b ? b[30:23] : a[30:23];
-        mant_hi = a_ge_b ? a[22:0]  : b[22:0];
-        mant_lo = a_ge_b ? b[22:0]  : a[22:0];
+        hi = a_ge_b ? a : b;
+        lo = a_ge_b ? b : a;
+        if (bypass) begin
+            hi = a;
+        end else if ((a[30:23] == 8'd0) && (b[30:23] == 8'd0)) begin
+            hi = UFP32_ZERO;
+        end
+        prepared.control.exponent    = hi[30:23];
+        prepared.control.sign        = hi[31];
+        prepared.control.subtract    = a[31] ^ b[31];
+        prepared.control.passthrough = bypass || (a[30:23] == 8'd0) || (b[30:23] == 8'd0);
+        prepared.hi       = {1'b1, hi[22:0], 3'b000};
+        prepared.lo       = {1'b1, lo[22:0], 3'b000};
+        prepared.distance = a_ge_b ? a[30:23] - b[30:23] : b[30:23] - a[30:23];
+        return prepared;
+    endfunction
 
-        exp_diff = exp_hi - exp_lo;
-        sig_hi   = {1'b1, mant_hi, 3'b000};
-        sig_lo   = (exp_diff >= 8'd27) ? 27'd0 : ({1'b1, mant_lo, 3'b000} >> exp_diff);
+    function automatic ufp32_add_align_t ufp32_add_align(input ufp32_add_prepare_t prepared);
+        ufp32_add_align_t aligned;
+        aligned.control = prepared.control;
+        aligned.hi      = prepared.hi;
+        aligned.lo      = (prepared.distance >= 8'd27) ? 27'd0 : (prepared.lo >> prepared.distance[4:0]);
+        return aligned;
+    endfunction
 
-        if (sign_hi == sign_lo) begin
-            sum_sig = {1'b0, sig_hi} + {1'b0, sig_lo};
-            if (sum_sig[27]) begin
-                exp_res = $signed({2'b00, exp_hi}) + 10'sd1;
-                if (exp_res >= 10'sd255) begin
-                    return {sign_hi, UFP32_MAX_MAG};
-                end
-                return {sign_hi, exp_res[7:0], sum_sig[26:4]};
-            end else begin
-                return {sign_hi, exp_hi, sum_sig[25:3]};
-            end
+    function automatic ufp32_add_sum_t ufp32_add_sum(input ufp32_add_align_t aligned);
+        ufp32_add_sum_t sum;
+        sum.control = aligned.control;
+        if (aligned.control.passthrough) begin
+            sum.magnitude = {1'b0, aligned.hi};
+        end else if (aligned.control.subtract) begin
+            sum.magnitude = {1'b0, aligned.hi} - {1'b0, aligned.lo};
         end else begin
-            sub_sig = sig_hi - sig_lo;
-            if (sub_sig == 27'd0) begin
-                return UFP32_ZERO;
-            end
-            msb_pos = 0;
-            for (int i = 0; i < 27; i++) begin
-                if (sub_sig[i]) msb_pos = i;
-            end
-            lz      = 26 - msb_pos;
-            exp_res = $signed({2'b00, exp_hi}) - 10'(lz);
-            if (exp_res <= 10'sd0) begin
-                return UFP32_ZERO;
-            end
-            norm_sig = sub_sig << lz;
-            return {sign_hi, exp_res[7:0], norm_sig[25:3]};
+            sum.magnitude = {1'b0, aligned.hi} + {1'b0, aligned.lo};
+        end
+        return sum;
+    endfunction
+
+    // Select the highest nonzero nibble, then count the leading zeros in it.
+    function automatic logic [4:0] leading_zeros32(input logic [31:0] value);
+        logic [15:0] half;
+        logic [7:0] byte_val;
+        logic [3:0] nibble;
+        logic [4:0] count;
+        count[4] = !(|value[31:16]);
+        half     = count[4] ? value[15:0] : value[31:16];
+        count[3] = !(|half[15:8]);
+        byte_val = count[3] ? half[7:0] : half[15:8];
+        count[2] = !(|byte_val[7:4]);
+        nibble   = count[2] ? byte_val[3:0] : byte_val[7:4];
+        count[1] = !(|nibble[3:2]);
+        count[0] = count[1] ? !nibble[1] : !nibble[3];
+        return count;
+    endfunction
+
+    function automatic ufp32_add_normal_t ufp32_add_normal(input ufp32_add_sum_t sum);
+        ufp32_add_normal_t normal;
+        normal.sum           = sum;
+        normal.leading_zeros = leading_zeros32({sum.magnitude[26:0], 5'd0});
+        return normal;
+    endfunction
+
+    function automatic logic [31:0] ufp32_add_finish(input ufp32_add_normal_t normal);
+        logic [7:0] exp_hi;
+        logic [8:0] exp_sub;
+        logic [26:0] norm_sig;
+        logic [27:0] magnitude;
+        logic sign_hi;
+        exp_hi    = normal.sum.control.exponent;
+        sign_hi   = normal.sum.control.sign;
+        magnitude = normal.sum.magnitude;
+
+        if (normal.sum.control.passthrough) begin
+            return {sign_hi, exp_hi, magnitude[25:3]};
+        end else if (normal.sum.control.subtract) begin
+            exp_sub  = {1'b0, exp_hi} - {4'd0, normal.leading_zeros};
+            norm_sig = magnitude[26:0] << normal.leading_zeros;
+            return (magnitude == 28'd0 || exp_sub[8] || exp_sub[7:0] == 8'd0)
+                 ? UFP32_ZERO : {sign_hi, exp_sub[7:0], norm_sig[25:3]};
+        end else if (magnitude[27]) begin
+            return (exp_hi >= 8'd254) ? {sign_hi, UFP32_MAX_MAG}
+                                    : {sign_hi, exp_hi + 8'd1, magnitude[26:4]};
+        end else begin
+            return {sign_hi, exp_hi, magnitude[25:3]};
         end
     endfunction
 
-    function automatic logic [31:0] dot16_scale_fp16_to_ufp32(
+    function automatic logic [31:0] ufp32_add(input logic [31:0] a, input logic [31:0] b);
+        return ufp32_add_finish(ufp32_add_normal(ufp32_add_sum(ufp32_add_align(ufp32_add_prepare(a, b, 1'b0)))));
+    endfunction
+
+    typedef struct packed {
+        logic [25:0] product;
+        logic signed [9:0] exponent;
+        logic sign;
+        logic clamp;
+    } dot16_scale_product_t;
+
+    function automatic dot16_scale_product_t dot16_scale_product(
         input logic signed [15:0] dot_val,
         input logic [15:0]        w_scale_fp16
     );
-        logic              sign_res;
-        logic [15:0]       abs_dot;
-        logic [10:0]       w_sig;
-        logic signed [9:0] w_exp_unbiased;
-        logic [25:0]       prod;
-        logic [25:0]       norm;
-        int                msb_pos;
+        dot16_scale_product_t scaled;
+        logic [14:0] abs_dot;
+        logic [4:0] w_exp;
+        abs_dot = dot_val[15] ? (~dot_val[14:0] + 15'd1) : dot_val[14:0];
+        w_exp   = w_scale_fp16[14:10];
+        scaled.product  = abs_dot * {w_exp != 5'd0, w_scale_fp16[9:0]};
+        scaled.exponent = w_exp == 5'd0 ? 10'sd128 : 10'sd127 + $signed({5'd0, w_exp});
+        scaled.sign     = dot_val[15] ^ w_scale_fp16[15];
+        scaled.clamp    = (dot_val != 16'sd0) && (w_exp == 5'h1F);
+        return scaled;
+    endfunction
+
+    function automatic logic [31:0] dot16_scale_finish(input dot16_scale_product_t scaled);
+        logic [4:0] lz;
+        logic [25:0] norm;
         logic signed [9:0] exp_res;
-
-        if (dot_val == 16'sd0 || w_scale_fp16[14:0] == 15'd0) begin
-            return UFP32_ZERO;
-        end
-        sign_res = dot_val[15] ^ w_scale_fp16[15];
-        if (w_scale_fp16[14:10] == 5'h1F) begin
-            return {sign_res, UFP32_MAX_MAG};
-        end
-
-        abs_dot = dot_val[15] ? (~$unsigned(dot_val) + 16'd1) : $unsigned(dot_val);
-        if (w_scale_fp16[14:10] != 5'h00) begin
-            w_sig          = {1'b1, w_scale_fp16[9:0]};
-            w_exp_unbiased = $signed({5'd0, w_scale_fp16[14:10]}) - 10'sd25;
-        end else begin
-            w_sig          = {1'b0, w_scale_fp16[9:0]};
-            w_exp_unbiased = -10'sd24;
-        end
-
-        prod = {11'd0, abs_dot[14:0]} * {15'd0, w_sig};
-        if (prod == 26'd0) begin
+        if (scaled.clamp) begin
+            return {scaled.sign, UFP32_MAX_MAG};
+        end else if (scaled.product == 26'd0) begin
             return UFP32_ZERO;
         end
 
-        msb_pos = 0;
-        for (int i = 0; i < 26; i++) begin
-            if (prod[i]) msb_pos = i;
-        end
-
-        exp_res = 10'sd127 + 10'(msb_pos) + w_exp_unbiased;
+        lz      = leading_zeros32({scaled.product, 6'd0});
+        exp_res = $signed(scaled.exponent) - $signed({5'd0, lz});
         if (exp_res <= 10'sd0) begin
             return UFP32_ZERO;
         end else if (exp_res >= 10'sd255) begin
-            return {sign_res, UFP32_MAX_MAG};
+            return {scaled.sign, UFP32_MAX_MAG};
         end
 
-        if (msb_pos >= 23) begin
-            norm = prod >> (msb_pos - 23);
-        end else begin
-            norm = prod << (23 - msb_pos);
-        end
-        return {sign_res, exp_res[7:0], norm[22:0]};
+        norm = scaled.product << lz;
+        return {scaled.sign, exp_res[7:0], norm[24:2]};
+    endfunction
+
+    function automatic logic [31:0] dot16_scale_fp16_to_ufp32(
+        input logic signed [15:0] dot_val, input logic [15:0] w_scale_fp16
+    );
+        return dot16_scale_finish(dot16_scale_product(dot_val, w_scale_fp16));
     endfunction
 
 endpackage

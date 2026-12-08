@@ -24,6 +24,7 @@ SRAM_CORNER_MAP = {
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", required=True, help="report directory")
+    parser.add_argument("--hw", default="", help="hardware generation name (e.g. v2, v3)")
     parser.add_argument("--top", required=True)
     parser.add_argument("--family", required=True)
     parser.add_argument("--sram-mode", default="real")
@@ -329,6 +330,8 @@ def main():
     lines.append(f"# `{args.top}` timing and area report")
     lines.append("")
     lines.append(f"- Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    if args.hw:
+        lines.append(f"- Hardware: `{args.hw}`")
     lines.append(f"- Top module: `{args.top}`")
     lines.append(f"- Library family: `{args.family}` ({args.map_corner} used for ABC mapping)")
     lines.append(f"- SRAM mode: `{args.sram_mode}`")
@@ -432,7 +435,8 @@ def main():
     lines.append("")
     for corner in corners:
         lines.append(f"- `sta_{corner}.json`, `sta_{corner}.rpt`, `sta_{corner}.log`")
-    lines.append("- `synth.log` (in `../../build/` relative to this report)")
+    synth_log_rel = os.path.relpath(args.synth_log, args.run_dir)
+    lines.append(f"- `synth.log` (`{synth_log_rel}` relative to this report)")
     lines.append(f"- Machine-readable summary: `{os.path.basename(csv_path)}`")
     lines.append("")
 

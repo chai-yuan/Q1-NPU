@@ -122,7 +122,8 @@ module q1_load_engine #(
     logic [7:0]             count_outer_q;
     logic [15:0]            count_inner_q;
     logic [7:0]             act_k_stride_q;
-    logic [ADDR_WIDTH-1:0]  dram_base_q;
+    logic [ADDR_WIDTH-1:0]  outer_base_q;
+    logic [ADDR_WIDTH-1:0]  outer_stride_q;
     logic [ADDR_WIDTH-1:0]  dram_stride_q;
 
     // 外层与内层循环进度
@@ -210,15 +211,18 @@ module q1_load_engine #(
                                    : (src_fmt_q == Q1_ACT_FMT_Q8_G128) ? 16'd17
                                    :                                     16'd16;
 
-    wire [ADDR_WIDTH-1:0] eff_wgt_stride = (dram_stride_q != '0)
-                                         ? dram_stride_q
-                                         : {13'd0, wgt_beats_per_tile, 3'd0};
-    wire [ADDR_WIDTH-1:0] eff_aux_stride = (dram_stride_q != '0)
-                                         ? dram_stride_q
-                                         : {13'd0, aux_beats_per_row, 3'd0};
-    wire [ADDR_WIDTH-1:0] eff_act_stride = (dram_stride_q != '0)
-                                         ? dram_stride_q
-                                         : ({16'd0, count_inner_q} * {16'd0, act_beats_per_grp} * 32'd8);
+    wire [ADDR_WIDTH-1:0] act_stride_128 = ADDR_WIDTH'(count_inner_q) << 7;
+    wire [ADDR_WIDTH-1:0] default_act_stride = (src_fmt_q == Q1_ACT_FMT_BF16)
+                                              ? (act_stride_128 << 1)
+                                              : (src_fmt_q == Q1_ACT_FMT_Q8_G128)
+                                                ? act_stride_128 + (ADDR_WIDTH'(count_inner_q) << 3)
+                                                : act_stride_128;
+    wire [ADDR_WIDTH-1:0] default_outer_stride = (dst_target_q == Q1_DST_ACT)
+                                                ? default_act_stride
+                                                : (dst_target_q == Q1_DST_WGT)
+                                                  ? ADDR_WIDTH'({wgt_beats_per_tile, 3'd0})
+                                                  : ADDR_WIDTH'({aux_beats_per_row, 3'd0});
+    wire [ADDR_WIDTH-1:0] next_outer_addr = outer_base_q + outer_stride_q;
 
     // DMA 命令与数据握手
     assign rd_cmd_valid  = (state == L_ISSUE_DMA) && !abort;
@@ -226,7 +230,10 @@ module q1_load_engine #(
     assign rd_cmd_len    = cur_dma_len_q;
 
     wire wgt_can_emit    = (wgt_gear_bytes_q >= 5'd18) && (wgt_chan_idx_q < count_inner_q[7:0]);
-    wire wgt_need_beat   = !wgt_dma_done_q && (wgt_gear_bytes_q < 5'd18);
+    // A record written to SRAM frees 18 bytes before the incoming beat is appended.
+    wire wgt_need_beat   = !wgt_dma_done_q && (wgt_can_emit || wgt_gear_bytes_q < 5'd18);
+    wire [199:0] wgt_rem_data = wgt_can_emit ? (wgt_gear_buf_q >> WEIGHT_WIDTH) : wgt_gear_buf_q;
+    wire [4:0] wgt_rem_bytes = wgt_can_emit ? wgt_gear_bytes_q - 5'd18 : wgt_gear_bytes_q;
 
     assign rd_data_ready = !abort && (
         ((state == L_RECV_WGT) && wgt_need_beat) ||
@@ -291,7 +298,8 @@ module q1_load_engine #(
             count_outer_q    <= 8'd0;
             count_inner_q    <= 16'd0;
             act_k_stride_q   <= 8'd0;
-            dram_base_q      <= '0;
+            outer_base_q     <= '0;
+            outer_stride_q   <= '0;
             dram_stride_q    <= '0;
             outer_idx_q      <= 8'd0;
             inner_idx_q      <= 8'd0;
@@ -321,7 +329,7 @@ module q1_load_engine #(
                         count_outer_q  <= fifo_data[31:24];
                         count_inner_q  <= fifo_data[47:32];
                         act_k_stride_q <= fifo_data[55:48];
-                        dram_base_q    <= fifo_data[95:64];
+                        outer_base_q   <= fifo_data[95:64];
                         dram_stride_q  <= fifo_data[127:96];
                         outer_idx_q    <= 8'd0;
                         inner_idx_q    <= 8'd0;
@@ -347,6 +355,7 @@ module q1_load_engine #(
                 end
 
                 L_ISSUE_DMA: begin
+                    outer_stride_q <= (dram_stride_q != '0) ? dram_stride_q : default_outer_stride;
                     if (rd_cmd_valid && rd_cmd_ready) begin
                         wgt_gear_buf_q   <= '0;
                         wgt_gear_bytes_q <= 5'd0;
@@ -369,15 +378,17 @@ module q1_load_engine #(
 
                 L_RECV_WGT: begin
                     if (wgt_can_emit) begin
-                        wgt_gear_buf_q   <= wgt_gear_buf_q >> WEIGHT_WIDTH;
-                        wgt_gear_bytes_q <= wgt_gear_bytes_q - 5'd18;
                         wgt_chan_idx_q   <= wgt_chan_idx_q + 8'd1;
-                    end else if (rd_data_valid && rd_data_ready) begin
-                        wgt_gear_buf_q   <= wgt_gear_buf_q | ({136'd0, rd_data} << {wgt_gear_bytes_q, 3'b000});
-                        wgt_gear_bytes_q <= wgt_gear_bytes_q + 5'd8;
+                    end
+                    if (rd_data_valid && rd_data_ready) begin
+                        wgt_gear_buf_q   <= wgt_rem_data | ({136'd0, rd_data} << {wgt_rem_bytes, 3'b000});
+                        wgt_gear_bytes_q <= wgt_rem_bytes + 5'd8;
                         if (rd_data_last) begin
                             wgt_dma_done_q <= 1'b1;
                         end
+                    end else if (wgt_can_emit) begin
+                        wgt_gear_buf_q   <= wgt_rem_data;
+                        wgt_gear_bytes_q <= wgt_rem_bytes;
                     end
 
                     if (wgt_dma_done_q && (wgt_chan_idx_q == count_inner_q[7:0])) begin
@@ -387,7 +398,8 @@ module q1_load_engine #(
                             state <= L_RETIRE;
                         end else begin
                             outer_idx_q    <= outer_idx_q + 8'd1;
-                            cur_dma_addr_q <= dram_base_q + ADDR_WIDTH'(({24'd0, outer_idx_q} + 32'd1) * eff_wgt_stride);
+                            outer_base_q   <= next_outer_addr;
+                            cur_dma_addr_q <= next_outer_addr;
                             cur_dma_len_q  <= wgt_beats_per_tile;
                             state          <= L_ISSUE_DMA;
                         end
@@ -400,7 +412,8 @@ module q1_load_engine #(
                             state <= L_RETIRE;
                         end else begin
                             outer_idx_q    <= outer_idx_q + 8'd1;
-                            cur_dma_addr_q <= dram_base_q + ADDR_WIDTH'(({24'd0, outer_idx_q} + 32'd1) * eff_wgt_stride);
+                            outer_base_q   <= next_outer_addr;
+                            cur_dma_addr_q <= next_outer_addr;
                             cur_dma_len_q  <= wgt_beats_per_tile;
                             state          <= L_ISSUE_DMA;
                         end
@@ -417,7 +430,8 @@ module q1_load_engine #(
                             end else begin
                                 outer_idx_q    <= outer_idx_q + 8'd1;
                                 inner_idx_q    <= 8'd0;
-                                cur_dma_addr_q <= dram_base_q + ADDR_WIDTH'(({24'd0, outer_idx_q} + 32'd1) * eff_act_stride);
+                                outer_base_q   <= next_outer_addr;
+                                cur_dma_addr_q <= next_outer_addr;
                                 cur_dma_len_q  <= act_beats_per_grp;
                                 state          <= L_ISSUE_DMA;
                             end
@@ -443,7 +457,8 @@ module q1_load_engine #(
                         if (rd_data_last) begin
                             if ((dst_target_q == Q1_DST_AUX_MAT) && (outer_idx_q + 8'd1 < count_outer_q)) begin
                                 outer_idx_q    <= outer_idx_q + 8'd1;
-                                cur_dma_addr_q <= dram_base_q + ADDR_WIDTH'(({24'd0, outer_idx_q} + 32'd1) * eff_aux_stride);
+                                outer_base_q   <= next_outer_addr;
+                                cur_dma_addr_q <= next_outer_addr;
                                 cur_dma_len_q  <= aux_beats_per_row;
                                 state          <= L_ISSUE_DMA;
                             end else begin

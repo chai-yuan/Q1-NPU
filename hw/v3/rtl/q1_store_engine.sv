@@ -170,7 +170,10 @@ module q1_store_engine #(
         S_Q8_EMIT      = 4'd5,
         S_ROW_WAIT_B   = 4'd6,
         S_FINISH_WAIT  = 4'd7,
-        S_RETIRE       = 4'd8
+        S_RETIRE       = 4'd8,
+        S_Q8_SCALE     = 4'd9,
+        S_Q8_FORMAT    = 4'd10,
+        S_Q8_MAX       = 4'd11
     } store_state_e;
 
     store_state_e           state;
@@ -187,7 +190,7 @@ module q1_store_engine #(
     logic                   out_fmt_q;
     logic [7:0]             rows_m_q;
     logic [15:0]            cols_n_q;
-    logic [ADDR_WIDTH-1:0]  dst_base_q;
+    logic [ADDR_WIDTH-1:0]  dst_row_addr_q;
     logic [ADDR_WIDTH-1:0]  dst_stride_q;
 
     // 私有 512B 通道参数缓存 (128x BF16 scale + 128x BF16 bias)
@@ -213,10 +216,13 @@ module q1_store_engine #(
     // Q8_G128 行缓冲（128 个 BF16 输出 + 最大幅值 + 17 拍写出）
     logic [15:0]            q8_bf16_buf [0:127];
     logic [14:0]            q8_max_bf16_q;
+    logic [14:0]            q8_beat_max_q;
+    logic                   q8_beat_valid_q;
     logic [4:0]             q8_wr_grp_q;
     logic [4:0]             q8_emit_beat_q;
     logic [15:0]            q8_scale_bf16_q;
     logic [15:0]            q8_recip_q;
+    logic [31:0]            q8_scale_ufp32_q;
 
     // 队头信号量原子检查
     wire       head_pop_prev = fifo_data[4];
@@ -338,7 +344,7 @@ module q1_store_engine #(
                                             : {13'd0, bf16_row_beats, 3'd0});
 
     assign wr_cmd_valid = (state == S_ROW_CMD) && !abort;
-    assign wr_cmd_addr  = dst_base_q + ADDR_WIDTH'(row_idx_q * eff_row_stride);
+    assign wr_cmd_addr  = dst_row_addr_q;
     assign wr_cmd_len   = (out_fmt_q == Q1_OUT_FMT_Q8_G128) ? 16'd17 : bf16_row_beats;
 
     // Q8_G128 单拍 8 字节打包
@@ -408,7 +414,7 @@ module q1_store_engine #(
             out_fmt_q           <= 1'b0;
             rows_m_q            <= 8'd0;
             cols_n_q            <= 16'd0;
-            dst_base_q          <= '0;
+            dst_row_addr_q      <= '0;
             dst_stride_q        <= '0;
             param_words_q       <= 5'd0;
             param_req_q         <= 5'd0;
@@ -425,6 +431,7 @@ module q1_store_engine #(
             aux_word_hold_q     <= 128'd0;
             row_feed_done_q     <= 1'b0;
             q8_max_bf16_q       <= 15'd0;
+            q8_beat_valid_q     <= 1'b0;
             q8_wr_grp_q         <= 5'd0;
             q8_emit_beat_q      <= 5'd0;
             q8_scale_bf16_q     <= 16'd0;
@@ -433,7 +440,14 @@ module q1_store_engine #(
             state             <= S_IDLE;
             param_rsp_valid_q <= 1'b0;
             sram_rsp_valid_q  <= 1'b0;
+            q8_beat_valid_q   <= 1'b0;
         end else begin
+            q8_beat_valid_q <= (state == S_ROW_STREAM) && (out_fmt_q == Q1_OUT_FMT_Q8_G128)
+                               && ep_out_valid && ep_out_ready;
+            q8_beat_max_q <= ep_beat_max_mag;
+            if (q8_beat_valid_q && q8_beat_max_q > q8_max_bf16_q) begin
+                q8_max_bf16_q <= q8_beat_max_q;
+            end
             // 参数预取 1 拍返回采样
             if (param_rsp_valid_q) begin
                 for (int i = 0; i < 8; i++) begin
@@ -468,7 +482,7 @@ module q1_store_engine #(
                         out_fmt_q     <= fifo_data[16];
                         rows_m_q      <= fifo_data[31:24];
                         cols_n_q      <= fifo_data[47:32];
-                        dst_base_q    <= fifo_data[95:64];
+                        dst_row_addr_q <= fifo_data[95:64];
                         dst_stride_q  <= fifo_data[127:96];
                         param_words_q <= 5'((fifo_data[47:32] + 16'd7) >> 3);
                         num_grps_q    <= 6'((fifo_data[47:32] + 16'd3) >> 2);
@@ -541,21 +555,30 @@ module q1_store_engine #(
                             for (int i = 0; i < 4; i++) begin
                                 q8_bf16_buf[{q8_wr_grp_q, i[1:0]}] <= ep_out_bf16[i*16 +: 16];
                             end
-                            if (ep_beat_max_mag > q8_max_bf16_q) begin
-                                q8_max_bf16_q <= ep_beat_max_mag;
-                            end
                             if (ep_out_last) begin
-                                logic [14:0] final_max;
-                                final_max       = (ep_beat_max_mag > q8_max_bf16_q) ? ep_beat_max_mag : q8_max_bf16_q;
-                                q8_scale_bf16_q <= ufp32_to_bf16(ufp32_mul(bf16_to_ufp32({1'b0, final_max}), q8_inv127));
-                                q8_recip_q      <= recip127_lut(final_max[6:0]);
-                                q8_emit_beat_q  <= 5'd0;
-                                state           <= S_Q8_EMIT;
+                                state <= S_Q8_MAX;
                             end else begin
                                 q8_wr_grp_q <= q8_wr_grp_q + 5'd1;
                             end
                         end
                     end
+                end
+
+                S_Q8_MAX: begin
+                    // The registered last beat updates the row maximum here.
+                    state <= S_Q8_SCALE;
+                end
+
+                S_Q8_SCALE: begin
+                    q8_scale_ufp32_q <= ufp32_mul(q8_max_ufp32, q8_inv127);
+                    q8_recip_q       <= recip127_lut(q8_max_bf16_q[6:0]);
+                    state            <= S_Q8_FORMAT;
+                end
+
+                S_Q8_FORMAT: begin
+                    q8_scale_bf16_q <= ufp32_to_bf16(q8_scale_ufp32_q);
+                    q8_emit_beat_q  <= 5'd0;
+                    state           <= S_Q8_EMIT;
                 end
 
                 S_Q8_EMIT: begin
@@ -576,8 +599,9 @@ module q1_store_engine #(
                         end else if ({3'd0, row_idx_q} + 8'd1 == rows_m_q) begin
                             state <= S_RETIRE;
                         end else begin
-                            row_idx_q <= row_idx_q + 5'd1;
-                            state     <= S_ROW_CMD;
+                            row_idx_q      <= row_idx_q + 5'd1;
+                            dst_row_addr_q <= dst_row_addr_q + eff_row_stride;
+                            state          <= S_ROW_CMD;
                         end
                     end
                 end
@@ -596,8 +620,6 @@ module q1_store_engine #(
             endcase
         end
     end
-
-    wire _unused_q8_max_ufp32 = &{1'b0, q8_max_ufp32};
 
 endmodule
 

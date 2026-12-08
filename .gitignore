@@ -15,6 +15,7 @@ sw/build/
 __pycache__/
 *.py[cod]
 
+.Xil/
 .metals/
 .scala-build/
 .vscode/

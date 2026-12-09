@@ -1,0 +1,419 @@
+# Q1-NPU v3 Hardware Architecture Diagram
+# 说明：
+# - 隐藏全局统一时钟 (ap_clk / clock) 与复位 (ap_rst_n / reset) 信号
+# - 同类握手、地址、数据、控制与状态信号按接口总线合并表示
+
+direction: down
+
+vars: {
+  d2-config: {
+    layout-engine: elk
+    pad: 24
+  }
+}
+
+classes: {
+  ext: {
+    style: {
+      fill: "#f1f5f9"
+      stroke: "#475569"
+      stroke-width: 2
+      border-radius: 8
+      font-color: "#0f172a"
+      bold: true
+    }
+  }
+  ctrl: {
+    style: {
+      fill: "#fef3c7"
+      stroke: "#d97706"
+      stroke-width: 2
+      border-radius: 8
+      font-color: "#78350f"
+    }
+  }
+  dma: {
+    style: {
+      fill: "#e0f2fe"
+      stroke: "#0284c7"
+      stroke-width: 2
+      border-radius: 8
+      font-color: "#0c4a6e"
+    }
+  }
+  fifo: {
+    shape: queue
+    style: {
+      fill: "#ede9fe"
+      stroke: "#7c3aed"
+      stroke-width: 2
+      font-color: "#4c1d95"
+    }
+  }
+  sem: {
+    style: {
+      fill: "#fce7f3"
+      stroke: "#db2777"
+      stroke-width: 2
+      border-radius: 8
+      font-color: "#831843"
+    }
+  }
+  engine: {
+    style: {
+      fill: "#dcfce7"
+      stroke: "#16a34a"
+      stroke-width: 2
+      border-radius: 8
+      font-color: "#14532d"
+    }
+  }
+  subblock: {
+    style: {
+      fill: "#ffffff"
+      stroke: "#22c55e"
+      stroke-width: 2
+      border-radius: 6
+      font-color: "#14532d"
+    }
+  }
+  sram: {
+    shape: cylinder
+    style: {
+      fill: "#ffedd5"
+      stroke: "#ea580c"
+      stroke-width: 2
+      font-color: "#7c2d12"
+    }
+  }
+  regfile: {
+    style: {
+      fill: "#ffedd5"
+      stroke: "#ea580c"
+      stroke-width: 2
+      border-radius: 6
+      font-color: "#7c2d12"
+    }
+  }
+  ctrl_wire: {
+    style: {
+      stroke: "#b45309"
+      stroke-dash: 4
+      stroke-width: 2
+      font-color: "#92400e"
+    }
+  }
+  sem_wire: {
+    style: {
+      stroke: "#db2777"
+      stroke-dash: 3
+      stroke-width: 2
+      font-color: "#9d174d"
+    }
+  }
+  data_wire: {
+    style: {
+      stroke: "#0369a1"
+      stroke-width: 2
+      font-color: "#0c4a6e"
+    }
+  }
+  sram_wr_wire: {
+    style: {
+      stroke: "#c2410c"
+      stroke-width: 2
+      font-color: "#7c2d12"
+    }
+  }
+  sram_rd_wire: {
+    source-arrowhead.shape: triangle
+    target-arrowhead.shape: none
+    style: {
+      stroke: "#0f766e"
+      stroke-width: 2
+      font-color: "#115e59"
+    }
+  }
+  sram_rw_wire: {
+    source-arrowhead.shape: triangle
+    target-arrowhead.shape: triangle
+    style: {
+      stroke: "#c2410c"
+      stroke-width: 2
+      font-color: "#7c2d12"
+    }
+  }
+}
+
+title: "Q1-NPU v3 硬件微架构设计图\n（已隐藏全局时钟 ap_clk / 复位 ap_rst_n；同类信号按总线合并）" {
+  near: top-center
+  shape: text
+  style: {
+    font-size: 20
+    bold: true
+    font-color: "#0f172a"
+  }
+}
+
+# ============================================================================
+# 外部接口边界（置于顶层上方）
+# ============================================================================
+host: "Host CPU / SoC 互连\n(AXI4-Lite Master + IRQ)" {
+  class: ext
+}
+
+ddr: "External Memory (DDR)\n(64-bit AXI4 Slave)" {
+  class: ext
+}
+
+# ============================================================================
+# q1_soc_top: SoC 标准 AXI 封装顶层
+# ============================================================================
+soc_top: "q1_soc_top (SoC AXI 封装顶层)" {
+  style: {
+    fill: "#f8fafc"
+    stroke: "#334155"
+    stroke-width: 3
+    border-radius: 12
+    font-color: "#0f172a"
+    bold: true
+  }
+
+  soc_ctrl: "q1_soc_ctrl\nAXI4-Lite 控制寄存器 / 错误位图 / 性能计数器\n(IDLE -> RUN -> DRAIN -> IDLE)" {
+    class: ctrl
+  }
+
+  soc_dma: "q1_soc_dma\n2 读 1 写仲裁 (Fetch > Load) · 64b 基址重定位\n4KiB 边界 & 突发切分 (RD<=256 / WR<=32 预缓存)" {
+    class: dma
+  }
+
+  # --------------------------------------------------------------------------
+  # q1_core_top: 协议无关计算核心
+  # --------------------------------------------------------------------------
+  core_top: "q1_core_top (协议无关计算核心)" {
+    style: {
+      fill: "#ffffff"
+      stroke: "#1e40af"
+      stroke-width: 2
+      border-radius: 10
+      font-color: "#1e3a8a"
+      bold: true
+    }
+
+    # --- 指令前端与三队列 ---
+    frontend: "指令前端与三队列解耦" {
+      style: {
+        fill: "#f5f3ff"
+        stroke: "#8b5cf6"
+        stroke-width: 2
+        border-radius: 8
+        font-color: "#4c1d95"
+      }
+
+      fetch: "q1_fetch_unit\n64b->128b 指令拼装 · 译码检查 · 三路分派" {
+        style: {
+          fill: "#ddd6fe"
+          stroke: "#6d28d9"
+          stroke-width: 2
+          border-radius: 8
+          font-color: "#2e1065"
+        }
+      }
+
+      load_fifo: "Load FIFO\n(32 x 128b)" {
+        class: fifo
+      }
+      comp_fifo: "Comp FIFO\n(32 x 128b)" {
+        class: fifo
+      }
+      store_fifo: "Store FIFO\n(32 x 128b)" {
+        class: fifo
+      }
+
+      fetch -> load_fifo: "OP_LOAD / SYNC" {
+        class: data_wire
+      }
+      fetch -> comp_fifo: "OP_GEMM / SYNC" {
+        class: data_wire
+      }
+      fetch -> store_fifo: "OP_STORE / SYNC / FINISH" {
+        class: data_wire
+      }
+    }
+
+    # --- 环形硬件信号量 ---
+    sem: "q1_semaphore_unit\n6 x 8-bit 环形信号量\n(L<->C · C<->S · L<->S)" {
+      class: sem
+    }
+
+    # --- 三大解耦执行引擎 ---
+    engines: "三大解耦执行引擎" {
+      style: {
+        fill: "#f0fdf4"
+        stroke: "#16a34a"
+        stroke-width: 2
+        border-radius: 8
+        font-color: "#14532d"
+      }
+
+      load_eng: "q1_load_engine\n外部数据搬运与片上路由" {
+        class: engine
+
+        quant: "q1_input_quantizer\nBF16 动态量化 / INT8 / Q8_G128" {
+          class: subblock
+        }
+      }
+
+      comp_eng: "q1_compute_engine\n分块矩阵乘累加 (激活影子预取)" {
+        class: engine
+
+        array: "q1_core_array (4x4 十字广播, II=2, 1024 MACs/拍)\n16 x q1_core_dot (64路二值点积 + 15x11权缩放)" {
+          class: subblock
+        }
+
+        acc_add: "q1_ufp32_add_pipe\n16路 uFP32 Acc 读改写累加 + 预取/结果 FIFO" {
+          class: subblock
+        }
+
+        array -> acc_add: "16路部分和 (uFP32)" {
+          class: data_wire
+        }
+      }
+
+      store_eng: "q1_store_engine\n流式后处理写回 & OP_FINISH 全局栅栏" {
+        class: engine
+
+        param_buf: "通道参数缓存\n(Scale/Bias 512B)" {
+          class: subblock
+        }
+
+        epilogue: "q1_epilogue_pipe (4路流式, II=1)\nScale -> Bias -> ReLU/PWL -> ADD/MUL -> BF16/Q8_G128" {
+          class: subblock
+        }
+
+        param_buf -> epilogue: "4通道参数" {
+          class: data_wire
+        }
+      }
+    }
+
+    # --- 片上单端口 1RW SRAM 与 PWL LUT（置于核心底部） ---
+    sram: "片上存储子系统 (全单端口 1RW Ping/Pong Bank 0/1 · 读延迟 1 拍)" {
+      style: {
+        fill: "#fff7ed"
+        stroke: "#ea580c"
+        stroke-width: 2
+        border-radius: 8
+        font-color: "#7c2d12"
+      }
+
+      wgt: "Wgt SRAM (18 KiB)\nBank 0/1: 2x(256x144b)" {
+        class: sram
+      }
+
+      act: "Act SRAM (33 KiB)\nBank 0/1: 1024x128b\n+ 128x33b Scale/Dequant" {
+        class: sram
+      }
+
+      acc: "Acc SRAM (32 KiB)\nBank 0/1: 4x(256x128b)\n(按 m[1:0] 分 4 行宏)" {
+        class: sram
+      }
+
+      aux: "Aux SRAM (32 KiB)\nBank 0/1: 1024x128b\n(aux + BF16 scale/bias)" {
+        class: sram
+      }
+
+      pwl: "PWL LUT (264 B)\n66 x 32b RegFile\n{b_fp16, k_fp16}" {
+        class: regfile
+      }
+    }
+
+    # --- 队列到引擎 ---
+    frontend.load_fifo -> engines.load_eng: "128b 指令" {
+      class: data_wire
+    }
+    frontend.comp_fifo -> engines.comp_eng: "128b 指令" {
+      class: data_wire
+    }
+    frontend.store_fifo -> engines.store_eng: "128b 指令" {
+      class: data_wire
+    }
+
+    # --- 信号量同步 (合并 avail/pop/push) ---
+    sem <-> engines.load_eng: "L<->S / L<->C\n(avail/pop/push)" {
+      class: sem_wire
+    }
+    sem <-> engines.comp_eng: "L<->C / C<->S\n(avail/pop/push)" {
+      class: sem_wire
+    }
+    sem <-> engines.store_eng: "C<->S / S<->L\n(avail/pop/push)" {
+      class: sem_wire
+    }
+
+    # --- 引擎 <-> 片上 SRAM / PWL（统一自上而下排布，箭头表示数据流向） ---
+    engines.load_eng -> sram.wgt: "写 144b" {
+      class: sram_wr_wire
+    }
+    engines.load_eng -> sram.act: "写 128b+33b" {
+      class: sram_wr_wire
+    }
+    engines.load_eng -> sram.aux: "写 128b+strb" {
+      class: sram_wr_wire
+    }
+    engines.load_eng -> sram.pwl: "写 64b" {
+      class: sram_wr_wire
+    }
+
+    engines.comp_eng -> sram.wgt: "双宏读 288b" {
+      class: sram_rd_wire
+    }
+    engines.comp_eng -> sram.act: "读 128b+33b" {
+      class: sram_rd_wire
+    }
+    engines.comp_eng -> sram.acc: "4宏读改写 512b" {
+      class: sram_rw_wire
+    }
+
+    engines.store_eng -> sram.acc: "顺序读 128b" {
+      class: sram_rd_wire
+    }
+    engines.store_eng -> sram.aux: "读 128b\n(参数/aux)" {
+      class: sram_rd_wire
+    }
+    engines.store_eng -> sram.pwl: "组合读 LUT\n(66x32b)" {
+      class: sram_rd_wire
+    }
+  }
+
+  # --------------------------------------------------------------------------
+  # q1_soc_top 内部互连（合并同类控制/状态/DMA总线）
+  # --------------------------------------------------------------------------
+  soc_ctrl <-> soc_dma: "基址/中止 (data_base[63:0], abort)\n状态/错误 (dma_busy, axi_rd/wr_err)" {
+    class: ctrl_wire
+  }
+
+  soc_ctrl <-> core_top: "控制: launch / abort / cfg_insn_*\n状态/性能: busy / done / err / retire / perf_*" {
+    class: ctrl_wire
+  }
+
+  soc_dma <-> core_top.frontend.fetch: "fetch_rd_* (64b 读指令流)" {
+    class: data_wire
+  }
+  soc_dma <-> core_top.engines.load_eng: "load_rd_* (64b 读张量数据)" {
+    class: data_wire
+  }
+  soc_dma <-> core_top.engines.store_eng: "store_wr_* (64b 写回 / strb / done / err)" {
+    class: data_wire
+  }
+}
+
+# ============================================================================
+# 顶层外部总线连接（均位于顶层上方，避免跨图长线）
+# ============================================================================
+host <-> soc_top.soc_ctrl: "s_axi_control_* (32b AXI4-Lite)\n+ irq 中断" {
+  class: ctrl_wire
+}
+
+ddr <-> soc_top.soc_dma: "m_axi_gmem_* (64b AXI4 Full Master)" {
+  class: data_wire
+}

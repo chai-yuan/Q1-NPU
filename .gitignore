@@ -22,3 +22,11 @@ __pycache__/
 .idea/
 .DS_Store
 .zcodeignore
+
+# Generated hardware diagram images (keep .d2 sources tracked)
+hw/v3/*.svg
+hw/v3/*.png
+hw/v3/*.pdf
+
+# Local synthesis / FPGA run reports (milestones tracked in hw/v3/BENCHMARKS.md)
+hw/fpga/reports/

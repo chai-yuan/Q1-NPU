@@ -16,17 +16,18 @@
 
 ### 1.1 零吞吐损失的微架构瘦身与时序拔刺（目标：55nm 总面积 `1.80 → ~1.40 mm²`，FPGA `185~200 MHz`）
 
-- [ ] **P1.1 `Compute` 尾端累加通路瘦身：移除 `u_res_fifo` + `u_acc_add` 改为 8 路 `II=2` 时分复用**
+- [ ] **P1.1 `Compute` 尾端累加通路瘦身：8 路 `II=2` 时分复用（保留结果 FIFO）**
   - **涉及文件**：`rtl/q1_compute_engine.sv`、`rtl/q1_ufp32_add_pipe.sv`
   - **问题根因**：
     1. `q1_core_array` 严格以 **`II=2`**（每 2 拍最多输出 1 笔 16 路结果）锁步运行，`Acc SRAM` 也按偶拍读、奇拍写（每 2 拍写 1 次）交替工作，但 `u_acc_add` 却例化了 **16 路并行** 5 级 `uFP32` 加法器（FPGA 占 `5,571 LUT / 3,424 FF`），每拍有一半加法器闲置；
     2. 为缓冲极窄矩阵下的同地址 `Acc` 读写冲突，例化了 `8×525b` 的 `u_res_fifo`（`4,211` DFFs + `8:1 × 525b` 读 MUX）及 `u_meta_fifo`、`acc_head_q`。
   - **改进方案**：
     1. 将 `u_acc_add` 缩减为 **8 路 `uFP32` 加法流水线（`II=2`）**：偶拍送入低 8 路结果与 `acc_rdata[255:0]`，奇拍送入高 8 路结果与 `acc_rdata[511:256]`，出口锁存前半拍拼回 `512b` 在写时隙落盘；
-    2. 将 `Acc` 同地址 RAW 冲突检测前移至阵列**发射端**：利用阵列固定流水延迟特性，仅用 **4 项 × 9-bit `{valid, acc_addr}` 在途移位表（36 DFFs）** 在 `cur_do_accum` 命中在途地址时延迟 `arr_wgt_valid`（仅 `M≤4` 且 `N≤16` 时触发，常规 `N>16` 零气泡），**彻底删除 `u_res_fifo`、`u_meta_fifo` 与 `acc_head_q`**。
-  - **预期收益**：节省 **`~6,600 DFFs` + 50% 浮点累加组合逻辑（55nm 约 `-0.11 mm²`）**，常规 GEMM 零周期损失。
+    2. 保留 `u_res_fifo` 作为阵列无反压结果口与 Acc RAW 冲突之间的弹性缓冲；其深度不能仅凭 4 项发射地址表安全删除，需另行证明所有合法停顿下的最大在途结果数。
+  - **已验证子项（P1.1a）**：8 路加法器按低/高 8 路分两拍处理，保留 `u_res_fifo` 和原 RAW 冲突控制；远程 v3 软件测试（包括 `M=4,K=256,N=128` 多 K 累加及甜点区 GEMM）通过，甜点区仍为 `100,407 cyc / 626.6 MACs/cyc`。55nm 逻辑面积从 `1.0108` 降至 `0.9785 mm²`（`-0.0323 mm²`），DFF 减少 `2,441`；SS Fmax 仍为 `194.2 MHz`，瓶颈依然是 Aux SRAM → Epilogue。详见 [BENCHMARKS.md](BENCHMARKS.md)。
+  - **后续约束**：不采用仅 4 项发射地址表就删除结果 FIFO 的方案；阵列结果口没有 `ready`，FIFO 是阵列与带 RAW 冲突累加端之间的弹性缓冲。若后续要减小 FIFO，先证明所有合法冲突和停顿下的最大在途结果数。
 
-- [ ] **P1.2 `q1_core_array` 输入级重复锁存去重与 `shadow_row` 串行移位装填**
+- [x] **P1.2 `q1_core_array` 输入级重复锁存去重与 `shadow_row` 串行移位装填**
   - **涉及文件**：`rtl/q1_core_array.sv`、`rtl/q1_compute_engine.sv`
   - **问题根因**：
     1. 外层 `q1_compute_engine` 已有 `act_row_data_q`（`4,096` DFFs）和 `u_wgt_fifo`（`2×576b`），但 `q1_core_array` 在 `issue_lo` 时又额外锁存了 `act_hi_q`（`2,048` DFFs）和 `wgt_group_q`（`576` DFFs）；
@@ -34,17 +35,18 @@
   - **改进方案**：
     1. 将 `u_wgt_fifo` 出队时机与行尾 `do_shadow_swap` 切换时机从 `issue_lo` 推迟 1 拍至 **`issue_hi`**，使外层 `act_row_data_q` 与 `wgt_fifo_out_data` 在低/高半拍期间天然保持稳定，**直接删除 `act_hi_q` 与 `wgt_group_q`（2,624 DFFs）**；
     2. 利用 `Act` 预取按 `slice = 0..7` 严格顺序读取的特性，将 `shadow_row_data_q` 改为 **4 行 × 8 级 × 128-bit 串行移位寄存器**，仅保留 4 根行移位使能线。
-  - **预期收益**：节省 **`~2,624 DFFs` + 宽写分配 MUX 树（55nm 约 `-0.05 mm²`）**，零周期损失。
+  - **实施结果**：权重 FIFO 在高半拍完成后出队，并在预取容量计算中提前计入该出队；行组交换延迟到高半拍采样完成后。`shadow_row_data_q` 按行使能、按 slice 顺序移位装填。
+  - **验证与实测收益**：软后端、v3 远程软件与错误/软复位回归均通过；甜点区维持 `100,407 cyc / 626.6 MACs/cyc`。相对 P1.1a，55nm 减少 `2,504 DFFs`、`11,374` 个标准单元，逻辑面积减少 `0.0290 mm²`；SS Fmax 仍为 `194.2 MHz`。详见 [BENCHMARKS.md](BENCHMARKS.md)。
 
 - [ ] **P1.3 `Epilogue` 窄浮点化（`uFP24`）+ 推迟 `Aux` 融合读取**
   - **涉及文件**：`rtl/q1_epilogue_pipe.sv`、`rtl/q1_store_engine.sv`、`rtl/q1_fp_math.sv`
   - **问题根因**：
     1. `Epilogue` 出口仅为 `BF16`（7-bit 尾数），但当前实现了全套 32-bit `uFP32`（每路 3 个 5 级加法器 + 3 个 3 级乘法器，且同时例化了 `u_fuse_add` 和 `u_fuse_mul`），总流水深达 **28 级**，独占 **`8,382` DFFs**；
     2. `in_aux_bf16`（64-bit）在第 0 级就与 `Acc` 同拍读入，用移位寄存器空转跨过前 **20 级** 才在 `FUSE` 段使用，仅 `affine_meta_q + act_meta_q` 就消耗 `~1,380` DFFs。
-  - **改进方案**：
-    1. 兑现 `SPEC.md §4.1` 规划，将 `Epilogue` 内部算术裁剪为 **`uFP24`（`1s + 8e + 15m`，保留较 `BF16` 多 8 bit、较 `FP16` 多 5 bit 的保护位，误差 `< 0.5 ULP`）**：乘法缩为 `16×8` / `16×11`（2 级流水），加法对阶/求和/规格化缩为 16-bit（2~3 级流水），总流水深度从 **28 级压至 ~10 级**；
-    2. 将 `Store` 对 `Aux SRAM` 融合矩阵 `aux_mat` 的流式读取推迟至与 `ACT` 段出口对齐，消除 `aux` 跨级移位链（立省 `~1,280` DFFs）。
-  - **预期收益**：节省 **`~4,600 DFFs` + 50% 以上后处理算术面积（55nm 约 `-0.09 mm²`）**，同时缩短每行后处理延迟约 18 拍。
+  - **实施状态**：
+    1. **已完成 P1.3a 窄浮点算术**：Epilogue 的 Scale、Bias、PWL 和 Fuse 运算改用 `uFP24 (1s + 8e + 15m)`；加法/乘法保持原流水级数和 FTZ/RTZ/饱和行为。BF16 输出仍按既有 RNE 转换。不能据格式位宽单独保证多级运算最终误差 `<0.5 ULP`，以端到端误差测试为准。
+    2. **待做 Aux 延迟读取**：仍由 `Store` 在流入口读取并将 Aux 元数据贯穿流水；待单独核对 SRAM 读时序、反压与行边界后再实施。
+  - **P1.3a 验证与实测收益**：v3 simple smoke（含新增 PWL + FUSE_MUL 场景）、软后端、v3 远程软件测试和错误/复位回归均通过；Qwen3-v3 21-token Prefill 与 3-token Decode 均通过。相对 P1.2，55nm 减少 `1,404 DFFs`，逻辑面积减少 `0.0126 mm²`；SS 有效 Fmax 仍为 `194.2 MHz`。详见 [BENCHMARKS.md](BENCHMARKS.md)。
 
 - [ ] **P1.4 `Store` 引擎缓存借用空闲 `Aux SRAM` 高地址区与奇拍时隙**
   - **涉及文件**：`rtl/q1_store_engine.sv`、`rtl/q1_core_top.sv`

@@ -430,18 +430,32 @@ def test_case_3_pwl_silu_fuse_add(sim_bin: Path) -> None:
     ]
     out_mem = run_sim(sim_bin, insns, mem)
 
-    expected = []
+    expected_add = []
+    expected_mul = []
     for m in range(M):
-        row = []
+        row_add = []
+        row_mul = []
         s_a = bf16_bits_to_float(float_to_bf16_bits(act_sc[m]))
         for n in range(N):
             s_w = fp16_bits_to_float(float_to_fp16_bits(w_scale[n]))
             x = sum(act_q[m][k] * w_sign[n][k] for k in range(K)) * s_w * s_a
-            y = silu(x) + bf16_bits_to_float(float_to_bf16_bits(aux_mat[m][n]))
-            row.append(y)
-        expected.append(row)
+            aux = bf16_bits_to_float(float_to_bf16_bits(aux_mat[m][n]))
+            y = silu(x)
+            row_add.append(y + aux)
+            row_mul.append(y * aux)
+        expected_add.append(row_add)
+        expected_mul.append(row_mul)
 
-    check_bf16_matrix("case3_pwl_silu_fuse_add", out_mem, out_addr, M, N, expected, rtol=0.05, atol=0.1)
+    check_bf16_matrix("case3_pwl_silu_fuse_add", out_mem, out_addr, M, N,
+                      expected_add, rtol=0.05, atol=0.1)
+
+    insns_mul = list(insns)
+    insns_mul[5] = enc_store(acc_bank=0, aux_bank=0, rows_m=M, cols_n=N,
+                             dram_dst_addr=out_addr, act_mode=2, fuse_mode=2,
+                             out_fmt=0, pop_prev=1, pop_next=1)
+    out_mem_mul = run_sim(sim_bin, insns_mul, mem)
+    check_bf16_matrix("case3_pwl_silu_fuse_mul", out_mem_mul, out_addr, M, N,
+                      expected_mul, rtol=0.05, atol=0.1)
 
 
 def test_case_4_q8_g128_output_and_pingpong(sim_bin: Path) -> None:

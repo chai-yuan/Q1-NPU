@@ -264,6 +264,174 @@ package q1_fp_math;
         return ufp32_add_finish(ufp32_add_normal(ufp32_add_sum(ufp32_add_align(ufp32_add_prepare(a, b, 1'b0)))));
     endfunction
 
+    // Epilogue-only uFP24: 1 sign, 8 exponent, and 15 fraction bits.
+    typedef struct packed {
+        logic [7:0] exponent;
+        logic sign;
+        logic subtract;
+        logic passthrough;
+    } ufp24_add_control_t;
+
+    typedef struct packed {
+        ufp24_add_control_t control;
+        logic [18:0] hi;
+        logic [18:0] lo;
+        logic [7:0] distance;
+    } ufp24_add_prepare_t;
+
+    typedef struct packed {
+        ufp24_add_control_t control;
+        logic [18:0] hi;
+        logic [18:0] lo;
+    } ufp24_add_align_t;
+
+    typedef struct packed {
+        ufp24_add_control_t control;
+        logic [19:0] magnitude;
+    } ufp24_add_sum_t;
+
+    typedef struct packed {
+        ufp24_add_sum_t sum;
+        logic [4:0] leading_zeros;
+    } ufp24_add_normal_t;
+
+    function automatic logic [23:0] ufp32_to_ufp24(input logic [31:0] value);
+        return {value[31:23], value[22:8]};
+    endfunction
+
+    function automatic logic [31:0] ufp24_to_ufp32(input logic [23:0] value);
+        return {value[23:15], value[14:0], 8'd0};
+    endfunction
+
+    function automatic ufp24_add_prepare_t ufp24_add_prepare(
+        input logic [23:0] a,
+        input logic [23:0] b,
+        input logic        bypass
+    );
+        ufp24_add_prepare_t prepared;
+        logic [23:0] hi, lo;
+        logic a_ge_b;
+
+        a_ge_b = a[22:0] >= b[22:0];
+        if (a[22:15] != b[22:15])
+            a_ge_b = a[22:15] > b[22:15];
+        hi = a_ge_b ? a : b;
+        lo = a_ge_b ? b : a;
+        if (bypass)
+            hi = a;
+        else if ((a[22:15] == 8'd0) && (b[22:15] == 8'd0))
+            hi = '0;
+
+        prepared.control.exponent    = hi[22:15];
+        prepared.control.sign        = hi[23];
+        prepared.control.subtract    = a[23] ^ b[23];
+        prepared.control.passthrough = bypass || (a[22:15] == 8'd0) ||
+                                       (b[22:15] == 8'd0);
+        prepared.hi       = {1'b1, hi[14:0], 3'b000};
+        prepared.lo       = {1'b1, lo[14:0], 3'b000};
+        prepared.distance = a_ge_b ? a[22:15] - b[22:15] : b[22:15] - a[22:15];
+        return prepared;
+    endfunction
+
+    function automatic ufp24_add_align_t ufp24_add_align(input ufp24_add_prepare_t prepared);
+        ufp24_add_align_t aligned;
+        aligned.control = prepared.control;
+        aligned.hi = prepared.hi;
+        aligned.lo = (prepared.distance >= 8'd19) ? 19'd0
+                                                  : (prepared.lo >> prepared.distance[4:0]);
+        return aligned;
+    endfunction
+
+    function automatic ufp24_add_sum_t ufp24_add_sum(input ufp24_add_align_t aligned);
+        ufp24_add_sum_t sum;
+        sum.control = aligned.control;
+        if (aligned.control.passthrough)
+            sum.magnitude = {1'b0, aligned.hi};
+        else if (aligned.control.subtract)
+            sum.magnitude = {1'b0, aligned.hi} - {1'b0, aligned.lo};
+        else
+            sum.magnitude = {1'b0, aligned.hi} + {1'b0, aligned.lo};
+        return sum;
+    endfunction
+
+    function automatic ufp24_add_normal_t ufp24_add_normal(input ufp24_add_sum_t sum);
+        ufp24_add_normal_t normal;
+        logic [18:0] magnitude;
+        logic [4:0] leading;
+        logic found;
+        magnitude = sum.magnitude[18:0];
+        leading = 5'd19;
+        found = 1'b0;
+        for (int i = 18; i >= 0; i--) begin
+            if (!found && magnitude[i]) begin
+                leading = 5'(18 - i);
+                found = 1'b1;
+            end
+        end
+        normal.sum = sum;
+        normal.leading_zeros = leading;
+        return normal;
+    endfunction
+
+    function automatic logic [23:0] ufp24_add_finish(input ufp24_add_normal_t normal);
+        logic [7:0] exponent;
+        logic [8:0] exp_sub;
+        logic [18:0] magnitude;
+        logic [18:0] normalized;
+        magnitude = normal.sum.magnitude[18:0];
+        exponent = normal.sum.control.exponent;
+
+        if (normal.sum.control.passthrough)
+            return {normal.sum.control.sign, exponent, magnitude[17:3]};
+        if (normal.sum.control.subtract) begin
+            exp_sub = {1'b0, exponent} - {4'd0, normal.leading_zeros};
+            normalized = magnitude << normal.leading_zeros;
+            if (magnitude == 19'd0 || exp_sub[8] || exp_sub[7:0] == 8'd0)
+                return 24'd0;
+            return {normal.sum.control.sign, exp_sub[7:0], normalized[17:3]};
+        end
+        if (normal.sum.magnitude[19]) begin
+            if (exponent >= 8'd254)
+                return {normal.sum.control.sign, 8'hFE, 15'h7FFF};
+            return {normal.sum.control.sign, exponent + 8'd1,
+                    normal.sum.magnitude[18:4]};
+        end
+        return {normal.sum.control.sign, exponent, magnitude[17:3]};
+    endfunction
+
+    typedef struct packed {
+        logic [31:0] product;
+        logic signed [9:0] exponent;
+        logic sign;
+        logic is_zero;
+    } ufp24_mul_product_t;
+
+    function automatic ufp24_mul_product_t ufp24_mul_product(
+        input logic [23:0] a,
+        input logic [23:0] b
+    );
+        ufp24_mul_product_t product;
+        product.product  = {1'b1, a[14:0]} * {1'b1, b[14:0]};
+        product.exponent = $signed({2'b00, a[22:15]}) +
+                           $signed({2'b00, b[22:15]}) - 10'sd127;
+        product.sign     = a[23] ^ b[23];
+        product.is_zero  = (a[22:15] == 8'd0) || (b[22:15] == 8'd0);
+        return product;
+    endfunction
+
+    function automatic logic [23:0] ufp24_mul_finish(input ufp24_mul_product_t product);
+        logic signed [9:0] exponent;
+        logic [14:0] fraction;
+        exponent = product.exponent + $signed({9'd0, product.product[31]});
+        if (product.is_zero || exponent <= 10'sd0)
+            return 24'd0;
+        if (exponent >= 10'sd255)
+            return {product.sign, 8'hFE, 15'h7FFF};
+        fraction = product.product[31] ? product.product[30:16]
+                                        : product.product[29:15];
+        return {product.sign, exponent[7:0], fraction};
+    endfunction
+
     typedef struct packed {
         logic [25:0] product;
         logic signed [9:0] exponent;

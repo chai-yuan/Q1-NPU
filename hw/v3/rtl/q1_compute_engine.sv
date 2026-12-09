@@ -137,15 +137,14 @@ module q1_compute_engine #(
     logic                         act_ld_req_done_q;
     logic                         act_rsp_valid_q;
     logic [1:0]                   act_rsp_row_q;
-    logic [2:0]                   act_rsp_slice_q;
     logic                         act_rsp_scale_q;
     logic                         act_capture_valid_q;
     logic [1:0]                   act_capture_row_q;
-    logic [2:0]                   act_capture_slice_q;
     logic                         act_capture_scale_q;
     logic [127:0]                 act_capture_data_q;
     logic [32:0]                  act_capture_scale_data_q;
     logic                         shadow_ready_q;
+    logic                         swap_on_issue_q;
     logic [M_VEC-1:0]             shadow_row_mask_q;
     logic [(M_VEC*K_GROUP*8)-1:0] shadow_row_data_q;
     logic [(M_VEC*32)-1:0]        shadow_row_scale_q;
@@ -184,6 +183,7 @@ module q1_compute_engine #(
     // 4x4 计算微阵列 + 保序元数据 FIFO + 结果写回 FIFO
     // ------------------------------------------------------------------------
     wire                     arr_wgt_ready;
+    logic                    arr_issue_hi_q;
     wire                     arr_out_valid;
     wire [RES_DATAW-1:0]     arr_out_ufp32;
     wire                     arr_busy;
@@ -231,7 +231,7 @@ module q1_compute_engine #(
         .in_ready  (wgt_fifo_in_ready),
         .in_data   ({wgt_rd_data, wgt_lo_pair_q}),
         .out_valid (wgt_fifo_out_valid),
-        .out_ready (arr_issue_fire),
+        .out_ready (arr_issue_hi_q),
         .out_data  (wgt_fifo_out_data),
         .empty     (wgt_fifo_empty),
         .full      (wgt_fifo_full),
@@ -301,7 +301,8 @@ module q1_compute_engine #(
     assign perf_comp_active = arr_active_pulse && !abort;
 
     // ------------------------------------------------------------------------
-    // Acc Bank 交替分配读写时隙，多笔累加可以同时通过浮点流水线。
+    // Acc Bank 交替分配读写时隙。将 16 路结果拆为两个 8 路半区，
+    // 连续两拍经过同一条加法流水线，结果仍在原写时隙前就绪。
     // ------------------------------------------------------------------------
     // Request, SRAM response capture, then five registered adder stages.
     // A read slot reaches writeback seven clocks later, in a write slot.
@@ -309,9 +310,14 @@ module q1_compute_engine #(
     logic                   acc_write_slot_q;
     logic                   acc_head_valid_q;
     logic [RES_FIFO_W-1:0]  acc_head_q;
+    logic [RES_FIFO_W-1:0]  acc_txn_q;
     logic [ACC_STAGES-1:0]  acc_valid_q;
     logic [META_W-1:0]      acc_meta_q [0:ACC_STAGES-1];
-    logic [RES_DATAW-1:0]   acc_new_q, acc_operand_q, acc_old_q;
+    logic [RES_DATAW/2-1:0] acc_old_hi_q;
+    logic [RES_DATAW/2-1:0] acc_low_result_q;
+    logic                   acc_low_launch_q;
+    logic [4:0]             acc_add_low_phase_q;
+    wire  [RES_DATAW/2-1:0] acc_add_result;
 
     wire [ACC_ADDR_W-1:0] head_addr = acc_head_q[RES_DATAW+M_VEC+1 +: ACC_ADDR_W];
     wire [M_VEC-1:0]      head_mask = acc_head_q[RES_DATAW+1 +: M_VEC];
@@ -330,11 +336,19 @@ module q1_compute_engine #(
     wire acc_write = acc_valid_q[ACC_STAGES-1] && !abort && !reset;
     wire acc_pop_res = res_out_valid && (!acc_head_valid_q || acc_issue) && !abort;
 
-    q1_ufp32_add_pipe #(.LANES(M_VEC * N_VEC)) u_acc_add (
-        .clock(clock), .advance(1'b1), .bypass(!acc_meta_q[1][0]),
-        .a(acc_operand_q), .b(acc_old_q), .result(acc_wdata)
+    q1_ufp32_add_pipe #(.LANES(M_VEC * N_VEC / 2)) u_acc_add (
+        .clock(clock), .advance(1'b1),
+        .bypass(!acc_txn_q[RES_DATAW]),
+        .a(acc_low_launch_q
+               ? acc_txn_q[0 +: RES_DATAW/2]
+               : acc_txn_q[RES_DATAW/2 +: RES_DATAW/2]),
+        .b(acc_low_launch_q
+               ? acc_rdata[0 +: RES_DATAW/2]
+               : acc_old_hi_q),
+        .result(acc_add_result)
     );
 
+    assign acc_wdata = {acc_add_result, acc_low_result_q};
     assign acc_bank = acc_bank_q;
     assign acc_en   = acc_write ? write_mask : acc_read ? head_mask : '0;
     assign acc_we   = acc_write ? write_mask : '0;
@@ -345,17 +359,21 @@ module q1_compute_engine #(
             acc_write_slot_q <= 1'b0;
             acc_head_valid_q <= 1'b0;
             acc_valid_q      <= '0;
+            acc_low_launch_q <= 1'b0;
+            acc_add_low_phase_q <= '0;
         end else begin
             acc_write_slot_q <= !acc_write_slot_q;
             acc_valid_q <= {acc_valid_q[ACC_STAGES-2:0], acc_issue};
             if (acc_pop_res || acc_issue) acc_head_valid_q <= acc_pop_res;
+            acc_low_launch_q <= acc_issue;
+            acc_add_low_phase_q <= {acc_add_low_phase_q[3:0], acc_low_launch_q};
         end
         if (acc_pop_res) acc_head_q <= res_out_data;
+        if (acc_issue) acc_txn_q <= acc_head_q;
+        if (acc_low_launch_q) acc_old_hi_q <= acc_rdata[RES_DATAW/2 +: RES_DATAW/2];
+        if (acc_add_low_phase_q[4]) acc_low_result_q <= acc_add_result;
         acc_meta_q[0] <= acc_head_q[RES_DATAW +: META_W];
         for (int s = 1; s < ACC_STAGES; s++) acc_meta_q[s] <= acc_meta_q[s-1];
-        acc_new_q     <= acc_head_q[RES_DATAW-1:0];
-        acc_operand_q <= acc_new_q;
-        acc_old_q     <= acc_rdata;
     end
 
     // ------------------------------------------------------------------------
@@ -375,8 +393,9 @@ module q1_compute_engine #(
                              pf_row_en && (act_ld_slice_q == 3'd0) && !abort;
     assign act_scale_raddr = pf_act_blk;
 
-    // 预留空间检查：当前 FIFO 占用 + 正在返回的 HI 对 < 2 时可发起新的 LO 读
-    wire [2:0] wgt_reserved     = {1'b0, wgt_fifo_count} + {2'd0, wgt_rsp_is_hi_q};
+    // 预留空间检查计入正在返回的 HI 对，并预扣本拍将随阵列高半拍消费的 FIFO 项。
+    wire [2:0] wgt_reserved     = {1'b0, wgt_fifo_count} + {2'd0, wgt_rsp_is_hi_q}
+                                - {2'd0, arr_issue_hi_q};
     wire       wgt_can_start_lo = (state == C_RUN) && wgt_pf_active_q && !wgt_pf_phase_hi_q &&
                                   (wgt_reserved < 3'd2) && !abort;
     wire       wgt_do_hi        = (state == C_RUN) && wgt_pf_active_q && wgt_pf_phase_hi_q && !abort;
@@ -395,7 +414,7 @@ module q1_compute_engine #(
     wire swap_from_idle = (state == C_RUN) && !act_active_valid_q && shadow_ready_q;
     wire swap_on_issue  = (state == C_RUN) && arr_issue_fire && last_ch_of_rg &&
                           !is_last_issue && shadow_ready_q;
-    wire do_shadow_swap = swap_from_idle || swap_on_issue;
+    wire do_shadow_swap = swap_from_idle || swap_on_issue_q;
 
     wire k_round_drained = !arr_busy && meta_empty && res_empty && !acc_head_valid_q && !(|acc_valid_q);
 
@@ -434,9 +453,10 @@ module q1_compute_engine #(
             act_ld_req_done_q    <= 1'b0;
             act_rsp_valid_q      <= 1'b0;
             act_rsp_row_q        <= 2'd0;
-            act_rsp_slice_q      <= 3'd0;
             act_rsp_scale_q      <= 1'b0;
             act_capture_valid_q  <= 1'b0;
+            swap_on_issue_q      <= 1'b0;
+            arr_issue_hi_q       <= 1'b0;
             shadow_ready_q       <= 1'b0;
             shadow_row_mask_q    <= '0;
             shadow_row_data_q    <= '0;
@@ -457,15 +477,25 @@ module q1_compute_engine #(
             shadow_ready_q     <= 1'b0;
             act_rsp_valid_q    <= 1'b0;
             act_capture_valid_q <= 1'b0;
+            swap_on_issue_q    <= 1'b0;
+            arr_issue_hi_q     <= 1'b0;
             wgt_pf_active_q    <= 1'b0;
             wgt_pf_phase_hi_q  <= 1'b0;
             wgt_rsp_is_lo_q    <= 1'b0;
             wgt_rsp_is_hi_q    <= 1'b0;
         end else begin
-            // Capture the SRAM return before driving the wide shadow-row write mux.
+            // Capture SRAM returns into each row's ordered slice shift register.
             if (act_capture_valid_q) begin
-                shadow_row_data_q[(act_capture_row_q * K_GROUP * 8 + act_capture_slice_q * 128) +: 128]
-                    <= act_capture_data_q;
+                for (int ri = 0; ri < M_VEC; ri++) begin
+                    if (act_capture_row_q == 2'(ri)) begin
+                        for (int si = 0; si < 7; si++) begin
+                            shadow_row_data_q[(ri * K_GROUP * 8 + si * 128) +: 128]
+                                <= shadow_row_data_q[(ri * K_GROUP * 8 + (si + 1) * 128) +: 128];
+                        end
+                        shadow_row_data_q[(ri * K_GROUP * 8 + 7 * 128) +: 128]
+                            <= act_capture_data_q;
+                    end
+                end
                 if (act_capture_scale_q) begin
                     shadow_row_scale_q[act_capture_row_q * 32 +: 32] <= act_capture_scale_data_q[31:0];
                     shadow_row_dequant_q[act_capture_row_q]          <= act_capture_scale_data_q[32];
@@ -473,14 +503,14 @@ module q1_compute_engine #(
             end
             act_capture_valid_q      <= act_rsp_valid_q;
             act_capture_row_q        <= act_rsp_row_q;
-            act_capture_slice_q      <= act_rsp_slice_q;
             act_capture_scale_q      <= act_rsp_scale_q;
             act_capture_data_q       <= act_data_rdata;
             act_capture_scale_data_q <= {act_dequant_rdata, act_scale_rdata};
             act_rsp_valid_q <= act_data_ren;
             act_rsp_row_q   <= act_ld_row_q;
-            act_rsp_slice_q <= act_ld_slice_q;
             act_rsp_scale_q <= act_scale_ren;
+            swap_on_issue_q <= swap_on_issue;
+            arr_issue_hi_q  <= arr_issue_fire;
 
             // 1 拍延迟 Wgt SRAM 返回采样（HI 对直接组合拼装压入 u_wgt_fifo）
             if (wgt_rsp_is_lo_q) begin

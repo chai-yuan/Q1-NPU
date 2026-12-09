@@ -144,89 +144,94 @@ module q1_epilogue_pipe #(
 
     // Capture SRAM data and parameters before entering the floating-point stages.
     for (genvar l = 0; l < LANES; l++) begin : g_lane
-        logic [31:0] acc_q, scale_q;
+        logic [23:0] acc_q, scale_q;
         logic [15:0] bias_q [0:MUL_STAGES];
-        wire [31:0] scaled, affine_result;
+        wire [23:0] scaled, affine_result;
 
         always_ff @(posedge clock) begin
             if (affine_advance) begin
-                acc_q     <= in_acc_ufp32[l*32 +: 32];
-                scale_q   <= bf16_to_ufp32(in_scale_bf16[l*16 +: 16]);
+                acc_q     <= ufp32_to_ufp24(in_acc_ufp32[l*32 +: 32]);
+                scale_q   <= ufp32_to_ufp24(bf16_to_ufp32(in_scale_bf16[l*16 +: 16]));
                 bias_q[0] <= in_bias_bf16[l*16 +: 16];
                 for (int s = 1; s <= MUL_STAGES; s++) bias_q[s] <= bias_q[s-1];
             end
         end
 
-        q1_ufp32_mul_pipe #(.COEFF_FRACTION_BITS(7)) u_scale (
+        q1_ufp24_mul_pipe u_scale (
             .clock(clock), .advance(affine_advance), .bypass(!cfg_scale_en),
             .a(acc_q), .b(scale_q), .result(scaled)
         );
-        q1_ufp32_add_pipe u_bias (
+        q1_ufp24_add_pipe u_bias (
             .clock(clock), .advance(affine_advance), .bypass(!cfg_bias_en),
-            .a(scaled), .b(bf16_to_ufp32(bias_q[MUL_STAGES])), .result(affine_result)
+            .a(scaled),
+            .b(ufp32_to_ufp24(bf16_to_ufp32(bias_q[MUL_STAGES]))),
+            .result(affine_result)
         );
 
         logic [6:0] index_q;
-        logic [31:0] entry_q, pwl_arg_q, pwl_k_q;
-        logic [31:0] act_arg_q [0:1];
+        logic [31:0] entry_q;
+        logic [23:0] pwl_arg_q, pwl_k_q;
+        logic [23:0] act_arg_q [0:1];
         logic [15:0] pwl_b_q [0:MUL_STAGES];
-        wire [31:0] pwl_product, act_result;
+        wire [23:0] pwl_product, act_result;
         wire pwl_en = cfg_act_mode == Q1_ACT_MODE_PWL_LUT;
 
         always_ff @(posedge clock) begin
             if (act_advance) begin
-                index_q      <= pwl_index(affine_result);
+                index_q      <= pwl_index(ufp24_to_ufp32(affine_result));
                 act_arg_q[0] <= affine_result;
                 act_arg_q[1] <= act_arg_q[0];
                 entry_q      <= pwl_lut_flat[index_q*32 +: 32];
-                pwl_arg_q    <= (cfg_act_mode == Q1_ACT_MODE_RELU && act_arg_q[1][31])
-                             ? UFP32_ZERO : act_arg_q[1];
-                pwl_k_q      <= fp16_to_ufp32(entry_q[15:0]);
+                pwl_arg_q    <= (cfg_act_mode == Q1_ACT_MODE_RELU && act_arg_q[1][23])
+                             ? 24'd0 : act_arg_q[1];
+                pwl_k_q      <= ufp32_to_ufp24(fp16_to_ufp32(entry_q[15:0]));
                 pwl_b_q[0]   <= entry_q[31:16];
                 for (int s = 1; s <= MUL_STAGES; s++) pwl_b_q[s] <= pwl_b_q[s-1];
             end
         end
 
-        q1_ufp32_mul_pipe #(.COEFF_FRACTION_BITS(10)) u_pwl_mul (
+        q1_ufp24_mul_pipe u_pwl_mul (
             .clock(clock), .advance(act_advance), .bypass(!pwl_en),
             .a(pwl_arg_q), .b(pwl_k_q), .result(pwl_product)
         );
-        q1_ufp32_add_pipe u_pwl_add (
+        q1_ufp24_add_pipe u_pwl_add (
             .clock(clock), .advance(act_advance), .bypass(!pwl_en),
-            .a(pwl_product), .b(fp16_to_ufp32(pwl_b_q[MUL_STAGES])), .result(act_result)
+            .a(pwl_product),
+            .b(ufp32_to_ufp24(fp16_to_ufp32(pwl_b_q[MUL_STAGES]))),
+            .result(act_result)
         );
 
         wire [(LANES*16)-1:0] act_aux = act_meta_q[ACT_STAGES-1].aux;
-        logic [31:0] fuse_arg_q, fuse_aux_q;
-        logic [31:0] fuse_mul_delay_q [0:ADD_STAGES-MUL_STAGES-1];
-        logic [31:0] fused_q, result_q;
+        logic [23:0] fuse_arg_q, fuse_aux_q;
+        logic [23:0] fuse_mul_delay_q [0:ADD_STAGES-MUL_STAGES-1];
+        logic [23:0] fused_q, result_q;
         logic [15:0] bf16_q;
-        wire [31:0] fuse_add, fuse_mul;
+        wire [23:0] fuse_add, fuse_mul;
 
         always_ff @(posedge clock) begin
             if (fuse_advance) begin
                 fuse_arg_q <= act_result;
-                fuse_aux_q <= bf16_to_ufp32(act_aux[l*16 +: 16]);
+                fuse_aux_q <= ufp32_to_ufp24(bf16_to_ufp32(act_aux[l*16 +: 16]));
                 fuse_mul_delay_q[0] <= fuse_mul;
                 for (int s = 1; s < ADD_STAGES-MUL_STAGES; s++) begin
                     fuse_mul_delay_q[s] <= fuse_mul_delay_q[s-1];
                 end
                 fused_q  <= (cfg_fuse_mode == Q1_FUSE_MUL) ? fuse_mul_delay_q[ADD_STAGES-MUL_STAGES-1] : fuse_add;
                 result_q <= fused_q;
-                bf16_q   <= ufp32_to_bf16(fused_q);
+                bf16_q   <= ufp32_to_bf16(ufp24_to_ufp32(fused_q));
             end
         end
 
-        q1_ufp32_add_pipe u_fuse_add (
+        q1_ufp24_add_pipe u_fuse_add (
             .clock(clock), .advance(fuse_advance), .bypass(cfg_fuse_mode != Q1_FUSE_ADD),
             .a(fuse_arg_q), .b(fuse_aux_q), .result(fuse_add)
         );
-        q1_ufp32_mul_pipe #(.COEFF_FRACTION_BITS(7)) u_fuse_mul (
+        q1_ufp24_mul_pipe u_fuse_mul (
             .clock(clock), .advance(fuse_advance), .bypass(1'b0),
             .a(fuse_arg_q), .b(fuse_aux_q), .result(fuse_mul)
         );
 
-        assign out_ufp32[l*32 +: 32] = result_q;
+        assign out_ufp32[l*32 +: 32] = ufp24_to_ufp32(result_q);
         assign out_bf16[l*16 +: 16]  = bf16_q;
     end
 

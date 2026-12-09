@@ -7,9 +7,9 @@ q1_core_array (Q1-NPU v3 4x4 二维十字广播计算微阵列)
 模块职责：
 - 实例化 M_VEC 行 x N_VEC 列 (默认 4x4 = 16) 同构 q1_core_dot，采用非脉动
   十字广播结构与单一锁步控制状态机 (II = 2)，峰值吞吐 1024 MACs/拍。
-- 行向广播：锁存当前 4 行激活 (每行 128x INT8 = 1024-bit) 与行缩放系数
+- 行向广播：接收当前 4 行激活 (每行 128x INT8 = 1024-bit) 与行缩放系数
   row_scale[0..3] / row_dequant[0..3]；偶拍向各行广播低 64 路切片，奇拍广播
-  高 64 路切片。
+  高 64 路切片。外层在奇拍采样完成前保持输入稳定。
 - 列向广播：每 2 拍接收一组 4 通道权重 (4 x 144-bit)，将各列 128-bit 二值符号
   分半拍广播给同列 4 个计算单元，并共享列权重缩放因子。
 - 行反量化：每行用两拍依次处理左右两组通道，拼成完整结果。
@@ -21,7 +21,7 @@ q1_core_array (Q1-NPU v3 4x4 二维十字广播计算微阵列)
   列输入: wgt_group_data[4x144b] = 16b FP16 scale + 128b 二值符号
   +----------------------------------------------------------+
   |                  锁步相位控制 (II = 2)                   |
-  |  lo: 广播低 64 路并锁存高半; hi: 广播锁存的高 64 路      |
+  |  lo: 广播低 64 路; hi: 从稳定输入广播高 64 路             |
   |  wgt_valid -> wgt_ready = ~phase_hi_q                    |
   +-----------------------------+----------------------------+
                                 v
@@ -74,10 +74,6 @@ module q1_core_array #(
     wire _unused_row_mask = &{1'b0, act_row_mask};
 
     logic                                phase_hi_q;
-    logic [(M_VEC*HALF_A_BITS)-1:0]      act_hi_q;
-    logic [(M_VEC*32)-1:0]               act_scale_q;
-    logic [M_VEC-1:0]                    act_dequant_q;
-    logic [(N_VEC*WEIGHT_WIDTH)-1:0]     wgt_group_q;
     logic [3:0]                          inflight_cnt_q;
 
     wire issue_lo = wgt_valid && !phase_hi_q;
@@ -94,8 +90,7 @@ module q1_core_array #(
     logic [15:0]       col_scale_q [0:N_VEC-1];
     logic [HALF_K-1:0] col_bits_q  [0:N_VEC-1];
     for (genvar c = 0; c < N_VEC; c++) begin : g_weight_input
-        wire [WEIGHT_WIDTH-1:0] entry = issue_hi ? wgt_group_q[c*WEIGHT_WIDTH +: WEIGHT_WIDTH]
-                                                 : wgt_group_data[c*WEIGHT_WIDTH +: WEIGHT_WIDTH];
+        wire [WEIGHT_WIDTH-1:0] entry = wgt_group_data[c*WEIGHT_WIDTH +: WEIGHT_WIDTH];
         always_ff @(posedge clock) begin
             col_scale_q[c] <= entry[15:0];
             col_bits_q[c]  <= issue_hi ? entry[16+HALF_K +: HALF_K] : entry[16 +: HALF_K];
@@ -106,12 +101,6 @@ module q1_core_array #(
     generate
         for (r = 0; r < M_VEC; r++) begin : g_row
             wire [HALF_A_BITS-1:0] row_act_lo = act_row_data[(r*K_GROUP*8) +: HALF_A_BITS];
-            wire [HALF_A_BITS-1:0] row_act_hi = act_hi_q[(r*HALF_A_BITS) +: HALF_A_BITS];
-            wire [HALF_A_BITS-1:0] row_act_sel = issue_hi ? row_act_hi : row_act_lo;
-            wire [31:0]            row_scale_sel = issue_hi ? act_scale_q[r*32 +: 32]
-                                                            : act_row_scale[r*32 +: 32];
-            wire                   row_deq_sel   = issue_hi ? act_dequant_q[r]
-                                                            : act_row_dequant[r];
             logic [HALF_A_BITS-1:0] row_act_q;
             logic [31:0] row_scale_q;
             logic row_deq_q;
@@ -119,9 +108,10 @@ module q1_core_array #(
             wire [31:0]  weighted [0:N_VEC-1];
 
             always_ff @(posedge clock) begin
-                row_act_q   <= row_act_sel;
-                row_scale_q <= row_scale_sel;
-                row_deq_q   <= row_deq_sel;
+                row_act_q   <= issue_hi ? act_row_data[(r*K_GROUP*8 + HALF_A_BITS) +: HALF_A_BITS]
+                                         : row_act_lo;
+                row_scale_q <= act_row_scale[r*32 +: 32];
+                row_deq_q   <= act_row_dequant[r];
 
                 // Weight scaling produces either a normal value or canonical zero,
                 // so multiplication by one is an exact bypass for this path.
@@ -176,10 +166,6 @@ module q1_core_array #(
     always_ff @(posedge clock) begin
         if (reset) begin
             phase_hi_q     <= 1'b0;
-            act_hi_q       <= '0;
-            act_scale_q    <= '0;
-            act_dequant_q  <= '0;
-            wgt_group_q    <= '0;
             inflight_cnt_q <= 4'd0;
             unit_in_valid_q <= 1'b0;
             unit_phase_hi_q <= 1'b0;
@@ -191,14 +177,7 @@ module q1_core_array #(
             dot_high_q      <= {dot_high_q[1:0], unit_in_valid_q && unit_phase_hi_q};
             scale_high_q    <= {scale_high_q[1:0], unit_out_valid[0][0]};
             if (issue_lo) begin
-                phase_hi_q    <= 1'b1;
-                wgt_group_q   <= wgt_group_data;
-                act_scale_q   <= act_row_scale;
-                act_dequant_q <= act_row_dequant;
-                for (int ri = 0; ri < M_VEC; ri++) begin
-                    act_hi_q[(ri*HALF_A_BITS) +: HALF_A_BITS]
-                        <= act_row_data[(ri*K_GROUP*8 + HALF_A_BITS) +: HALF_A_BITS];
-                end
+                phase_hi_q <= 1'b1;
             end else if (issue_hi) begin
                 phase_hi_q <= 1'b0;
             end

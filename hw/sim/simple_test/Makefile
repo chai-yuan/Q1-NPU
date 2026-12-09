@@ -22,6 +22,7 @@ build: $(SIM)
 
 $(SIM): $(SIM_RTL) $(CORE_RTL) simple_test_main.cpp Makefile
 	$(VERILATOR) --cc --exe --build --assert -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -j $(JOBS) \
+		-DTARGET_SIM \
 		--Mdir $(BUILD) --top-module bnn_sim_top \
 		-CFLAGS "-std=c++17" \
 		$(SIM_RTL) $(CORE_RTL) simple_test_main.cpp

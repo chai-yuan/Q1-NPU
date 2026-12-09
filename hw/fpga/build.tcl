@@ -23,6 +23,7 @@ proc opt_env {name default} {
     return $default
 }
 
+set hw         [opt_env HW "v3"]
 set part       [req_env PART]
 set top        [req_env TOP]
 set rtl_files  [req_env RTL_FILES]
@@ -39,12 +40,14 @@ catch {set_param general.maxThreads $jobs}
 file mkdir $out_dir
 
 puts "=== Q1-NPU FPGA Vivado Flow ==="
+puts "  HW        : $hw"
 puts "  PART      : $part"
 puts "  TOP       : $top"
 puts "  STAGE     : $stage"
 puts "  OOC       : $ooc"
 puts "  FLATTEN   : $flatten"
 puts "  JOBS      : $jobs"
+puts "  DEFINES   : $defines"
 puts "  OUT_DIR   : $out_dir"
 
 foreach f $rtl_files {
@@ -52,6 +55,9 @@ foreach f $rtl_files {
     read_verilog -sv $f
 }
 read_xdc $xdc_file
+
+# Enable XPM libraries (xpm_memory_spram) in non-project batch flow
+catch {auto_detect_xpm}
 
 set synth_cmd [list synth_design -top $top -part $part -flatten_hierarchy $flatten]
 if {$ooc eq "1"} {
@@ -63,6 +69,30 @@ foreach d $defines {
 
 puts "=== Running: $synth_cmd ==="
 eval $synth_cmd
+
+# Post-synthesis verification: ensure TARGET_FPGA XPM primitives were actually elaborated
+if {[lsearch -exact $defines "TARGET_FPGA"] >= 0} {
+    set bb_cells [get_cells -quiet -hier -filter {IS_BLACKBOX == 1}]
+    if {[llength $bb_cells] > 0} {
+        puts stderr "ERROR: Blackbox cells found after synth_design (XPM library missing?): $bb_cells"
+        exit 1
+    }
+    if {$hw eq "v3"} {
+        set xpm_cells [get_cells -quiet -hier -filter {NAME =~ "*g_fpga_xpm*xpm_memory_base*"}]
+        if {[llength $xpm_cells] == 0} {
+            puts stderr "ERROR: TARGET_FPGA enabled for HW=v3, but NO g_fpga_xpm/xpm_memory_base cells found!"
+            exit 1
+        }
+        puts "=== Verified TARGET_FPGA XPM SRAMs: [llength $xpm_cells] instances ==="
+    }
+    set bram_cells [get_cells -quiet -hier -filter {REF_NAME =~ "RAMB36E2*" || REF_NAME =~ "RAMB18E2*"}]
+    puts "=== Synthesized BRAM primitives: [llength $bram_cells] cells ==="
+    foreach c $bram_cells {
+        set doa_reg [get_property -quiet DOA_REG $c]
+        set wr_mode [get_property -quiet WRITE_MODE_A $c]
+        puts "  BRAM: $c | DOA_REG=$doa_reg | WRITE_MODE_A=$wr_mode"
+    }
+}
 
 report_utilization              -file $out_dir/utilization_synth.rpt
 report_utilization -hierarchical -hierarchical_depth 3 -file $out_dir/utilization_hier_synth.rpt

@@ -36,7 +36,7 @@ OOC             ?= 1
 FLATTEN         ?= rebuilt
 JOBS            ?= 4
 WRITE_DCP       ?= 0
-VERILOG_DEFINES ?=
+VERILOG_DEFINES ?= TARGET_FPGA
 
 # Vivado environment (defaults match headless container server)
 VIVADO_SETTINGS ?= /root/Xilinx/2025.1/Vivado/settings64.sh
@@ -103,6 +103,7 @@ define RUN_VIVADO
 	$(VIVADO_SOURCE) \
 	$(VIVADO_ENV_PREP) \
 	command -v "$(VIVADO)" >/dev/null || { echo "ERROR: vivado not found (checked VIVADO_SETTINGS=$(VIVADO_SETTINGS))" >&2; exit 1; }; \
+	HW="$(HW)" \
 	PART="$(PART)" \
 	TOP="$(TOP)" \
 	RTL_FILES="$(abspath $(RTL_FILES))" \
@@ -165,6 +166,7 @@ print-config:
 		'FLATTEN=$(FLATTEN)' \
 		'JOBS=$(JOBS)' \
 		'WRITE_DCP=$(WRITE_DCP)' \
+		'VERILOG_DEFINES=$(VERILOG_DEFINES)' \
 		'VIVADO_SETTINGS=$(VIVADO_SETTINGS)' \
 		'USE_FAKE_UDEV=$(USE_FAKE_UDEV)' \
 		'RUN=$(RUN)' \

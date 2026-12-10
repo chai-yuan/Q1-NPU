@@ -12,3 +12,6 @@
 	url = https://github.com/openecos-projects/icsprout55-pdk.git
 	branch = ics55-v1
 	ignore = untracked
+[submodule "references/trixium"]
+	path = references/trixium
+	url = https://github.com/enjoy-digital/trixium.git

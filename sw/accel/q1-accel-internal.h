@@ -11,8 +11,6 @@ typedef struct q1_accel_ops Q1_AccelOps;
 /* 各后端自定义句柄结构体的公共首部（确保首字段偏移为 0）。 */
 typedef struct {
     const Q1_AccelOps* ops;
-    Q1_Driver owned_drv;
-    Q1_Status (*close_owned_drv)(Q1_Driver drv);
 } Q1_DeviceHeader;
 
 typedef struct {

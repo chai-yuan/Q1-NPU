@@ -30,10 +30,6 @@ ACCEL_CORE_SRCS := \
 	accel/q1-accel-v3.c \
 	isa/v3/q1-v3-verify.c
 
-ACCEL_HOST_SRCS := \
-	$(ACCEL_CORE_SRCS) \
-	accel/q1-accel-host.c
-
 UTIL_FP_SRCS := \
 	util/q1-fp.c
 
@@ -50,7 +46,7 @@ QWEN3_COMMON_SRCS := \
 HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS)
 HOST_OBJS := $(addprefix $(OBJ_DIR)/,$(HOST_SRCS:.c=.o))
 
-TEST_SRCS := tests/test_q1_stack.c $(DRIVER_SRCS) $(ACCEL_HOST_SRCS) $(UTIL_FP_SRCS)
+TEST_SRCS := tests/test_q1_stack.c $(DRIVER_SRCS) $(ACCEL_CORE_SRCS) $(UTIL_FP_SRCS)
 TEST_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_SRCS:.c=.o))
 TEST_BIN  := $(BUILD_DIR)/tests/test_q1_stack
 

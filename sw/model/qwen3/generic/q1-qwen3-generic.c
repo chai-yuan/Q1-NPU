@@ -3,7 +3,7 @@
  *
  * 特点：
  * - required_hw_id = Q1_HW_ID_ANY，同一份 .so 兼容 soft、hw/v2（以及未来 hw/v3）；
- * - 通过宿主注入的 (drv, drv_ops) 调用 Q1_DeviceWrapDriver，不绑定任何底层传输实现；
+ * - 通过宿主注入的 (drv, drv_ops) 调用 Q1_DeviceOpen，不绑定任何底层传输实现；
  * - 既适合首次上手快速跑通，也作为后续手调专属推理包 (q1v2 / q1v3) 的精度参考基线。
  */
 
@@ -25,7 +25,7 @@ static Q1_Status generic_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     *out_ctx = NULL;
 
     Q1_Device dev = NULL;
-    Q1_Status st = Q1_DeviceWrapDriver(drv, drv_ops, &dev);
+    Q1_Status st = Q1_DeviceOpen(drv, drv_ops, &dev);
     if (st != Q1_OK)
         return st;
 

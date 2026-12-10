@@ -236,7 +236,7 @@ static inline const Q1_AccelOps* obj_ops(const void* obj) {
     return obj ? ((const Q1_ObjHeader*)obj)->ops : NULL;
 }
 
-Q1_Status Q1_DeviceWrapDriver(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device* out_device) {
+Q1_Status Q1_DeviceOpen(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device* out_device) {
     if (!out_device)
         return Q1_EINVAL;
     *out_device = NULL;
@@ -263,13 +263,8 @@ Q1_Status Q1_DeviceWrapDriver(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device
 Q1_Status Q1_DeviceClose(Q1_Device device) {
     if (!device)
         return Q1_EINVAL;
-    Q1_DeviceHeader hdr = *(const Q1_DeviceHeader*)device;
-    Q1_Status st = hdr.ops->device_close(device);
-    if (st != Q1_OK)
-        return st;
-    if (hdr.owned_drv && hdr.close_owned_drv)
-        return hdr.close_owned_drv(hdr.owned_drv);
-    return Q1_OK;
+    const Q1_AccelOps* ops = dev_ops(device);
+    return ops ? ops->device_close(device) : Q1_EINVAL;
 }
 
 Q1_Status Q1_DeviceGetCaps(Q1_Device device, Q1_Caps* out_caps) {

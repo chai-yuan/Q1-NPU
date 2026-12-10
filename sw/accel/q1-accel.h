@@ -197,18 +197,12 @@ typedef struct {
 /* ---------------- 设备管理 ---------------- */
 
 /*
- * 便捷宿主入口：根据环境变量 Q1_BACKEND ("soft" / "remote"，默认 "soft") 打开设备；
- * 若使用硬件驱动，由本设备拥有并在 Q1_DeviceClose 时自动关闭底层驱动。
- */
-Q1_Status Q1_DeviceOpen(uint32_t device_index, Q1_Device* out_device);
-
-/*
- * 依赖倒置入口（推荐供模型推理包 .so 使用）：
- * - drv == NULL：自动选择纯软件参考后端 (soft)；
+ * 统一逻辑计算设备打开入口（依赖倒置）：
+ * - drv == NULL：自动选择纯软件参考/通用 CPU 后端 (soft)；
  * - drv != NULL：自动读取 drv_ops->get_info(drv) 的 hw_id 路由至对应硬件后端 (v2 / v3)；
- * 本设备不拥有 drv 的生命周期，Q1_DeviceClose 不会关闭 drv。
+ * 本设备不拥有 drv 的生命周期，Q1_DeviceClose 不会关闭 drv（由调用方自行管理 Q1_DrvOpen / Q1_DrvClose）。
  */
-Q1_Status Q1_DeviceWrapDriver(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device* out_device);
+Q1_Status Q1_DeviceOpen(Q1_Driver drv, const Q1_DrvOps* drv_ops, Q1_Device* out_device);
 
 /* 仍存在未销毁的 Weight、Buffer 或 Cmd 时返回 Q1_EBUSY。 */
 Q1_Status Q1_DeviceClose(Q1_Device device);

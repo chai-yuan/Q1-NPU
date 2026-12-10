@@ -366,8 +366,16 @@ static void check_perf_counters(Q1_Device dev) {
 }
 
 int main(void) {
+    Q1_Driver drv = NULL;
+    const Q1_DrvOps* drv_ops = NULL;
+    const char* backend = getenv("Q1_BACKEND");
+    if (backend && (strcmp(backend, "remote") == 0 || strcmp(backend, "hw") == 0)) {
+        CHECK(Q1_DrvOpen(0, &drv) == Q1_OK);
+        drv_ops = Q1_DrvGetOps();
+    }
+
     Q1_Device dev = NULL;
-    CHECK(Q1_DeviceOpen(0, &dev) == Q1_OK);
+    CHECK(Q1_DeviceOpen(drv, drv_ops, &dev) == Q1_OK);
 
     test_bf16_matmul_and_cmd(dev);
     test_q8_g128_multitile(dev);
@@ -381,6 +389,8 @@ int main(void) {
     }
 
     CHECK(Q1_DeviceClose(dev) == Q1_OK);
+    if (drv)
+        CHECK(Q1_DrvClose(drv) == Q1_OK);
     printf("PASS: test_q1_stack all BF16 & Q8_G128 checks succeeded.\n");
     return 0;
 }

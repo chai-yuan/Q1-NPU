@@ -173,8 +173,8 @@ module q1_sram_1rw_wrapper #(
     // - 其余大容量存储体显式映射为 block RAM（WRITE_MODE_A = no_change，最低功耗与最佳时序）
     // - READ_LATENCY = 1 对应 DOA_REG = 0；READ_LATENCY = 2 对应启用 BRAM 硬核输出寄存器 DOA_REG = 1
     localparam bit          FPGA_USE_DIST     = (DEPTH <= 128);
-    localparam string       FPGA_MEM_PRIM     = FPGA_USE_DIST ? "distributed" : "block";
-    localparam string       FPGA_WRITE_MODE   = FPGA_USE_DIST ? "read_first"  : "no_change";
+    localparam int unsigned FPGA_MEM_PRIM     = FPGA_USE_DIST ? 1 : 2;  // 1=distributed, 2=block
+    localparam int unsigned FPGA_WRITE_MODE   = FPGA_USE_DIST ? 1 : 2;  // 1=read_first, 2=no_change
     localparam int unsigned FPGA_BYTE_WR_W    = USE_WSTRB ? 8 : DATA_WIDTH;
     localparam int unsigned FPGA_WEA_W        = USE_WSTRB ? STRB_WIDTH : 1;
 

@@ -82,6 +82,9 @@ typedef struct {
     int use_chat_template;     /* 非 0 时自动包裹 Qwen3 <|im_start|> 单轮对话与免思考模板 */
     float temperature;         /* <= 0.0f 表示确定性贪心解码 (argmax) */
     float top_p;               /* (0.0f, 1.0f]，核采样阈值（temperature > 0 时生效，默认 0.9f） */
+    uint32_t top_k;            /* Top-K 截断数量；0 表示不启用（temperature > 0 时生效，默认 40） */
+    float repeat_penalty;      /* 重复惩罚系数；<= 1.0f 表示不启用（默认 1.1f） */
+    uint32_t repeat_last_n;    /* 重复惩罚回看窗口长度（默认 64） */
     uint64_t seed;             /* 随机种子（temperature > 0 时生效） */
 } Q1_Qwen3GenParams;
 
@@ -92,6 +95,9 @@ static inline void Q1_Qwen3GenParamsInit(Q1_Qwen3GenParams* params) {
     params->use_chat_template = 0;
     params->temperature       = 0.0f;
     params->top_p             = 0.9f;
+    params->top_k             = 40u;
+    params->repeat_penalty    = 1.1f;
+    params->repeat_last_n     = 64u;
     params->seed              = 42ull;
 }
 

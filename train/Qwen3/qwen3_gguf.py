@@ -44,6 +44,27 @@ SPECIAL_TOKENS = (
     ("</think>", 4),
 )
 
+QWEN3_CHAT_TEMPLATE = (
+    "{%- for message in messages %}\n"
+    "{{- '<|im_start|>' + message['role'] + '\\n' }}\n"
+    "{%- if message['role'] == 'assistant' %}\n"
+    "{{- '<think>\\n\\n</think>\\n\\n' + message['content'] + '<|im_end|>\\n' }}\n"
+    "{%- else %}\n"
+    "{{- message['content'] + '<|im_end|>\\n' }}\n"
+    "{%- endif %}\n"
+    "{%- endfor %}\n"
+    "{%- if add_generation_prompt %}\n"
+    "{{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}\n"
+    "{%- endif %}"
+)
+
+DEFAULT_CHAT_SAMPLING = {
+    "top_k": 40,
+    "top_p": 0.9,
+    "min_p": 0.0,
+    "temp": 0.6,
+}
+
 
 @dataclass(frozen=True)
 class Qwen3Config:
@@ -167,7 +188,7 @@ def load_tokenizer_json(path, eos_token="<|endoftext|>"):
     return TokenizerData(tokens, token_types, merges, eos_id)
 
 
-def add_tokenizer_metadata(writer, tokenizer):
+def add_tokenizer_metadata(writer, tokenizer, chat_template=None):
     writer.add_string("tokenizer.ggml.model", "gpt2")
     writer.add_string("tokenizer.ggml.pre", "qwen2")
     writer.add_string_array("tokenizer.ggml.tokens", tokenizer.tokens)
@@ -175,11 +196,22 @@ def add_tokenizer_metadata(writer, tokenizer):
     writer.add_string_array("tokenizer.ggml.merges", tokenizer.merges)
     writer.add_u32("tokenizer.ggml.eos_token_id", tokenizer.eos_id)
     writer.add_bool("tokenizer.ggml.add_bos_token", False)
+    if chat_template:
+        writer.add_string("tokenizer.chat_template", chat_template)
 
 
-def add_qwen3_metadata(writer, config, name, tokenizer):
+def add_qwen3_metadata(writer, config, name, tokenizer, chat_template=None, sampling=None):
     writer.add_string("general.architecture", "qwen3")
     writer.add_string("general.type", "model")
+    if sampling:
+        if "top_k" in sampling:
+            writer.add_u32("general.sampling.top_k", sampling["top_k"])
+        if "top_p" in sampling:
+            writer.add_f32("general.sampling.top_p", sampling["top_p"])
+        if "min_p" in sampling:
+            writer.add_f32("general.sampling.min_p", sampling["min_p"])
+        if "temp" in sampling:
+            writer.add_f32("general.sampling.temp", sampling["temp"])
     writer.add_string("general.name", name)
     writer.add_string("general.size_label", f"{config.parameter_count / 1e6:.1f}M")
     writer.add_u32("general.quantization_version", 2)
@@ -202,7 +234,7 @@ def add_qwen3_metadata(writer, config, name, tokenizer):
         "qwen3.rope.scaling.original_context_length",
         config.max_position_embeddings,
     )
-    add_tokenizer_metadata(writer, tokenizer)
+    add_tokenizer_metadata(writer, tokenizer, chat_template=chat_template)
 
 
 class GGUFWriter:
@@ -434,7 +466,15 @@ def export_untrained(config, path, seed=20261025, name="qwen3-tiny"):
     return Path(path)
 
 
-def export_trained(config, path, state_dict, tokenizer, name="qwen3-zh"):
+def export_trained(
+    config,
+    path,
+    state_dict,
+    tokenizer,
+    name="qwen3-zh",
+    chat_template=None,
+    sampling=None,
+):
     config.validate()
     if len(tokenizer.tokens) != config.vocab_size:
         raise ValueError(
@@ -453,7 +493,14 @@ def export_trained(config, path, state_dict, tokenizer, name="qwen3-zh"):
         return tensor
 
     writer = GGUFWriter()
-    add_qwen3_metadata(writer, config, name, tokenizer)
+    add_qwen3_metadata(
+        writer,
+        config,
+        name,
+        tokenizer,
+        chat_template=chat_template,
+        sampling=sampling,
+    )
 
     def add_f32(name, key, count):
         writer.add_tensor(

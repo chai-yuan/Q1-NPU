@@ -35,6 +35,10 @@ typedef struct {
     uint32_t batch_len;
     Q1_DType dtype;
     float temp;
+    float top_p;
+    uint32_t top_k;
+    float rep_penalty;
+    uint64_t seed;
     int chat;
     int show_stats;
 } CliArgs;
@@ -52,6 +56,10 @@ static void print_usage(const char* prog) {
             "  --chat                Wrap prompt with model chat template\n"
             "  --dtype f32|bf16|f16  Activation/output dtype (default: bf16)\n"
             "  --temp FLOAT          Sampling temperature, 0 for greedy (default: 0)\n"
+            "  --top-k N             Top-K cutoff when temp > 0, 0 to disable (default: 40)\n"
+            "  --top-p FLOAT         Nucleus top-p when temp > 0 (default: 0.9)\n"
+            "  --rep-penalty FLOAT   Repetition penalty, 1.0 to disable (default: 1.1)\n"
+            "  --seed N              Sampling RNG seed (default: 42)\n"
             "  --stats               Print NPU/CPU breakdown & hardware cycle stats\n",
             prog);
 }
@@ -70,10 +78,14 @@ static int parse_u32(const char* s, uint32_t* out) {
 
 static int parse_args(int argc, char** argv, CliArgs* a) {
     memset(a, 0, sizeof *a);
-    a->steps   = 40u;
-    a->ctx_len = 1024u;
-    a->dtype   = Q1_DTYPE_BF16;
-    a->temp    = 0.0f;
+    a->steps       = 40u;
+    a->ctx_len     = 1024u;
+    a->dtype       = Q1_DTYPE_BF16;
+    a->temp        = 0.0f;
+    a->top_p       = 0.9f;
+    a->top_k       = 40u;
+    a->rep_penalty = 1.1f;
+    a->seed        = 42ull;
 
     const char* env_be = getenv("Q1_BACKEND");
     a->backend = (env_be && *env_be) ? env_be : "soft";
@@ -106,6 +118,20 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
             char* end = NULL;
             a->temp = strtof(argv[++i], &end);
             if (!end || *end != '\0') return 0;
+        } else if (strcmp(arg, "--top-k") == 0 && i + 1 < argc) {
+            if (!parse_u32(argv[++i], &a->top_k)) return 0;
+        } else if (strcmp(arg, "--top-p") == 0 && i + 1 < argc) {
+            char* end = NULL;
+            a->top_p = strtof(argv[++i], &end);
+            if (!end || *end != '\0') return 0;
+        } else if (strcmp(arg, "--rep-penalty") == 0 && i + 1 < argc) {
+            char* end = NULL;
+            a->rep_penalty = strtof(argv[++i], &end);
+            if (!end || *end != '\0') return 0;
+        } else if (strcmp(arg, "--seed") == 0 && i + 1 < argc) {
+            uint32_t s32 = 0;
+            if (!parse_u32(argv[++i], &s32)) return 0;
+            a->seed = (uint64_t)s32;
         } else if (arg[0] != '-') {
             if (!a->pkg_path)
                 a->pkg_path = arg;
@@ -373,6 +399,10 @@ int main(int argc, char** argv) {
         gp.max_new_tokens    = args.steps;
         gp.use_chat_template = args.chat;
         gp.temperature       = args.temp;
+        gp.top_p             = args.top_p;
+        gp.top_k             = args.top_k;
+        gp.repeat_penalty    = args.rep_penalty;
+        gp.seed              = args.seed;
 
         const char* prompt = args.prompt ? args.prompt : "春天";
         if (ops->generate(model, prompt, &gp, on_token_stdout, NULL, NULL) != Q1_OK) {

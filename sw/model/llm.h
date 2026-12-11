@@ -54,6 +54,9 @@ typedef struct {
     int      use_chat_template;
     float    temperature;
     float    top_p;
+    uint32_t top_k;
+    float    repeat_penalty;
+    uint32_t repeat_last_n;
     uint64_t seed;
 } Q1_LlmGenParams;
 
@@ -64,6 +67,9 @@ static inline void Q1_LlmGenParamsInit(Q1_LlmGenParams* params) {
     params->use_chat_template = 0;
     params->temperature       = 0.0f;
     params->top_p             = 0.9f;
+    params->top_k             = 40u;
+    params->repeat_penalty    = 1.1f;
+    params->repeat_last_n     = 64u;
     params->seed              = 42ull;
 }
 

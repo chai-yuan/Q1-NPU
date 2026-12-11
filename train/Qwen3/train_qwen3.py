@@ -27,7 +27,13 @@ import torch.nn.functional as F
 from tokenizers import Tokenizer
 
 from prepare_minimind_data import format_chat_prompt
-from qwen3_gguf import Qwen3Config, export_trained, load_tokenizer_json
+from qwen3_gguf import (
+    DEFAULT_CHAT_SAMPLING,
+    QWEN3_CHAT_TEMPLATE,
+    Qwen3Config,
+    export_trained,
+    load_tokenizer_json,
+)
 from qwen3_torch import Qwen3Model
 
 BASE = Path(__file__).resolve().parent
@@ -376,13 +382,30 @@ def atomic_save_checkpoint(
     os.replace(tmp, path)
 
 
-def export_model(model, config, tokenizer_path, out_path, name, eos_token):
+def export_model(
+    model,
+    config,
+    tokenizer_path,
+    out_path,
+    name,
+    eos_token,
+    chat_template=None,
+    sampling=None,
+):
     tokenizer = load_tokenizer_json(tokenizer_path, eos_token=eos_token)
     if len(tokenizer.tokens) != config.vocab_size:
         raise ValueError("tokenizer and model vocabulary sizes differ")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    export_trained(config, tmp, model.export_state(), tokenizer, name=name)
+    export_trained(
+        config,
+        tmp,
+        model.export_state(),
+        tokenizer,
+        name=name,
+        chat_template=chat_template,
+        sampling=sampling,
+    )
     os.replace(tmp, out_path)
     print(
         f"exported {out_path} ({out_path.stat().st_size / 1e6:.2f} MB, eos={eos_token}:{tokenizer.eos_id})",
@@ -568,6 +591,7 @@ def main():
             return
         default_name = f"qwen3-zh-{args.preset}-{args.mode}.gguf"
         out_path = args.export or (args.out_dir / default_name)
+        is_chat = args.mode == "sft"
         export_model(
             raw_model,
             config,
@@ -575,6 +599,8 @@ def main():
             out_path,
             name=f"qwen3-zh-{args.preset}-{args.mode}",
             eos_token=args.eos_token,
+            chat_template=QWEN3_CHAT_TEMPLATE if is_chat else None,
+            sampling=DEFAULT_CHAT_SAMPLING if is_chat else None,
         )
 
     if args.export_only:

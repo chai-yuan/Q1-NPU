@@ -1630,8 +1630,65 @@ static uint64_t xorshift64(uint64_t* state) {
     return x;
 }
 
+typedef struct {
+    float    logit;
+    uint32_t id;
+} SampleCand;
+
+static int cmp_cand_desc(const void* a, const void* b) {
+    const SampleCand* ca = (const SampleCand*)a;
+    const SampleCand* cb = (const SampleCand*)b;
+    if (ca->logit < cb->logit)
+        return 1;
+    if (ca->logit > cb->logit)
+        return -1;
+    return (ca->id > cb->id) - (ca->id < cb->id);
+}
+
+static void heap_sift_down(SampleCand* h, uint32_t n, uint32_t idx) {
+    for (;;) {
+        uint32_t left = idx * 2u + 1u;
+        if (left >= n)
+            break;
+        uint32_t smallest = left;
+        uint32_t right = left + 1u;
+        if (right < n && h[right].logit < h[left].logit)
+            smallest = right;
+        if (h[idx].logit <= h[smallest].logit)
+            break;
+        SampleCand tmp = h[idx];
+        h[idx] = h[smallest];
+        h[smallest] = tmp;
+        idx = smallest;
+    }
+}
+
+static void apply_repeat_penalty(float* logits, uint32_t vocab_size,
+                                 const int32_t* recent, uint32_t recent_len,
+                                 float penalty) {
+    if (penalty <= 1.0f || !recent || recent_len == 0u)
+        return;
+    for (uint32_t i = 0; i < recent_len; i++) {
+        int32_t tok = recent[i];
+        if (tok < 0 || (uint32_t)tok >= vocab_size)
+            continue;
+        int seen = 0;
+        for (uint32_t j = 0; j < i; j++) {
+            if (recent[j] == tok) {
+                seen = 1;
+                break;
+            }
+        }
+        if (seen)
+            continue;
+        float v = logits[tok];
+        logits[tok] = (v > 0.0f) ? (v / penalty) : (v * penalty);
+    }
+}
+
 static int32_t sample_token(struct q1_llm_ctx* ctx, const float* logits,
-                            float temperature, float top_p, uint64_t* rng) {
+                            float temperature, uint32_t top_k, float top_p,
+                            uint64_t* rng) {
     uint32_t V = ctx->cfg.vocab_size;
     if (temperature <= 0.0f) {
         uint32_t best = 0;
@@ -1642,43 +1699,82 @@ static int32_t sample_token(struct q1_llm_ctx* ctx, const float* logits,
         return (int32_t)best;
     }
 
-    float inv_temp = 1.0f / temperature;
-    float max_l = logits[0] * inv_temp;
-    for (uint32_t i = 1; i < V; i++) {
-        float v = logits[i] * inv_temp;
-        if (v > max_l)
-            max_l = v;
+    uint32_t n_cand = (top_k > 0u && top_k < V) ? top_k : V;
+    SampleCand stack_cands[256];
+    SampleCand* cands = stack_cands;
+    if (n_cand > 256u) {
+        cands = malloc((size_t)n_cand * sizeof(SampleCand));
+        if (!cands) {
+            uint32_t best = 0;
+            for (uint32_t i = 1; i < V; i++) {
+                if (logits[i] > logits[best])
+                    best = i;
+            }
+            return (int32_t)best;
+        }
     }
 
+    if (n_cand < V) {
+        for (uint32_t i = 0; i < n_cand; i++) {
+            cands[i].logit = logits[i];
+            cands[i].id    = i;
+        }
+        for (uint32_t i = n_cand / 2u; i > 0u; i--)
+            heap_sift_down(cands, n_cand, i - 1u);
+        for (uint32_t i = n_cand; i < V; i++) {
+            if (logits[i] > cands[0].logit) {
+                cands[0].logit = logits[i];
+                cands[0].id    = i;
+                heap_sift_down(cands, n_cand, 0u);
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < V; i++) {
+            cands[i].logit = logits[i];
+            cands[i].id    = i;
+        }
+    }
+    qsort(cands, n_cand, sizeof(SampleCand), cmp_cand_desc);
+
+    float inv_temp = 1.0f / temperature;
+    float max_l = cands[0].logit * inv_temp;
     float* probs = ctx->sample_logits;
     float sum = 0.0f;
-    for (uint32_t i = 0; i < V; i++) {
-        probs[i] = expf(logits[i] * inv_temp - max_l);
+    for (uint32_t i = 0; i < n_cand; i++) {
+        probs[i] = expf(cands[i].logit * inv_temp - max_l);
         sum += probs[i];
     }
 
-    float r = (float)((xorshift64(rng) >> 11) * (1.0 / 9007199254740992.0));
-    if (top_p > 0.0f && top_p < 1.0f) {
-        float inv_sum = 1.0f / sum;
-        float cutoff = (1.0f - top_p) / (float)V;
-        float kept_sum = 0.0f;
-        for (uint32_t i = 0; i < V; i++) {
-            float p = probs[i] * inv_sum;
-            probs[i] = (p >= cutoff) ? p : 0.0f;
-            kept_sum += probs[i];
+    uint32_t n_keep = n_cand;
+    float kept_sum = sum;
+    if (top_p > 0.0f && top_p < 1.0f && sum > 0.0f) {
+        float cutoff = top_p * sum;
+        float acc = 0.0f;
+        n_keep = 0u;
+        for (uint32_t i = 0; i < n_cand; i++) {
+            acc += probs[i];
+            n_keep = i + 1u;
+            if (acc >= cutoff)
+                break;
         }
-        if (kept_sum > 0.0f)
-            sum = kept_sum;
+        kept_sum = acc;
     }
 
-    float target = r * sum;
+    float r = (float)((xorshift64(rng) >> 11) * (1.0 / 9007199254740992.0));
+    float target = r * kept_sum;
     float cdf = 0.0f;
-    for (uint32_t i = 0; i < V; i++) {
+    int32_t picked = (int32_t)cands[n_keep - 1u].id;
+    for (uint32_t i = 0; i < n_keep; i++) {
         cdf += probs[i];
-        if (cdf >= target)
-            return (int32_t)i;
+        if (cdf >= target) {
+            picked = (int32_t)cands[i].id;
+            break;
+        }
     }
-    return (int32_t)(V - 1u);
+
+    if (cands != stack_cands)
+        free(cands);
+    return picked;
 }
 
 static Q1_Status q1v3_generate(Q1_LlmCtx ctx, const char* prompt, const Q1_LlmGenParams* params,
@@ -1740,23 +1836,51 @@ static Q1_Status q1v3_generate(Q1_LlmCtx ctx, const char* prompt, const Q1_LlmGe
     }
 
     st = q1v3_forward(ctx, ids, prompt_len, gp.max_new_tokens > 0 ? logits : NULL);
-    free(ids);
     if (st != Q1_OK) {
+        free(ids);
         free(logits);
         return st;
     }
 
+    uint32_t rep_win = (gp.repeat_penalty > 1.0f && gp.repeat_last_n > 0u) ? gp.repeat_last_n : 0u;
+    int32_t* recent = NULL;
+    uint32_t recent_len = 0u;
+    uint32_t recent_pos = 0u;
+    if (rep_win > 0u) {
+        recent = malloc((size_t)rep_win * sizeof(int32_t));
+        if (recent) {
+            uint32_t start = prompt_len > rep_win ? (prompt_len - rep_win) : 0u;
+            for (uint32_t i = start; i < prompt_len; i++) {
+                recent[recent_pos] = ids[i];
+                recent_pos = (recent_pos + 1u) % rep_win;
+                if (recent_len < rep_win)
+                    recent_len++;
+            }
+        }
+    }
+    free(ids);
+
     uint64_t rng = gp.seed;
     uint32_t generated = 0;
     for (uint32_t step = 0; step < gp.max_new_tokens; step++) {
-        int32_t next = sample_token(ctx, logits, gp.temperature, gp.top_p, &rng);
+        if (recent)
+            apply_repeat_penalty(logits, ctx->cfg.vocab_size, recent, recent_len, gp.repeat_penalty);
+        int32_t next = sample_token(ctx, logits, gp.temperature, gp.top_k, gp.top_p, &rng);
         if (Q1_BpeIsEog(ctx->bpe, next))
             break;
+
+        if (recent) {
+            recent[recent_pos] = next;
+            recent_pos = (recent_pos + 1u) % rep_win;
+            if (recent_len < rep_win)
+                recent_len++;
+        }
 
         const char* piece = NULL;
         size_t piece_len  = 0;
         st = Q1_BpeDecodeToken(ctx->bpe, next, &piece, &piece_len);
         if (st != Q1_OK) {
+            free(recent);
             free(logits);
             return set_err(st, "BPE decode failed");
         }
@@ -1770,11 +1894,13 @@ static Q1_Status q1v3_generate(Q1_LlmCtx ctx, const char* prompt, const Q1_LlmGe
 
         st = q1v3_forward(ctx, &next, 1u, logits);
         if (st != Q1_OK) {
+            free(recent);
             free(logits);
             return st;
         }
     }
 
+    free(recent);
     free(logits);
     if (out_generated)
         *out_generated = generated;

@@ -128,6 +128,9 @@ static Q1_Status generic_generate(Q1_LlmCtx ctx, const char* prompt, const Q1_Ll
         gp.use_chat_template = params->use_chat_template;
         gp.temperature       = params->temperature;
         gp.top_p             = params->top_p;
+        gp.top_k             = params->top_k;
+        gp.repeat_penalty    = params->repeat_penalty;
+        gp.repeat_last_n     = params->repeat_last_n;
         gp.seed              = params->seed;
     }
     return Q1_Qwen3Generate(ctx->model, prompt, &gp, on_token, user_data, out_generated);

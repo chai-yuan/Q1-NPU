@@ -4,22 +4,26 @@
  * 用法：
  *   ./q1-infer PKG.so MODEL.gguf [options]
  *   ./q1-infer --backend remote build/models/q1_qwen3_generic.so qwen3-zh-nano-sft.gguf --stats
+ *   ./q1-infer build/models/q1_mae_generic.so mae.gguf --input in.jpg --output out.png --grid cmp.png --stats
  *
  * 设计特点：
  * 1. 宿主负责打开底层 driver（--backend soft|remote，默认 soft），
  *    并将 (Q1_Driver, const Q1_DrvOps*) 注入 .so 推理包，推理包不绑死传输层；
  * 2. 通过 model/model.h 校验 ABI 版本、任务类型与硬件 CORE_ID 匹配，防止错配跑飞；
- * 3. 面向 model/llm.h 统一调度任意自回归 LLM 推理包（generic / q1v2 / q1v3 ...）。
+ * 3. 按 task_kind 自动路由至 model/llm.h (Q1_TASK_LLM) 或 model/img2img.h (Q1_TASK_IMG2IMG)。
  */
 
 #define _POSIX_C_SOURCE 200809L
 
 #include "driver/q1-driver.h"
+#include "model/img2img.h"
 #include "model/llm.h"
+#include "util/q1-imgio.h"
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +32,7 @@ typedef struct {
     const char* pkg_path;
     const char* model_path;
     const char* backend;
+    /* LLM options */
     const char* prompt;
     const char* ids_path;
     uint32_t steps;
@@ -40,27 +45,40 @@ typedef struct {
     float rep_penalty;
     uint64_t seed;
     int chat;
+    /* Img2Img options */
+    const char* input_path;
+    const char* output_path;
+    const char* grid_path;
+    float mask_ratio;
+    int composite_visible;
     int show_stats;
 } CliArgs;
 
 static void print_usage(const char* prog) {
     fprintf(stderr,
             "Usage: %s PKG.so MODEL.gguf [options]\n"
-            "Options:\n"
+            "Common options:\n"
             "  --backend soft|remote Device backend (default: $Q1_BACKEND or soft)\n"
+            "  --batch N             Max GEMM batch size (default: auto tile_m)\n"
+            "  --dtype f32|bf16|f16  Activation/output dtype (default: bf16)\n"
+            "  --seed N              RNG seed (default: 42)\n"
+            "  --stats               Print NPU/CPU breakdown & hardware cycle stats\n"
+            "LLM options (Q1_TASK_LLM):\n"
             "  --prompt TEXT         Input prompt text (default: \"春天\")\n"
             "  --ids FILE            Read whitespace-separated token IDs from file\n"
             "  --steps N             Max new tokens to generate (default: 40)\n"
             "  --ctx N               KV cache capacity (default: 1024)\n"
-            "  --batch N             Max prefill GEMM batch size (default: auto tile_m)\n"
             "  --chat                Wrap prompt with model chat template\n"
-            "  --dtype f32|bf16|f16  Activation/output dtype (default: bf16)\n"
             "  --temp FLOAT          Sampling temperature, 0 for greedy (default: 0)\n"
             "  --top-k N             Top-K cutoff when temp > 0, 0 to disable (default: 40)\n"
             "  --top-p FLOAT         Nucleus top-p when temp > 0 (default: 0.9)\n"
             "  --rep-penalty FLOAT   Repetition penalty, 1.0 to disable (default: 1.1)\n"
-            "  --seed N              Sampling RNG seed (default: 42)\n"
-            "  --stats               Print NPU/CPU breakdown & hardware cycle stats\n",
+            "Img2Img options (Q1_TASK_IMG2IMG):\n"
+            "  --input FILE          Input image (PNG/JPG/BMP/PPM)\n"
+            "  --output FILE         Output image path (default: mae_out.png)\n"
+            "  --grid FILE           Optional side-by-side Original|Masked|Output image\n"
+            "  --mask-ratio FLOAT    Random patch mask ratio in [0, 1) (default: 0.5)\n"
+            "  --no-composite        Output pure model prediction without visible-patch copy\n",
             prog);
 }
 
@@ -78,14 +96,16 @@ static int parse_u32(const char* s, uint32_t* out) {
 
 static int parse_args(int argc, char** argv, CliArgs* a) {
     memset(a, 0, sizeof *a);
-    a->steps       = 40u;
-    a->ctx_len     = 1024u;
-    a->dtype       = Q1_DTYPE_BF16;
-    a->temp        = 0.0f;
-    a->top_p       = 0.9f;
-    a->top_k       = 40u;
-    a->rep_penalty = 1.1f;
-    a->seed        = 42ull;
+    a->steps             = 40u;
+    a->ctx_len           = 1024u;
+    a->dtype             = Q1_DTYPE_BF16;
+    a->temp              = 0.0f;
+    a->top_p             = 0.9f;
+    a->top_k             = 40u;
+    a->rep_penalty       = 1.1f;
+    a->seed              = 42ull;
+    a->mask_ratio        = 0.5f;
+    a->composite_visible = 1;
 
     const char* env_be = getenv("Q1_BACKEND");
     a->backend = (env_be && *env_be) ? env_be : "soft";
@@ -96,12 +116,24 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
             a->chat = 1;
         } else if (strcmp(arg, "--stats") == 0) {
             a->show_stats = 1;
+        } else if (strcmp(arg, "--no-composite") == 0) {
+            a->composite_visible = 0;
         } else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
             a->backend = argv[++i];
         } else if (strcmp(arg, "--prompt") == 0 && i + 1 < argc) {
             a->prompt = argv[++i];
         } else if (strcmp(arg, "--ids") == 0 && i + 1 < argc) {
             a->ids_path = argv[++i];
+        } else if (strcmp(arg, "--input") == 0 && i + 1 < argc) {
+            a->input_path = argv[++i];
+        } else if (strcmp(arg, "--output") == 0 && i + 1 < argc) {
+            a->output_path = argv[++i];
+        } else if (strcmp(arg, "--grid") == 0 && i + 1 < argc) {
+            a->grid_path = argv[++i];
+        } else if (strcmp(arg, "--mask-ratio") == 0 && i + 1 < argc) {
+            char* end = NULL;
+            a->mask_ratio = strtof(argv[++i], &end);
+            if (!end || *end != '\0') return 0;
         } else if (strcmp(arg, "--steps") == 0 && i + 1 < argc) {
             if (!parse_u32(argv[++i], &a->steps)) return 0;
         } else if (strcmp(arg, "--ctx") == 0 && i + 1 < argc) {
@@ -233,7 +265,29 @@ static int run_from_ids_file(const Q1_LlmOps* ops, Q1_LlmCtx model, const CliArg
     return 0;
 }
 
-static void print_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const Q1_LlmCtx model) {
+static void print_hw_counters(const Q1_Perf* accel) {
+    if (accel->hw_counter_count == 0u)
+        return;
+    fprintf(stderr, "HW Perf Counters:\n");
+    for (uint32_t i = 0; i < accel->hw_counter_count; i++) {
+        const Q1_PerfCounter* c = &accel->hw_counters[i];
+        const char* name = c->name ? c->name : "unknown";
+        if (c->unit == Q1_COUNTER_CYCLES &&
+            strcmp(name, "cycles") != 0 &&
+            accel->hw_cycles > 0u) {
+            double pct = 100.0 * (double)c->value / (double)accel->hw_cycles;
+            fprintf(stderr, "  %-17s : %12" PRIu64 " (%5.1f%% of cycles)\n",
+                    name, c->value, pct);
+        } else if (c->unit == Q1_COUNTER_BYTES) {
+            fprintf(stderr, "  %-17s : %12" PRIu64 " B (%.2f MiB)\n",
+                    name, c->value, (double)c->value / (1024.0 * 1024.0));
+        } else {
+            fprintf(stderr, "  %-17s : %12" PRIu64 "\n", name, c->value);
+        }
+    }
+}
+
+static void print_llm_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const Q1_LlmCtx model) {
     Q1_LlmConfig cfg;
     Q1_LlmStats st;
     ops->get_config(model, &cfg);
@@ -277,26 +331,248 @@ static void print_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const Q1_L
             st.accel.submit_calls, st.accel.matmul_ops, st.accel.epilogue_sw_ops,
             st.accel.logical_macs,
             st.accel.hw_insns, st.accel.hw_cycles);
+    print_hw_counters(&st.accel);
+}
 
-    if (st.accel.hw_counter_count > 0u) {
-        fprintf(stderr, "HW Perf Counters:\n");
-        for (uint32_t i = 0; i < st.accel.hw_counter_count; i++) {
-            const Q1_PerfCounter* c = &st.accel.hw_counters[i];
-            const char* name = c->name ? c->name : "unknown";
-            if (c->unit == Q1_COUNTER_CYCLES &&
-                strcmp(name, "cycles") != 0 &&
-                st.accel.hw_cycles > 0u) {
-                double pct = 100.0 * (double)c->value / (double)st.accel.hw_cycles;
-                fprintf(stderr, "  %-17s : %12" PRIu64 " (%5.1f%% of cycles)\n",
-                        name, c->value, pct);
-            } else if (c->unit == Q1_COUNTER_BYTES) {
-                fprintf(stderr, "  %-17s : %12" PRIu64 " B (%.2f MiB)\n",
-                        name, c->value, (double)c->value / (1024.0 * 1024.0));
-            } else {
-                fprintf(stderr, "  %-17s : %12" PRIu64 "\n", name, c->value);
+static void print_img2img_stats(const Q1_ModelPkg* pkg, const Q1_Img2ImgOps* ops, const Q1_Img2ImgCtx model) {
+    Q1_Img2ImgConfig cfg;
+    Q1_Img2ImgStats st;
+    ops->get_config(model, &cfg);
+    ops->get_stats(model, &st);
+
+    double load_ms  = (double)st.load_ns / 1e6;
+    double infer_ms = (double)st.infer_ns / 1e6;
+    double compute_ns = (double)(st.npu_matmul_ns + st.cpu_norm_act_ns +
+                                 st.cpu_attn_ns + st.cpu_io_ns);
+    if (compute_ns <= 0.0)
+        compute_ns = 1.0;
+
+    fprintf(stderr,
+            "\n--- Q1-Infer Performance Summary (%s) ---\n"
+            "Model       : %ux%ux%u -> %ux%ux%u (mask_gran=%u, mask_len=%u)\n"
+            "Load        : %.2f ms\n"
+            "Infer       : %" PRIu64 " images in %.2f ms (%.2f img/s)\n"
+            "Stage Breakdown:\n"
+            "  NPU MatMul (+Epi) : %8.2f ms (%5.1f%%)\n"
+            "  CPU Norm + Act    : %8.2f ms (%5.1f%%)\n"
+            "  CPU Attention     : %8.2f ms (%5.1f%%)\n"
+            "  CPU Patch / IO    : %8.2f ms (%5.1f%%)\n"
+            "Accelerator Counters:\n"
+            "  Submits / Ops     : %" PRIu64 " / %" PRIu64 " (SW Epilogues: %" PRIu64 ")\n"
+            "  Logical MACs      : %" PRIu64 "\n"
+            "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
+            pkg->pkg_name ? pkg->pkg_name : "unknown",
+            cfg.in_width, cfg.in_height, cfg.in_channels,
+            cfg.out_width, cfg.out_height, cfg.out_channels,
+            cfg.mask_granularity, cfg.mask_len,
+            load_ms,
+            st.infer_count, infer_ms,
+            st.infer_ns ? ((double)st.infer_count * 1e9 / (double)st.infer_ns) : 0.0,
+            (double)st.npu_matmul_ns / 1e6,   100.0 * (double)st.npu_matmul_ns / compute_ns,
+            (double)st.cpu_norm_act_ns / 1e6, 100.0 * (double)st.cpu_norm_act_ns / compute_ns,
+            (double)st.cpu_attn_ns / 1e6,     100.0 * (double)st.cpu_attn_ns / compute_ns,
+            (double)st.cpu_io_ns / 1e6,       100.0 * (double)st.cpu_io_ns / compute_ns,
+            st.accel.submit_calls, st.accel.matmul_ops, st.accel.epilogue_sw_ops,
+            st.accel.logical_macs,
+            st.accel.hw_insns, st.accel.hw_cycles);
+    print_hw_counters(&st.accel);
+}
+
+static int run_llm_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* drv_ops, const CliArgs* args) {
+    const Q1_LlmOps* ops = (const Q1_LlmOps*)pkg->ops;
+
+    Q1_LlmOptions opts;
+    Q1_LlmOptionsInit(&opts);
+    opts.max_seq_len   = args->ctx_len;
+    opts.max_batch_len = args->batch_len;
+    opts.compute_dtype = args->dtype;
+    opts.enable_stats  = args->show_stats;
+
+    Q1_LlmCtx model = NULL;
+    Q1_Status st = ops->open(drv, drv_ops, args->model_path, &opts, &model);
+    if (st != Q1_OK) {
+        fprintf(stderr, "error: model open failed (%s): %s\n",
+                Q1_StatusString(st), ops->last_error ? ops->last_error() : "");
+        return 1;
+    }
+
+    int rc = 0;
+    if (args->ids_path) {
+        rc = run_from_ids_file(ops, model, args);
+    } else {
+        Q1_LlmGenParams gp;
+        Q1_LlmGenParamsInit(&gp);
+        gp.max_new_tokens    = args->steps;
+        gp.use_chat_template = args->chat;
+        gp.temperature       = args->temp;
+        gp.top_p             = args->top_p;
+        gp.top_k             = args->top_k;
+        gp.repeat_penalty    = args->rep_penalty;
+        gp.seed              = args->seed;
+
+        const char* prompt = args->prompt ? args->prompt : "春天";
+        if (ops->generate(model, prompt, &gp, on_token_stdout, NULL, NULL) != Q1_OK) {
+            fprintf(stderr, "\nerror: %s\n", ops->last_error ? ops->last_error() : "generate failed");
+            rc = 1;
+        } else {
+            putchar('\n');
+        }
+    }
+
+    if (rc == 0 && args->show_stats)
+        print_llm_stats(pkg, ops, model);
+
+    ops->close(model);
+    return rc;
+}
+
+static int save_comparison_grid(const char* path, const uint8_t* in_rgb, const uint8_t* out_rgb,
+                                const uint8_t* mask, const Q1_Img2ImgConfig* cfg) {
+    uint32_t W = cfg->out_width;
+    uint32_t H = cfg->out_height;
+    uint32_t P = cfg->mask_granularity;
+    uint32_t gw = P > 0u ? (W / P) : 0u;
+
+    uint8_t* grid = malloc((size_t)W * 3u * H * 3u);
+    if (!grid)
+        return -1;
+
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            const uint8_t* pi = in_rgb + ((size_t)y * W + x) * 3u;
+            const uint8_t* po = out_rgb + ((size_t)y * W + x) * 3u;
+            uint8_t* d0 = grid + ((size_t)y * (W * 3u) + x) * 3u;
+            uint8_t* d1 = grid + ((size_t)y * (W * 3u) + W + x) * 3u;
+            uint8_t* d2 = grid + ((size_t)y * (W * 3u) + 2u * W + x) * 3u;
+
+            int is_masked = 0;
+            if (mask && P > 0u && gw > 0u) {
+                uint32_t idx = (y / P) * gw + (x / P);
+                if (idx < cfg->mask_len)
+                    is_masked = (mask[idx] != 0u);
+            }
+            for (uint32_t c = 0; c < 3u; c++) {
+                d0[c] = pi[c];
+                d1[c] = is_masked ? 128u : pi[c];
+                d2[c] = po[c];
             }
         }
     }
+
+    int rc = Q1_ImgSaveRGB8(path, grid, W * 3u, H);
+    free(grid);
+    return rc;
+}
+
+static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* drv_ops, const CliArgs* args) {
+    if (!args->input_path) {
+        fprintf(stderr, "error: --input FILE is required for Q1_TASK_IMG2IMG\n");
+        return 1;
+    }
+    const Q1_Img2ImgOps* ops = (const Q1_Img2ImgOps*)pkg->ops;
+
+    Q1_Img2ImgOptions opts;
+    Q1_Img2ImgOptionsInit(&opts);
+    opts.max_batch_len = args->batch_len;
+    opts.compute_dtype = args->dtype;
+    opts.enable_stats  = args->show_stats;
+
+    Q1_Img2ImgCtx model = NULL;
+    Q1_Status st = ops->open(drv, drv_ops, args->model_path, &opts, &model);
+    if (st != Q1_OK) {
+        fprintf(stderr, "error: model open failed (%s): %s\n",
+                Q1_StatusString(st), ops->last_error ? ops->last_error() : "");
+        return 1;
+    }
+
+    Q1_Img2ImgConfig cfg;
+    ops->get_config(model, &cfg);
+
+    uint8_t* in_rgb = NULL;
+    uint32_t in_w = 0u, in_h = 0u;
+    if (Q1_ImgLoadRGB8(args->input_path, cfg.in_width, cfg.in_height, &in_rgb, &in_w, &in_h) != 0) {
+        fprintf(stderr, "error: failed loading image '%s'\n", args->input_path);
+        ops->close(model);
+        return 1;
+    }
+
+    uint8_t* out_rgb = malloc(Q1_ImageByteSize(cfg.out_width, cfg.out_height, cfg.out_channels, Q1_PIX_RGB8_HWC));
+    uint8_t* used_mask = cfg.mask_len > 0u ? calloc(cfg.mask_len, 1u) : NULL;
+    if (!out_rgb || (cfg.mask_len > 0u && !used_mask)) {
+        fprintf(stderr, "error: OOM allocating output image\n");
+        free(in_rgb);
+        free(out_rgb);
+        free(used_mask);
+        ops->close(model);
+        return 1;
+    }
+
+    Q1_ImageView in_view = { in_w, in_h, cfg.in_channels, Q1_PIX_RGB8_HWC, in_rgb };
+    Q1_ImageBuf out_buf  = { cfg.out_width, cfg.out_height, cfg.out_channels, Q1_PIX_RGB8_HWC, out_rgb };
+
+    Q1_Img2ImgRunParams rp;
+    Q1_Img2ImgRunParamsInit(&rp);
+    rp.mask_ratio        = args->mask_ratio;
+    rp.seed              = args->seed;
+    rp.composite_visible = args->composite_visible;
+
+    int rc = 0;
+    st = ops->run(model, &in_view, &rp, &out_buf, used_mask);
+    if (st != Q1_OK) {
+        fprintf(stderr, "error: img2img run failed (%s): %s\n",
+                Q1_StatusString(st), ops->last_error ? ops->last_error() : "");
+        rc = 1;
+    } else {
+        /* 计算掩码区域 MSE / PSNR（[-1, 1] 空间与 [0, 1] PSNR，对齐 train/MAE） */
+        if (cfg.in_width == cfg.out_width && cfg.in_height == cfg.out_height && used_mask && cfg.mask_granularity > 0u) {
+            uint32_t W = cfg.out_width, H = cfg.out_height, P = cfg.mask_granularity, gw = W / P;
+            double mse_sum = 0.0;
+            uint64_t cnt = 0u;
+            for (uint32_t y = 0; y < H; y++) {
+                for (uint32_t x = 0; x < W; x++) {
+                    uint32_t idx = (y / P) * gw + (x / P);
+                    if (idx < cfg.mask_len && used_mask[idx] != 0u) {
+                        const uint8_t* pi = in_rgb + ((size_t)y * W + x) * 3u;
+                        const uint8_t* po = out_rgb + ((size_t)y * W + x) * 3u;
+                        for (uint32_t c = 0; c < 3u; c++) {
+                            double d = ((double)po[c] - (double)pi[c]) * (2.0 / 255.0);
+                            mse_sum += d * d;
+                            cnt++;
+                        }
+                    }
+                }
+            }
+            if (cnt > 0u) {
+                double mse = mse_sum / (double)cnt;
+                double psnr = 10.0 * log10(1.0 / (mse * 0.25 > 1e-10 ? mse * 0.25 : 1e-10));
+                printf("Masked MSE ([-1,1]): %.6f | Masked PSNR: %.2f dB\n", mse, psnr);
+            }
+        }
+
+        const char* out_path = args->output_path ? args->output_path : "mae_out.png";
+        if (Q1_ImgSaveRGB8(out_path, out_rgb, cfg.out_width, cfg.out_height) != 0) {
+            fprintf(stderr, "error: failed saving output image '%s'\n", out_path);
+            rc = 1;
+        } else {
+            printf("Saved output: %s\n", out_path);
+        }
+        if (rc == 0 && args->grid_path) {
+            if (save_comparison_grid(args->grid_path, in_rgb, out_rgb, used_mask, &cfg) != 0) {
+                fprintf(stderr, "error: failed saving grid image '%s'\n", args->grid_path);
+                rc = 1;
+            } else {
+                printf("Saved grid  : %s\n", args->grid_path);
+            }
+        }
+        if (rc == 0 && args->show_stats)
+            print_img2img_stats(pkg, ops, model);
+    }
+
+    free(in_rgb);
+    free(out_rgb);
+    free(used_mask);
+    ops->close(model);
+    return rc;
 }
 
 int main(int argc, char** argv) {
@@ -326,13 +602,12 @@ int main(int argc, char** argv) {
     Q1_ModelPkgGetFn get_pkg = NULL;
     memcpy(&get_pkg, &sym, sizeof get_pkg);
     const Q1_ModelPkg* pkg = get_pkg();
-    if (!pkg || pkg->abi_version != Q1_MODEL_ABI_VERSION ||
-        pkg->task_kind != Q1_TASK_LLM || !pkg->ops) {
+    if (!pkg || pkg->abi_version != Q1_MODEL_ABI_VERSION || !pkg->ops ||
+        (pkg->task_kind != Q1_TASK_LLM && pkg->task_kind != Q1_TASK_IMG2IMG)) {
         fprintf(stderr, "error: incompatible model package '%s'\n", args.pkg_path);
         dlclose(dl);
         return 1;
     }
-    const Q1_LlmOps* ops = (const Q1_LlmOps*)pkg->ops;
 
     /* 2. 根据 --backend 打开底层驱动（soft 时 drv == NULL），校验硬件版本匹配 */
     Q1_Driver drv = NULL;
@@ -370,53 +645,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    /* 3. 初始化模型并注入 (drv, drv_ops) */
-    Q1_LlmOptions opts;
-    Q1_LlmOptionsInit(&opts);
-    opts.max_seq_len   = args.ctx_len;
-    opts.max_batch_len = args.batch_len;
-    opts.compute_dtype = args.dtype;
-    opts.enable_stats  = args.show_stats;
-
-    Q1_LlmCtx model = NULL;
-    Q1_Status st = ops->open(drv, drv_ops, args.model_path, &opts, &model);
-    if (st != Q1_OK) {
-        fprintf(stderr, "error: model open failed (%s): %s\n",
-                Q1_StatusString(st), ops->last_error ? ops->last_error() : "");
-        if (drv)
-            Q1_DrvClose(drv);
-        dlclose(dl);
-        return 1;
-    }
-
-    /* 4. 运行推理 */
+    /* 3. 按任务类型路由执行 */
     int rc = 0;
-    if (args.ids_path) {
-        rc = run_from_ids_file(ops, model, &args);
-    } else {
-        Q1_LlmGenParams gp;
-        Q1_LlmGenParamsInit(&gp);
-        gp.max_new_tokens    = args.steps;
-        gp.use_chat_template = args.chat;
-        gp.temperature       = args.temp;
-        gp.top_p             = args.top_p;
-        gp.top_k             = args.top_k;
-        gp.repeat_penalty    = args.rep_penalty;
-        gp.seed              = args.seed;
+    if (pkg->task_kind == Q1_TASK_LLM)
+        rc = run_llm_task(pkg, drv, drv_ops, &args);
+    else
+        rc = run_img2img_task(pkg, drv, drv_ops, &args);
 
-        const char* prompt = args.prompt ? args.prompt : "春天";
-        if (ops->generate(model, prompt, &gp, on_token_stdout, NULL, NULL) != Q1_OK) {
-            fprintf(stderr, "\nerror: %s\n", ops->last_error ? ops->last_error() : "generate failed");
-            rc = 1;
-        } else {
-            putchar('\n');
-        }
-    }
-
-    if (rc == 0 && args.show_stats)
-        print_stats(pkg, ops, model);
-
-    ops->close(model);
     if (drv && Q1_DrvClose(drv) != Q1_OK)
         fprintf(stderr, "warning: Q1_DrvClose reported busy resources\n");
     dlclose(dl);

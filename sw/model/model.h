@@ -6,7 +6,7 @@
  *
  * 设计原则：
  * 1. 保持极薄、与具体任务无关：仅承载 ABI 版本、任务类型、硬件版本要求与任务虚表指针；
- * 2. 具体任务接口按领域拆分为独立头文件（如 model/llm.h，未来可扩展 vision.h 等）；
+ * 2. 具体任务接口按领域拆分为独立头文件（如 model/llm.h、model/img2img.h 等）；
  * 3. 每个推理包导出唯一入口符号 q1_model_pkg_get()：
  *    - Linux/Host 上通过 dlopen + dlsym("q1_model_pkg_get") 动态加载；
  *    - 嵌入式裸机上直接静态链接并调用 q1_model_pkg_get()，推理包代码零修改。
@@ -24,7 +24,7 @@ extern "C" {
 typedef enum {
     Q1_TASK_UNKNOWN = 0,
     Q1_TASK_LLM     = 1, /* ops 指向 const Q1_LlmOps*（定义于 model/llm.h） */
-    Q1_TASK_VISION  = 2  /* 预留：非 LLM 视觉类推理任务 */
+    Q1_TASK_IMG2IMG = 2  /* ops 指向 const Q1_Img2ImgOps*（定义于 model/img2img.h） */
 } Q1_TaskKind;
 
 typedef struct {

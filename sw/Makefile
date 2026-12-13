@@ -33,17 +33,24 @@ ACCEL_CORE_SRCS := \
 UTIL_FP_SRCS := \
 	util/q1-fp.c
 
+UTIL_GGUF_SRCS := \
+	util/q1-fp.c \
+	util/q1-gguf.c
+
 UTIL_ALL_SRCS := \
 	util/q1-fp.c \
 	util/q1-gguf.c \
 	util/q1-bpe.c
+
+UTIL_IMGIO_SRCS := \
+	util/q1-imgio.c
 
 QWEN3_COMMON_SRCS := \
 	model/qwen3/common/q1-qwen3.c
 
 # ---------------- 目标产物 ----------------
 
-HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS)
+HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS) $(UTIL_IMGIO_SRCS)
 HOST_OBJS := $(addprefix $(OBJ_DIR)/,$(HOST_SRCS:.c=.o))
 
 TEST_SRCS := tests/test_q1_stack.c $(DRIVER_SRCS) $(ACCEL_CORE_SRCS) $(UTIL_FP_SRCS)
@@ -65,8 +72,15 @@ QWEN3_Q1V3_SRCS := \
 QWEN3_Q1V3_OBJS := $(addprefix $(OBJ_DIR)/,$(QWEN3_Q1V3_SRCS:.c=.o))
 QWEN3_Q1V3_SO   := $(MODEL_DIR)/q1_qwen3_q1v3.so
 
-MODELS := $(QWEN3_GENERIC_SO) $(QWEN3_Q1V3_SO)
-ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(QWEN3_GENERIC_OBJS) $(QWEN3_Q1V3_OBJS))
+MAE_GENERIC_SRCS := \
+	model/mae/generic/q1-mae-generic.c \
+	$(ACCEL_CORE_SRCS) \
+	$(UTIL_GGUF_SRCS)
+MAE_GENERIC_OBJS := $(addprefix $(OBJ_DIR)/,$(MAE_GENERIC_SRCS:.c=.o))
+MAE_GENERIC_SO   := $(MODEL_DIR)/q1_mae_generic.so
+
+MODELS := $(QWEN3_GENERIC_SO) $(QWEN3_Q1V3_SO) $(MAE_GENERIC_SO)
+ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(QWEN3_GENERIC_OBJS) $(QWEN3_Q1V3_OBJS) $(MAE_GENERIC_OBJS))
 DEPS := $(ALL_OBJS:.o=.d)
 
 .PHONY: all models q1-infer test test-remote test-remote-v3 clean
@@ -89,6 +103,10 @@ $(QWEN3_GENERIC_SO): $(QWEN3_GENERIC_OBJS)
 $(QWEN3_Q1V3_SO): $(QWEN3_Q1V3_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LINK_FLAGS) $(LDFLAGS) -shared -Wl,-z,defs -o $@ $(QWEN3_Q1V3_OBJS) $(LDLIBS)
+
+$(MAE_GENERIC_SO): $(MAE_GENERIC_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -shared -Wl,-z,defs -o $@ $(MAE_GENERIC_OBJS) $(LDLIBS)
 
 $(TEST_BIN): $(TEST_OBJS)
 	@mkdir -p $(dir $@)

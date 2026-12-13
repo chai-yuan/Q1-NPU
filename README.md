@@ -6,19 +6,21 @@
 
 ---
 
-## 当前进度与待完成状态
+## 当前进度与阶段状态
 
-目前项目已迭代至 **v3** 微架构，打通了从 GGUF 模型加载、C11 推理软件栈、TCP 远程 Verilator 协同仿真到 55nm 综合后 STA 与 FPGA（`xczu3eg`）OOC 布局布线的完整闭环，并已在仿真中跑通 Qwen3 端到端推理。当前仍处于**架构收敛与上板前阶段**：微架构面积与 DMA/Store 流水线吞吐优化、FPGA 真实板级验证与实机驱动、以及面向更高比特/注意力机制的扩展均尚未完成。
+目前项目已迭代至 **v3.1**，打通了从 GGUF 模型加载、C11 推理软件栈、TCP 远程 Verilator 协同仿真到 55nm 综合后 STA 与 FPGA（`xczu3eg`）OOC 布局布线的完整闭环，并已在仿真中跑通 Qwen3 与 MAE 端到端推理。
 
-| 模块 / 方向 | 状态 | 当前情况与未完成项 |
+当前 **v3.1 架构已冻结进入收尾与上板阶段**：工作重点转向 FPGA 真实板级 SoC 集成、Linux 驱动与实机跑分；v3 未实施的微架构优化、位平面混合精度及片上归约融合等想法已统一归档至 [`hw/v4/IDEAS.md`](hw/v4/IDEAS.md)，作为下一代架构的设计输入。
+
+| 模块 / 方向 | 状态 | 当前情况与后续计划 |
 | :--- | :---: | :--- |
-| **核心 RTL (`hw/v3`)** | 进行中 | `4×4` 微阵列（峰值 `1024 MACs/cyc`）、Load/Compute/Store 解耦流水线与流式 Epilogue 已跑通；待完成面积瘦身（55nm 目标 `≤ 1.5 mm²`，当前 `1.72 mm²`）及 Store/DMA 流水线去气泡优化 |
+| **核心 RTL (`hw/v3`)** | 已冻结 (`v3.1`) | `4×4` 微阵列（峰值 `1024 MACs/cyc`）、Load/Compute/Store 解耦流水线与流式 `uFP24` Epilogue 已跑通并完成 PPA 瘦身（55nm `1.72 mm²`，FPGA `46.7K LUT`） |
 | **仿真与验证 (`hw/sim`)** | 已完成 | Verilator 单元测试与 TCP 远程 RTL 协同仿真（`v2` / `v3`）及硬件性能计数器均已打通 |
-| **C11 软件栈 (`sw`)** | 已完成 | 完成 `driver / isa / accel / model` 分层、软硬统一后端与 Qwen3 `v3` 专用推理包；待补充真机驱动（如 Linux DMA/MMIO）及进一步算子调度优化 |
-| **55nm ASIC 评估 (`hw/sta`)** | 进行中 | 已完成 Yosys + OpenSTA 综合后时序与真实 SRAM 面积评估（SS `194.2 MHz` / TT `419.1 MHz`）；尚未开展后端布局布线（P&R）与流片级签核 |
-| **FPGA 实现 (`hw/fpga`)** | 进行中 | 已完成 `xczu3eg` 非工程模式 OOC 综合与布局布线评估（`165.1 MHz`）；**尚未集成 SoC Block Design 生成比特流及完成板级实测** |
-| **模型训练与工具 (`train`, `tools`)** | 已完成 | 提供 Qwen3 `Q1_0` 训练导出、NumPy 参考与精度比对脚本 |
-| **后续架构扩展** | 未开始 | 基于位平面的 `W2/W4/W8` 混合精度与 KV-Cache Attention 支持、片上流式 `RMSNorm` 融合 |
+| **C11 软件栈 (`sw`)** | 进行中 | 完成 `driver / isa / accel / model` 分层、软硬统一后端，支持 Qwen3 与 MAE 推理包；待补充 FPGA 真机驱动（Linux DMA/MMIO） |
+| **55nm ASIC 评估 (`hw/sta`)** | 已完成（综合后） | 完成 `v3.1` Yosys + OpenSTA 综合后时序与真实 SRAM 面积评估（SS `194.2 MHz` / TT `419.1 MHz`，总面积 `1.7217 mm²`）；尚未开展 P&R 与流片级签核 |
+| **FPGA 实现 (`hw/fpga`)** | 进行中 | 完成 `xczu3eg` 非工程模式 OOC 综合与布局布线评估（`198.4 MHz`，`46.7K LUT / 35.6K FF / 41 BRAM / 72 DSP`）；**下一步集成 SoC Block Design 生成比特流并完成板级实测** |
+| **模型训练与工具 (`train`, `tools`)** | 已完成 | 提供 Qwen3 / MAE 训练导出、NumPy 参考与精度比对脚本 |
+| **下一代架构构想 (`hw/v4`)** | 规划中 | 已归档 v3 未完成优化、位平面 `W2/W4/W8` 混合精度、KV-Cache Attention 与片上流式归约等设想（见 [`hw/v4/IDEAS.md`](hw/v4/IDEAS.md)） |
 
 ---
 
@@ -35,7 +37,7 @@
 
 ## 目录导航与文档
 
-- [`hw/`](hw/README.md)：硬件 RTL（[`v3/SPEC.md`](hw/v3/SPEC.md)、[`v3/BENCHMARKS.md`](hw/v3/BENCHMARKS.md)、[`v3/TODO.md`](hw/v3/TODO.md)）、仿真框架（`sim/`）、55nm STA（[`sta/`](hw/sta/README.md)）与 FPGA 评估（[`fpga/`](hw/fpga/README.md)）
+- [`hw/`](hw/README.md)：硬件 RTL（[`v3/SPEC.md`](hw/v3/SPEC.md)、[`v3/BENCHMARKS.md`](hw/v3/BENCHMARKS.md)、[`v4/IDEAS.md`](hw/v4/IDEAS.md)）、仿真框架（`sim/`）、55nm STA（[`sta/`](hw/sta/README.md)）与 FPGA 评估（[`fpga/`](hw/fpga/README.md)）
 - [`sw/`](sw/README.md)：C11 驱动、ISA 编码、加速库与插件化推理引擎（`q1-infer`）
 - [`train/`](train/) & [`tools/`](tools/)：模型训练导出、数值参考与精度分析工具
 

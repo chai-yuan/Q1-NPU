@@ -1,7 +1,7 @@
 # Q1-NPU 第三代硬件架构与指令集规格书 (`hw/v3/SPEC.md`)
 
-> **版本状态**：Draft v0.1（架构冻结前基线）  
-> **目标工艺与约束**：ICS55 55nm RVT、单端口 `1RW` SRAM（位宽 $\le 160\text{-bit}$，深度 $\le 1024$）、外部数据总线 `64-bit` AXI4、目标总面积 $\le 1.5\text{ mm}^2$
+> **版本状态**：`v3.1`（架构冻结基线，进入收尾与 FPGA 上板阶段；基准数据见 [BENCHMARKS.md](BENCHMARKS.md)，未实施扩展构想归档见 [v4/IDEAS.md](../v4/IDEAS.md)）  
+> **目标工艺与约束**：ICS55 55nm RVT、单端口 `1RW` SRAM（位宽 $\le 160\text{-bit}$，深度 $\le 1024$）、外部数据总线 `64-bit` AXI4、参考面积目标 $\le 1.5\text{ mm}^2$（`v3.1` 综合后 `1.7217 mm²`）
 
 ---
 

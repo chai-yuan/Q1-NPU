@@ -30,10 +30,12 @@ $(SIM): $(SIM_RTL) $(CORE_RTL) remote_sim_main.cpp Makefile
 run: $(SIM)
 	$(SIM) --port 12345
 
-# Run the regression test matching HW (v2: mock TCP client, v3: error & soft-reset DRAIN suite).
+# Run the regression test matching HW (v2: mock TCP client, v3: error & soft-reset DRAIN suite, probe: AXI probe suite).
 test: $(SIM)
 ifeq ($(HW),v3)
 	$(PYTHON) tests/test_v3_error_drain.py
+else ifeq ($(HW),probe)
+	$(PYTHON) tests/test_probe.py
 else
 	@if [ ! -f $(REFERENCE) ]; then $(MAKE) -C ../simple_test test; fi
 	$(PYTHON) tests/mock_client.py --server $(SIM) \

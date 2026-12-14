@@ -523,6 +523,7 @@ void print_usage(const char* program) {
         << "options:\n"
         << "  --data-base HEX   physical base address written to DATA_BASE (default 0)\n"
         << "  --no-model        do not write the output memory image\n"
+        << "  +ddr_profile=NAME DDR model preset (ideal|ddr4_zu3eg) and +ddr_* overrides\n"
         << "  -h, --help        show this help\n";
 }
 
@@ -569,7 +570,7 @@ int main(int argc, char** argv) {
         g_driver = HostMmioDriver{};
 
         VerilatedContext context;
-        context.commandArgs(1, argv);
+        context.commandArgs(argc, argv);
         Vbnn_sim_top dut(&context);
 
         dut.clock = 0;

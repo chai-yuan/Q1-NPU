@@ -2,6 +2,7 @@
 """Launch Verilator remote_sim and run a target command against it."""
 
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -33,8 +34,9 @@ def main() -> int:
     cmd = sys.argv[2:]
     port = pick_free_port()
 
+    extra_sim_args = shlex.split(os.environ.get("Q1_SIM_ARGS", ""))
     sim = subprocess.Popen(
-        [sim_bin, "--port", str(port), "--no-probes"],
+        [sim_bin, "--port", str(port), "--no-probes", *extra_sim_args],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -51,6 +53,10 @@ def main() -> int:
         env.setdefault("Q1_BACKEND", "remote")
         rc = subprocess.call(cmd, env=env)
         sim.wait(timeout=15)
+        sim_out = sim.stdout.read() if sim.stdout else ""
+        for line in sim_out.splitlines():
+            if line.startswith("bnn_sim_data_memory:") or line.startswith("  "):
+                print(line)
         return rc if rc != 0 else sim.returncode
     finally:
         if sim.poll() is None:

@@ -1,9 +1,20 @@
 # Verilator + TCP co-simulation for the Q1-NPU SoC top.
-VERILATOR ?= verilator
-PYTHON    ?= python3
-JOBS      ?= 2
-HW        ?= v2
-RTL_DIR   ?= ../../$(HW)/rtl
+VERILATOR   ?= verilator
+PYTHON      ?= python3
+JOBS        ?= 2
+HW          ?= v2
+RTL_DIR     ?= ../../$(HW)/rtl
+DDR_PROFILE ?=
+SIM_ARGS    ?=
+
+# Example:
+#   make HW=v3 run DDR_PROFILE=ddr4_zu3eg
+#   make HW=v3 run SIM_ARGS="+ddr_profile=ddr4_zu3eg +ddr_stats=1"
+ifneq ($(strip $(DDR_PROFILE)),)
+EFFECTIVE_SIM_ARGS := +ddr_profile=$(DDR_PROFILE) $(SIM_ARGS)
+else
+EFFECTIVE_SIM_ARGS := $(SIM_ARGS)
+endif
 
 BUILD     := build
 SIM       := $(BUILD)/Vbnn_sim_top
@@ -28,7 +39,7 @@ $(SIM): $(SIM_RTL) $(CORE_RTL) remote_sim_main.cpp Makefile
 		$(SIM_RTL) $(CORE_RTL) remote_sim_main.cpp
 
 run: $(SIM)
-	$(SIM) --port 12345
+	$(SIM) --port 12345 $(EFFECTIVE_SIM_ARGS)
 
 # Run the regression test matching HW (v2: mock TCP client, v3: error & soft-reset DRAIN suite, probe: AXI probe suite).
 test: $(SIM)
@@ -49,6 +60,6 @@ clean:
 help:
 	@printf '%s\n' \
 		'make / make build   Build $(SIM)' \
-		'make run            Start the TCP server on 127.0.0.1:12345' \
+		'make run            Start the TCP server on 127.0.0.1:12345 (supports DDR_PROFILE/SIM_ARGS)' \
 		'make test           Run the committed case through the mock TCP client' \
 		'make clean          Remove build outputs'

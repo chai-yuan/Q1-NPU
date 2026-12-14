@@ -203,15 +203,16 @@ public:
     }
 
     std::uint64_t read_memory(std::uint64_t address) {
-        if (burst_valid_ && address >= burst_addr_ &&
-            address - burst_addr_ <= burst_data_.size() &&
-            burst_data_.size() - (address - burst_addr_) >= 8) {
-            const std::size_t base =
-                static_cast<std::size_t>(address - burst_addr_);
-            std::uint64_t value = 0;
-            for (int byte = 0; byte < 8; ++byte)
-                value |= std::uint64_t{burst_data_[base + byte]} << (8 * byte);
-            return value;
+        for (auto it = burst_cache_.rbegin(); it != burst_cache_.rend(); ++it) {
+            if (address >= it->addr &&
+                address - it->addr <= it->data.size() &&
+                it->data.size() - (address - it->addr) >= 8) {
+                const std::size_t base = static_cast<std::size_t>(address - it->addr);
+                std::uint64_t value = 0;
+                for (int byte = 0; byte < 8; ++byte)
+                    value |= std::uint64_t{it->data[base + byte]} << (8 * byte);
+                return value;
+            }
         }
         const std::vector<std::uint8_t> data =
             request_read(address, 8, kTypeRead, nullptr);
@@ -227,13 +228,17 @@ public:
         std::vector<std::uint8_t> count(4);
         for (int byte = 0; byte < 4; ++byte)
             count[byte] = static_cast<std::uint8_t>(bytes >> (8 * byte));
-        burst_data_ = request_read(address, static_cast<std::uint32_t>(bytes),
-                                   kTypeReadBurst, &count);
-        burst_addr_ = address;
-        burst_valid_ = true;
+        PrefetchBurst entry{};
+        entry.addr = address;
+        entry.data = request_read(address, static_cast<std::uint32_t>(bytes),
+                                  kTypeReadBurst, &count);
+        burst_cache_.push_back(std::move(entry));
+        while (burst_cache_.size() > kMaxBurstCacheEntries)
+            burst_cache_.pop_front();
     }
 
     void write_memory(std::uint64_t address, std::uint64_t data, std::uint8_t strobe) {
+        invalidate_burst_cache(address, 8);
         std::vector<std::uint8_t> payload(8);
         for (int byte = 0; byte < 8; ++byte)
             payload[byte] = static_cast<std::uint8_t>(data >> (8 * byte));
@@ -403,9 +408,26 @@ private:
     std::vector<std::uint8_t> read_data_;
     bool read_ready_ = false;
 
-    std::vector<std::uint8_t> burst_data_;
-    std::uint64_t burst_addr_ = 0;
-    bool burst_valid_ = false;
+    struct PrefetchBurst {
+        std::uint64_t addr = 0;
+        std::vector<std::uint8_t> data;
+    };
+
+    static constexpr std::size_t kMaxBurstCacheEntries = 16;
+
+    void invalidate_burst_cache(std::uint64_t address, std::uint64_t bytes) {
+        const std::uint64_t write_end = address + bytes;
+        for (auto it = burst_cache_.begin(); it != burst_cache_.end();) {
+            const std::uint64_t entry_end = it->addr + it->data.size();
+            const bool overlaps = (address < entry_end) && (it->addr < write_end);
+            if (overlaps)
+                it = burst_cache_.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    std::deque<PrefetchBurst> burst_cache_;
 };
 
 RemoteServer* g_server = nullptr;
@@ -668,7 +690,8 @@ void print_usage(const char* program) {
         "  --port N             TCP port to listen on (default 12345)\n"
         "  --mmio-poll-cycles N busy cycles between serviced MMIO polls (default 128)\n"
         "  --no-probes          disable cycle probes and the final report\n"
-        "  --probe-interval N   print probe deltas every N cycles\n",
+        "  --probe-interval N   print probe deltas every N cycles\n"
+        "  +ddr_profile=NAME    DDR model preset (ideal|ddr4_zu3eg) and +ddr_* overrides\n",
         program);
 }
 

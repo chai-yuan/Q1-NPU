@@ -12,7 +12,9 @@
 #   make -C hw clean           Clean build outputs across sim/, sta/, and fpga/
 # =============================================================================
 
-HW ?= v2
+HW          ?= v2
+DDR_PROFILE ?=
+SIM_ARGS    ?=
 
 .PHONY: all build test simple-test remote-test remote-run sta fpga clean help
 .DEFAULT_GOAL := build
@@ -26,13 +28,13 @@ build:
 test: simple-test remote-test
 
 simple-test:
-	$(MAKE) -C sim/simple_test HW=$(HW) test
+	$(MAKE) -C sim/simple_test HW=$(HW) DDR_PROFILE="$(DDR_PROFILE)" SIM_ARGS="$(SIM_ARGS)" test
 
 remote-test:
-	$(MAKE) -C sim/remote_sim HW=$(HW) test
+	$(MAKE) -C sim/remote_sim HW=$(HW) DDR_PROFILE="$(DDR_PROFILE)" SIM_ARGS="$(SIM_ARGS)" test
 
 remote-run:
-	$(MAKE) -C sim/remote_sim HW=$(HW) run
+	$(MAKE) -C sim/remote_sim HW=$(HW) DDR_PROFILE="$(DDR_PROFILE)" SIM_ARGS="$(SIM_ARGS)" run
 
 sta:
 	$(MAKE) -C sta HW=$(HW)

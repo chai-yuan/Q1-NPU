@@ -184,6 +184,9 @@ def pack_q1_0_tile(weights_sign: list[list[int]], scales: list[float]) -> bytes:
     return bytes(buf)
 
 
+EXTRA_SIM_ARGS: list[str] = []
+
+
 def run_sim(sim_bin: Path, insns: list[int], mem: bytearray) -> bytes:
     with tempfile.TemporaryDirectory(prefix="q1v3_test_") as td:
         td_path = Path(td)
@@ -197,7 +200,7 @@ def run_sim(sim_bin: Path, insns: list[int], mem: bytearray) -> bytes:
         mem_path.write_bytes(mem)
 
         proc = subprocess.run(
-            [str(sim_bin), str(cmd_path), str(mem_path)],
+            [str(sim_bin), str(cmd_path), str(mem_path), *EXTRA_SIM_ARGS],
             capture_output=True,
             text=True,
             check=False,
@@ -206,7 +209,9 @@ def run_sim(sim_bin: Path, insns: list[int], mem: bytearray) -> bytes:
             raise RuntimeError(
                 f"sim failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
-        print("  ", proc.stdout.strip().splitlines()[-1])
+        for line in proc.stdout.strip().splitlines():
+            if line.startswith("finished (") or line.startswith("bnn_sim_data_memory:") or line.startswith("  "):
+                print("  ", line)
         return out_path.read_bytes()
 
 
@@ -530,11 +535,14 @@ def test_case_4_q8_g128_output_and_pingpong(sim_bin: Path) -> None:
 
 
 def main() -> int:
+    global EXTRA_SIM_ARGS
+    EXTRA_SIM_ARGS = sys.argv[1:]
     sim_bin = Path(__file__).resolve().parent.parent / "build" / "Vbnn_sim_top"
     if not sim_bin.exists():
         print(f"ERROR: simulator binary not found at {sim_bin}", file=sys.stderr)
         return 1
-    print(f"Running Q1-NPU v3 end-to-end smoke suite against {sim_bin}...")
+    extra_desc = f" with args {EXTRA_SIM_ARGS}" if EXTRA_SIM_ARGS else ""
+    print(f"Running Q1-NPU v3 end-to-end smoke suite against {sim_bin}{extra_desc}...")
     test_case_1_int8_basic(sim_bin)
     test_case_2_bf16_multik_scale_bias_relu(sim_bin)
     test_case_3_pwl_silu_fuse_add(sim_bin)

@@ -115,13 +115,15 @@ $(TEST_BIN): $(TEST_OBJS)
 test: $(TEST_BIN)
 	Q1_BACKEND=soft ./$(TEST_BIN)
 
+SIM_ARGS ?=
+
 test-remote: $(TEST_BIN)
 	$(MAKE) -C ../hw/sim/remote_sim build
-	python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_BIN)
+	Q1_SIM_ARGS="$(SIM_ARGS)" python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_BIN)
 
 test-remote-v3: $(TEST_BIN)
 	$(MAKE) -C ../hw/sim/remote_sim HW=v3 build
-	python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_BIN)
+	Q1_SIM_ARGS="$(SIM_ARGS)" python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_BIN)
 
 clean:
 	$(RM) q1-infer

@@ -1,10 +1,21 @@
 # Verilator + DPI-C regression flow for the Q1-NPU simulation top.
-VERILATOR ?= verilator
-PYTHON    ?= python3
-JOBS      ?= 2
-HW        ?= v2
-RTL_DIR   ?= ../../$(HW)/rtl
-MODEL     ?= ../../../qwen3-zh-5k.gguf
+VERILATOR   ?= verilator
+PYTHON      ?= python3
+JOBS        ?= 2
+HW          ?= v2
+RTL_DIR     ?= ../../$(HW)/rtl
+MODEL       ?= ../../../qwen3-zh-5k.gguf
+DDR_PROFILE ?=
+SIM_ARGS    ?=
+
+# Example:
+#   make HW=v3 test DDR_PROFILE=ddr4_zu3eg
+#   make HW=v3 test SIM_ARGS="+ddr_profile=ddr4_zu3eg +ddr_stats=1"
+ifneq ($(strip $(DDR_PROFILE)),)
+EFFECTIVE_SIM_ARGS := +ddr_profile=$(DDR_PROFILE) $(SIM_ARGS)
+else
+EFFECTIVE_SIM_ARGS := $(SIM_ARGS)
+endif
 
 BUILD     := build
 DATA_DIR  := tests/case
@@ -30,15 +41,15 @@ $(SIM): $(SIM_RTL) $(CORE_RTL) simple_test_main.cpp Makefile
 # Run the regression test matching HW (v2: committed Qwen3 case, v3: end-to-end smoke suite).
 test: $(SIM)
 ifeq ($(HW),v3)
-	$(PYTHON) tests/test_v3_smoke.py
+	$(PYTHON) tests/test_v3_smoke.py $(EFFECTIVE_SIM_ARGS)
 else
-	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img
+	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img $(EFFECTIVE_SIM_ARGS)
 	$(PYTHON) tests/check_model_case.py $(DATA_DIR)
 endif
 
 # Run the committed case without checking.
 run: $(SIM)
-	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img
+	$(SIM) $(DATA_DIR)/commands.hex $(DATA_DIR)/memory.img $(EFFECTIVE_SIM_ARGS)
 
 # Regenerate tests/case from the Qwen3 GGUF (requires numpy and the model).
 gen:

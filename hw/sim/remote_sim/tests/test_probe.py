@@ -117,14 +117,19 @@ def expected_write_bytes(seed: int, beats: int) -> bytes:
 
 
 class ProbeSession:
-    def __init__(self, sim_bin: Path, mem_size: int = 128 * 1024):
+    def __init__(self, sim_bin: Path, mem_size: int = 128 * 1024, extra_args: list[str] | None = None):
         self.mem = bytearray(mem_size)
         self.seq = 1
         self.port = self._pick_port()
+        self.stdout_text = ""
+        cmd = [str(sim_bin), "--port", str(self.port), "--no-probes"]
+        if extra_args:
+            cmd.extend(extra_args)
         self.proc = subprocess.Popen(
-            [str(sim_bin), "--port", str(self.port), "--no-probes"],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            text=True,
         )
         self.sock = self._connect()
 
@@ -207,7 +212,8 @@ class ProbeSession:
         except Exception:
             pass
         self.sock.close()
-        self.proc.wait(timeout=5.0)
+        out, _ = self.proc.communicate(timeout=5.0)
+        self.stdout_text = out or ""
 
 
 def main() -> int:
@@ -313,14 +319,145 @@ def main() -> int:
         assert sess.mmio_read(REG_ERR_CODE) == 0
 
         print(
-            f"test_probe PASS: CORE_ID=0x{core_id:08x}, "
+            f"test_probe PASS (ideal): CORE_ID=0x{core_id:08x}, "
             f"READ(ar={ar_cnt}, lat={rd_lat_min}..{rd_lat_max}), "
             f"WRITE(aw={aw_cnt}, lat={wr_lat_min}..{wr_lat_max}), "
             f"COPY({cp_beats} beats in {cycles} cyc)"
         )
-        return 0
     finally:
         sess.close()
+
+    # 6. DDR model parameter verification (explicit latency, row hit/miss, BW throttle)
+    test_ddr_latency_and_row(sim_bin)
+    test_ddr_bw_and_profile(sim_bin)
+    return 0
+
+
+def test_ddr_latency_and_row(sim_bin: Path) -> None:
+    """Verify exact AR->R0 latency, WLAST->B latency, and Bank/Row hit vs miss penalty."""
+    sess = ProbeSession(
+        sim_bin,
+        extra_args=[
+            "+rd_latency=20",
+            "+wr_b_latency=12",
+            "+ddr_banks=1",
+            "+ddr_row_bytes=4096",
+            "+ddr_row_miss_penalty=15",
+        ],
+    )
+    try:
+        # First read to page 0x1000 (cold bank -> Row Miss => 20 + 15 = 35 cyc)
+        src_data = bytes(((i * 19 + 3) & 0xFF) for i in range(16 * 8))
+        sess.mem[0x1000 : 0x1000 + len(src_data)] = src_data
+        sess.mmio_write(REG_DATA_BASE_LO, 0)
+        sess.mmio_write(REG_DATA_BASE_HI, 0)
+        sess.mmio_write(REG_SRC_OFFSET, 0x1000)
+        sess.mmio_write(REG_CFG_BEATS, 16)
+        sess.mmio_write(REG_CFG_MODE, MODE_READ | (16 << 8) | (1 << 16))
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_LAUNCH)
+        st = sess.wait_done()
+        assert (st & CTRL_DONE) and not (st & CTRL_ERROR)
+        lat_miss = sess.mmio_read(REG_RD_FIRST_LAT_MIN)
+        assert lat_miss == 35, f"expected row-miss rd_lat=35, got {lat_miss}"
+
+        # Second read to SAME page 0x1000 (open row -> Row Hit => 20 cyc)
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_DONE)
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_LAUNCH)
+        st = sess.wait_done()
+        assert (st & CTRL_DONE) and not (st & CTRL_ERROR)
+        lat_hit = sess.mmio_read(REG_RD_FIRST_LAT_MIN)
+        assert lat_hit == 20, f"expected row-hit rd_lat=20, got {lat_hit}"
+
+        # Write to page 0x2000 (different row in bank 0 -> Row Miss => 12 + 15 = 27 cyc)
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_DONE)
+        sess.mmio_write(REG_SCRATCH, 0xA5A55A5A)
+        sess.mmio_write(REG_DST_OFFSET, 0x2000)
+        sess.mmio_write(REG_CFG_BEATS, 16)
+        sess.mmio_write(REG_CFG_MODE, MODE_WRITE | (16 << 8) | (1 << 16))
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_LAUNCH)
+        st = sess.wait_done()
+        assert (st & CTRL_DONE) and not (st & CTRL_ERROR)
+        wr_lat_miss = sess.mmio_read(REG_WR_B_LAT_MIN)
+        assert wr_lat_miss == 27, f"expected row-miss wr_b_lat=27, got {wr_lat_miss}"
+
+        # Second write to SAME page 0x2000 (open row -> Row Hit => 12 cyc)
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_DONE)
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_LAUNCH)
+        st = sess.wait_done()
+        assert (st & CTRL_DONE) and not (st & CTRL_ERROR)
+        wr_lat_hit = sess.mmio_read(REG_WR_B_LAT_MIN)
+        assert wr_lat_hit == 12, f"expected row-hit wr_b_lat=12, got {wr_lat_hit}"
+
+        print(
+            f"test_probe PASS (ddr_row): RD miss={lat_miss}/hit={lat_hit}, "
+            f"WR_B miss={wr_lat_miss}/hit={wr_lat_hit}"
+        )
+    finally:
+        sess.close()
+
+
+def test_ddr_bw_and_profile(sim_bin: Path) -> None:
+    """Verify bandwidth throttling (+ddr_bw_pct) and full ddr4_zu3eg preset on MODE_COPY."""
+    # 1) Compare 100% vs 50% BW on a 128-beat read
+    cycles_by_bw = {}
+    for bw in (100, 50):
+        sess = ProbeSession(sim_bin, extra_args=[f"+ddr_bw_pct={bw}", "+ddr_shared_bus=1"])
+        try:
+            sess.mmio_write(REG_DATA_BASE_LO, 0)
+            sess.mmio_write(REG_DATA_BASE_HI, 0)
+            sess.mmio_write(REG_SRC_OFFSET, 0x1000)
+            sess.mmio_write(REG_CFG_BEATS, 128)
+            sess.mmio_write(REG_CFG_MODE, MODE_READ | (128 << 8) | (1 << 16))
+            sess.mmio_write(REG_CTRL_STATUS, CTRL_LAUNCH)
+            st = sess.wait_done()
+            assert (st & CTRL_DONE) and not (st & CTRL_ERROR)
+            cycles_by_bw[bw] = sess.mmio_read(REG_CYCLE_CNT)
+        finally:
+            sess.close()
+    assert cycles_by_bw[50] > int(cycles_by_bw[100] * 1.8), (
+        f"expected 50% BW to nearly double cycles: 100%={cycles_by_bw[100]}, 50%={cycles_by_bw[50]}"
+    )
+
+    # 2) Full ddr4_zu3eg preset with multi-outstanding READ, WRITE, and deadlock-free COPY + stats
+    sess = ProbeSession(
+        sim_bin,
+        extra_args=["+ddr_profile=ddr4_zu3eg", "+ddr_stats=1"],
+    )
+    try:
+        cp_src = 0x3F80
+        cp_dst = 0x7FA0
+        cp_beats = 160
+        cp_data = bytes(((i * 71 + 13) & 0xFF) for i in range(cp_beats * 8))
+        sess.mem[cp_src : cp_src + len(cp_data)] = cp_data
+        sess.mem[cp_dst : cp_dst + len(cp_data)] = b"\x00" * len(cp_data)
+
+        sess.mmio_write(REG_DATA_BASE_LO, 0)
+        sess.mmio_write(REG_DATA_BASE_HI, 0)
+        sess.mmio_write(REG_SRC_OFFSET, cp_src)
+        sess.mmio_write(REG_DST_OFFSET, cp_dst)
+        sess.mmio_write(REG_CFG_BEATS, cp_beats)
+        sess.mmio_write(REG_CFG_MODE, MODE_COPY | (32 << 8) | (4 << 16))
+        sess.mmio_write(REG_CTRL_STATUS, CTRL_LAUNCH)
+        st = sess.wait_done(timeout_polls=5000)
+        assert (st & CTRL_DONE) and not (st & CTRL_ERROR), f"ddr4_zu3eg COPY bad status: 0x{st:x}"
+
+        got_cp = bytes(sess.mem[cp_dst : cp_dst + len(cp_data)])
+        assert got_cp == cp_data, "ddr4_zu3eg COPY byte-exact mismatch"
+        hw_csum = sess.mmio_read(REG_CHECKSUM_LO) | (sess.mmio_read(REG_CHECKSUM_HI) << 32)
+        assert hw_csum == compute_checksum(cp_data), "ddr4_zu3eg COPY checksum mismatch"
+        rd_min = sess.mmio_read(REG_RD_FIRST_LAT_MIN)
+        wr_min = sess.mmio_read(REG_WR_B_LAT_MIN)
+        assert rd_min >= 22, f"expected ddr4_zu3eg rd_lat >= 22, got {rd_min}"
+        assert wr_min >= 14, f"expected ddr4_zu3eg wr_b_lat >= 14, got {wr_min}"
+        cp_cyc = sess.mmio_read(REG_CYCLE_CNT)
+    finally:
+        sess.close()
+
+    assert "profile=ddr4_zu3eg" in sess.stdout_text, f"missing +ddr_stats=1 summary:\n{sess.stdout_text}"
+    print(
+        f"test_probe PASS (ddr4_zu3eg): bw100={cycles_by_bw[100]} cyc vs bw50={cycles_by_bw[50]} cyc, "
+        f"COPY({cp_beats} beats in {cp_cyc} cyc, rd_min={rd_min}, wr_min={wr_min})"
+    )
 
 
 if __name__ == "__main__":

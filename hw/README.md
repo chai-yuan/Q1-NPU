@@ -15,8 +15,11 @@ hw/
 │   ├── BENCHMARKS.md          # v3.0 / v3.1 55nm ASIC、FPGA OOC 与仿真性能基准记录
 │   ├── q1_v3_arch.d2 / .svg   # v3 微架构拓扑图
 │   └── rtl/                   # v3 可综合 SystemVerilog RTL 实现
-├── v4/                        # 下一代架构构想归档
-│   └── IDEAS.md               # v3 未实施的优化与扩展设想（混合精度位平面、流式归约等）
+├── v4/                        # 下一代架构审阅稿与 RTL 接口框架
+│   ├── README.md              # v4 数据流、接口类别和实现边界
+│   ├── REVIEW.md              # 当前构想审阅记录与实现前约束
+│   ├── IDEAS.md               # v3 未实施的优化与扩展设想（混合精度位平面、流式归约等）
+│   └── rtl/                   # 仅接口与功能约定的 v4 空模块
 ├── probe/                     # 平台接入、AXI4 带宽/延迟剖析与板级自检探针核（与 q1_soc_top 同端口签名）
 │   ├── README.md              # 寄存器手册、测试模式与延迟/带宽测绘说明
 │   └── rtl/                   # 探针核 RTL 与纯 Verilog-2001 Vivado BD 包装层

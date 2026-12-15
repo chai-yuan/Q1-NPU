@@ -1,5 +1,7 @@
 # `hw/sta` — 时序与面积分析
 
+开源加速器对照见[面积、时序与模型成绩总表](compare/README.md)。新增参考设计时按[一次性综合指南](compare/ANALYSIS.md)在 `/tmp` 中分析。
+
 本目录用 **Yosys + ICS55 PDK + OpenSTA** 对目标硬件 RTL（默认 `HW=v2`，即 `../v2/rtl/`）做 post-synthesis 的
 Fmax 与面积分析，并自动生成 Markdown 报告。目标是快速回答：
 

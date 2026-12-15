@@ -32,6 +32,7 @@
 - **[Gemmini](https://github.com/ucb-bar/gemmini)**（[`references/gemmini`](references/gemmini)）：参考其加速器微架构组织与端到端系统集成思路。
 - **[RedMulE](https://github.com/pulp-platform/redmule)**（[`references/redmule`](references/redmule)）：参考其紧凑矩阵引擎与低精度硬件设计。
 - **[TriXium](https://github.com/enjoy-digital/trixium)**（[`references/trixium`](references/trixium)）：面向 FPGA 的开源三值 LLM 加速器，与本项目目标高度相近，用于对照系统架构与带宽利用策略。
+- **[NVIDIA NVDLA](https://github.com/nvdla/hw)**（[`references/nvdla`](references/nvdla)）提供 1,024 路 INT8 MAC 的[配置](references/nvdla/spec/defs/nv_medium_1024_full.spec)，用于研究卷积缓存、数据复用和后处理流水线。面积与模型对照见[总表](hw/sta/compare/README.md)。
 
 ---
 

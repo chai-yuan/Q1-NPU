@@ -1,0 +1,6 @@
+partition,instances,standard_cells,dffs,logic_um2,sram_instances,sram_bits
+NV_NVDLA_partition_a,1,44469,8368,129396.40,2,135168
+NV_NVDLA_partition_c,1,329214,66769,981958.32,52,4264840
+NV_NVDLA_partition_m,2,536228,26534,1292735.36,0,0
+NV_NVDLA_partition_o,1,582558,134597,1855699.44,18,142464
+NV_NVDLA_partition_p,1,431574,73338,1319748.36,8,279040

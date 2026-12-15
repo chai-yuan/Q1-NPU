@@ -33,7 +33,7 @@ if {$unc ne ""} {
 # Fmax is an internal reg-to-reg number.
 if {[info exists env(IO_DELAY)] && $env(IO_DELAY) ne ""} {
     set io_delay $env(IO_DELAY)
-    set non_clock_inputs [remove_from_collection [all_inputs] [get_ports $clk_port]]
+    set non_clock_inputs [all_inputs -no_clocks]
     set_input_delay $io_delay -clock clk $non_clock_inputs
     set_output_delay $io_delay -clock clk [all_outputs]
 }

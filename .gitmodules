@@ -15,3 +15,7 @@
 [submodule "references/trixium"]
 	path = references/trixium
 	url = https://github.com/enjoy-digital/trixium.git
+[submodule "references/nvdla"]
+	path = references/nvdla
+	url = https://github.com/nvdla/hw.git
+	branch = master

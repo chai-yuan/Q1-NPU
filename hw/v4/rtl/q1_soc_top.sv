@@ -1,8 +1,50 @@
 `default_nettype none
 
-// SoC 接入顶层。沿用 v3 仿真侧端口名和兼容侧带，外部数据口可选 64 或 128 位。
-// ap_clk 单时钟，ap_rst_n 同步低有效。Ctrl 驱动 Core 和 DMA 的 launch、abort 与复位。
-// 地址重定位及 AXI 事务只在 DMA 内可见。WID 和双位 LOCK 为现有接入层兼容端口。
+/*
+============================================================================
+q1_soc_top (Q1-NPU v4 面向 SoC 接入的 AXI 顶层封装)
+----------------------------------------------------------------------------
+模块职责与设计边界：
+- 将协议无关计算核心 q1_core_top 封装为标准 AXI IP，单时钟 ap_clk、同步低有效
+  复位 ap_rst_n、中断输出 irq；对外暴露 32-bit AXI4-Lite 从口 (s_axi_control_*)
+  与 64/128-bit 可配 AXI4 Full 主口 (m_axi_gmem_*)。
+- 保留 WID 与双位 AWLOCK/ARLOCK 作为既有 SoC/IPI 接入层兼容侧带；所有全局地址
+  重定位、位宽转换与 AXI 突发事务均收敛在 q1_soc_dma 内部，对核内完全透明。
+- 内部集成三个顶层子模块：
+  - q1_soc_ctrl：AXI4-Lite 控制状态寄存器、错误锁存、性能计数与中断；向 Core
+    发起 launch，向 DMA 提供 data_base_addr，并统一编排 abort 与排空后 soft_reset
+  - q1_core_top：协议无关 128-bit 计算核心（Fetch/Dispatch/Semaphore、Load/
+    Compute/VPU/Store 四引擎与片上分区 1RW SRAM）
+  - q1_soc_dma：两读一写单 ID AXI4 主口适配引擎（64/128-bit 位宽转换、4 KiB 与
+    子突发切分、多 Outstanding 读写及 abort 安全排空）
+
+内部模块拓扑：
+                 s_axi_control_* (AXI4-Lite Slave, 32b)
+                                   |
+                                   v
+                 +------------------------------------+
+   irq <---------|            q1_soc_ctrl             |
+                 |  (控制状态 / 错误码 / 性能计数器)   |
+                 +--------+------------------+--------+
+                          | launch / status  | data_base / dma_status
+                          | abort / soft_rst | abort / soft_rst
+                          v                  |
+                 +-------------------+       |
+                 |    q1_core_top    |       |
+                 | (Q1-NPU v4 计算核) |       |
+                 +--+------+------+--+       |
+                    |      |      |          |
+          fetch_req | load | store_req       |
+                    v      v      v          v
+                 +------------------------------------+
+                 |             q1_soc_dma             |
+                 | (128b<->64/128b + 多 Outstanding)  |
+                 +-----------------+------------------+
+                                   |
+                                   v
+                 m_axi_gmem_* (AXI4 Master, 64/128b)
+============================================================================
+*/
 module q1_soc_top #(
     parameter int unsigned C_S_AXI_CONTROL_ADDR_WIDTH = 16,
     parameter int unsigned C_S_AXI_CONTROL_DATA_WIDTH = 32,

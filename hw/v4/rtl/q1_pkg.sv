@@ -1,7 +1,29 @@
 `default_nettype none
 
-// v4 模块间的线束定义。仅 insn_t 对应外部编码，其余结构均为片内接口。
-// packed 数组下标 0 在最低位。每个结构只含一个方向的信号。
+/*
+============================================================================
+q1_pkg (Q1-NPU v4 全核公共数据类型、指令结构与模块间接口线束包)
+----------------------------------------------------------------------------
+包职责与统一约定：
+- 集中定义 Q1-NPU v4 各子系统间的标准数据类型与单向打包结构体（每个结构仅含
+  单一方向信号，packed 数组下标 0 位于最低位）：
+  1. 基础数值类型：beat_t (128b)、bf16_t (16b)、ufp24_t (1s+8e+15m, RTZ/FTZ)、
+     vec_t (8×uFP24)、tile_t (4×4 uFP24)；
+  2. 指令与控制状态：queue_e / opcode_e / insn_t（仅 insn_t 对应外部 128b
+     宏指令编码）、launch_t、engine_status_t、core_status_t（所有错误信号
+     均持平至复位，取指等外部读通过 1-bit fetch_wait_dma 上报）；
+  3. Core <-> DMA 128-bit 顺序流式接口：dma_cmd_t / rd_req_t / rd_rsp_t /
+     wr_req_t / wr_rsp_t / dma_status_t；
+  4. 片上 1RW 存储接口：wgt_wr_t / wgt_rd_t / wgt_row_t、act_scale_t /
+     act_wr_t / act_rd_t、acc_port_t / acc_rd_t、VSP_DEPTH (512) 与
+     vsp_rd_t / vsp_wr_t、pwl_wr_t；
+  5. Compute 内部接口：weight_e（单一 W_I8 覆盖 W8 与 KV-Cache A8）、
+     codebook_t、dot_step_t（携带 OP_GEMM 指定的 scale_bf16）、act_slice_t /
+     trits_t / weight_slice_t / acc_tag_t；
+  6. VPU 内部接口：uop_t (16b)、vmem_e / vmem_op_e / vmem_req_t（VM_ACC 使用
+     9-bit 宏对号 {acc_addr[7:0], pair_sel}，单路 VSP 读无 src 字段）。
+============================================================================
+*/
 package q1_pkg;
     typedef logic [127:0] beat_t;
     typedef logic [15:0]  bf16_t;
@@ -44,7 +66,7 @@ package q1_pkg;
     typedef struct packed {
         logic       busy;
         logic       done;       // 成功脉冲，含全局 FINISH
-        logic       decode_err;
+        logic       decode_err; // 以下错误信号均持平至复位
         logic       sem_overflow;
         logic [3:0] engine_fault;
         logic [3:0] retire;     // 各向量均按 queue_e 索引，FINISH 单独由 done 计数
@@ -52,7 +74,7 @@ package q1_pkg;
         logic [3:0] active;
         logic [3:0] wait_sem;
         logic [3:0] wait_dma;
-        logic [3:0] wait_fetch;
+        logic       fetch_wait_dma; // Fetch 引擎等待外部读返回拍
     } core_status_t;
 
     // Core → DMA 请求与 DMA → Core 返回。命令、数据独立握手。
@@ -166,13 +188,12 @@ package q1_pkg;
 
     // Compute 内部。格式枚举只描述译码路径，不指定 GEMM 的外部位域。
     typedef enum logic [2:0] {
-        W_Q1, W_TQ1, W_W2, W_Q4, W_FP4, W_I8
+        W_Q1, W_TQ1, W_W2, W_Q4, W_FP4, W_I8 // W_I8 覆盖 W8 权重与 KV-Cache A8
     } weight_e;
     typedef struct packed {
         logic [2:0][31:0] lut; // 每轮两张 16 项位表，正负互斥
         logic [1:0]       passes;
         logic             radix3;
-        logic             scale_bf16;
         logic signed [3:0] exp_bias;
     } codebook_t;
     typedef struct packed {
@@ -180,6 +201,7 @@ package q1_pkg;
         logic [2:0] step;       // 本次归约内的执行序号，从 0 递增
         logic       last;
         logic       split32;    // 产出两个独立缩放的 G32 部分和
+        logic       scale_bf16; // 权重 scale 格式：0=FP16，1=BF16/E8M0（由 OP_GEMM 提供）
     } dot_step_t;
     typedef logic [63:0][7:0] act_slice_t;
     typedef logic [63:0][1:0] trits_t; // 00=0，01=+1，10=-1
@@ -208,8 +230,7 @@ package q1_pkg;
         vmem_op_e    op;
         vmem_e       target;
         logic [1:0]  bank;
-        logic [9:0]  addr;      // Acc 四元组号，VSP/Act 数据字地址
-        logic        src;       // VSP 读口 0 或 1
+        logic [9:0]  addr;      // Acc 9b 宏对号 {acc_addr[7:0],pair_sel}，VSP/Act 数据字地址
         logic [1:0]  reg_id;    // VLD 返回目标
     } vmem_req_t;
 endpackage

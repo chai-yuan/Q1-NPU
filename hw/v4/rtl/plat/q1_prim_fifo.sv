@@ -1,7 +1,22 @@
 `default_nettype none
 
-// 同步 FIFO，复位只清控制状态。非空时展示队首，受阻保持，空队不组合旁通。
-// 每端按 valid && ready 传输，free_count 为拍初空位数，含尚未被使用的全部容量。
+/*
+============================================================================
+q1_prim_fifo (Q1-NPU v4 平台抽象层：同步 FWFT FIFO 原语)
+----------------------------------------------------------------------------
+模块职责与设计边界：
+- 隔离 SIM / FPGA（深度 >= 16 可映射分布式 LUTRAM）/ ASIC（紧凑 DFF 阵列）的
+  同步 FIFO 物理实现，确保三平台保持严格周期级等价。
+- 握手、空位与复位契约：
+  - 首字直通（FWFT）：非空时持续展示队首 out_data，受阻（!out_ready）时保持
+    输出稳定；空队时不设 in_data -> out_data 组合旁通；
+  - 两端均在 valid && ready 拍完成传输；不设 out_ready -> in_ready 组合旁路
+    （满队即 free_count == 0 时 in_ready 恒为 0），避免跨模块形成组合环；
+  - free_count 输出拍初可用空位数（0..DEPTH）；
+  - reset 为同步高有效，仅清读写指针与计数（不复位数据阵列），上层可将批次
+    start 或 abort 清队信号直接或入 reset 实现同步 Flush。
+============================================================================
+*/
 module q1_prim_fifo #(
     parameter int unsigned WIDTH = 128,
     parameter int unsigned DEPTH = 16

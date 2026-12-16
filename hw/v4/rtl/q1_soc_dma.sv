@@ -1,10 +1,34 @@
 `default_nettype none
 
-// 两读一写与单 ID AXI 的边界。统一加基址，按 4 KiB、最大突发和总线位宽切分。
-// AR 按子突发优先 Fetch，Load 在途不超过 2 KiB。R 按来源分流，64 位口低半在先。
-// Core 的 last / done 均按原命令生成。读写错误统一向 Ctrl 报告，触发整批 abort。
-// 写 FIFO 按 16 B 计深度，含 strb。整段数据到齐才可呈递该段 AW/W，两者独立握手。
-// abort 停接 Core，保留已呈递的 AXI VALID 和已承诺的写数据，收尽 R/B 后才清 busy。
+/*
+============================================================================
+q1_soc_dma (Q1-NPU v4 两读一写单 ID 多 Outstanding AXI4 主口适配引擎)
+----------------------------------------------------------------------------
+模块职责与设计边界：
+- 桥接 q1_core_top 的两路 128-bit 顺序读口（fetch / load）与一路 128-bit 独占
+  写口（store）至外部 64/128-bit m_axi_gmem_* AXI4 Full 主口。
+- 统一完成全局基址重定位（full_addr = data_base_addr + cmd.addr，要求
+  data_base_addr 按 16 B 对齐）、4 KiB 地址边界切分、最大子突发切分以及
+  128b <-> 64/128b 总线位宽转换（64-bit 模式下小端低半 64b 在先）。
+- 读通道（单 ARID=0 保序，上限 MAX_RD_OUTSTANDING）：
+  - AR 按子突发固定优先服务 Fetch，Load 侧限制在途读总量不超过 2 KiB 以防
+    Fetch 队头阻塞；
+  - R 通道按在途队列顺序分流回 Fetch/Load，并按 Core 原命令边界生成 last。
+- 写通道（上限 MAX_WR_OUTSTANDING）：
+  - wr_req_t 的 cmd 与 data 独立握手，约定同一笔写命令的 cmd 握手必须先于或
+    同拍于其首拍 data（允许 cmd 适度超前进入写命令队列）；
+  - 写 FIFO 按 16 B 拍计深度（WR_FIFO_DEPTH，含 16-bit strb），凑齐整段子突发
+    数据后才呈递该段 AW 与 W（两者独立握手）；收齐整条 Core 写命令全部子突发
+    的成功 B 响应后输出单拍 store_rsp.done。
+- 错误处理与 abort 安全排空契约：
+  - 任意 RRESP 或 BRESP 非 OKAY 时，当拍立即置位内部错态，同步抑制
+    store_rsp.done 与向 Core 转发后续坏 RDATA（杜绝抢跑退休），并将
+    dma_status.rd_err / wr_err 持平至复位以触发 Ctrl 发起全局 abort；
+  - 收到 abort 后立即停止接收 Core 新请求与写数据，严格保持已呈递的 AXI *VALID
+    与已承诺的写子突发数据完成握手，收尽全部在途 R 与 B 响应且所有 *VALID 撤销
+    后才拉低 dma_status.busy，供 Ctrl 安全施加 soft_reset。
+============================================================================
+*/
 module q1_soc_dma import q1_pkg::*; #(
     parameter int unsigned C_M_AXI_GMEM_ID_WIDTH     = 8,
     parameter int unsigned C_M_AXI_GMEM_ADDR_WIDTH   = 32,

@@ -50,7 +50,7 @@ module q1_soc_top #(
     parameter int unsigned C_S_AXI_CONTROL_DATA_WIDTH = 32,
     parameter int unsigned C_M_AXI_GMEM_ID_WIDTH     = 8,
     parameter int unsigned C_M_AXI_GMEM_ADDR_WIDTH   = 32,
-    parameter int unsigned C_M_AXI_GMEM_DATA_WIDTH   = 64,
+    parameter int unsigned C_M_AXI_GMEM_DATA_WIDTH   = 128,
     parameter int unsigned C_M_AXI_GMEM_AWUSER_WIDTH = 1,
     parameter int unsigned C_M_AXI_GMEM_ARUSER_WIDTH = 1,
     parameter int unsigned C_M_AXI_GMEM_WUSER_WIDTH  = 1,
@@ -132,6 +132,40 @@ module q1_soc_top #(
     input  wire [C_M_AXI_GMEM_ID_WIDTH-1:0]        m_axi_gmem_RID,
     input  wire [C_M_AXI_GMEM_RUSER_WIDTH-1:0]     m_axi_gmem_RUSER
 );
+    import q1_pkg::*;
+    wire clock = ap_clk;
+    wire ext_reset = !ap_rst_n;
+    wire soft_reset, abort, launch_valid, launch_ready;
+    wire reset = ext_reset || soft_reset;
+    wire [63:0] data_base_addr;
+    wire launch_t launch;
+    wire core_status_t core_status;
+    wire dma_status_t dma_status;
+    wire rd_req_t fetch_req, load_req;
+    wire rd_rsp_t fetch_rsp, load_rsp;
+    wire wr_req_t store_req;
+    wire wr_rsp_t store_rsp;
+    q1_soc_ctrl #(
+        .C_S_AXI_CONTROL_ADDR_WIDTH(C_S_AXI_CONTROL_ADDR_WIDTH),
+        .C_S_AXI_CONTROL_DATA_WIDTH(C_S_AXI_CONTROL_DATA_WIDTH)
+    ) u_ctrl (.*);
+    q1_core_top u_core (
+        .clock, .reset, .abort, .launch_valid, .launch_ready, .launch,
+        .status(core_status), .dma_busy(dma_status.busy),
+        .fetch_req, .fetch_rsp, .load_req, .load_rsp, .store_req, .store_rsp);
+    q1_soc_dma #(
+        .C_M_AXI_GMEM_ID_WIDTH(C_M_AXI_GMEM_ID_WIDTH),
+        .C_M_AXI_GMEM_ADDR_WIDTH(C_M_AXI_GMEM_ADDR_WIDTH),
+        .C_M_AXI_GMEM_DATA_WIDTH(C_M_AXI_GMEM_DATA_WIDTH),
+        .C_M_AXI_GMEM_AWUSER_WIDTH(C_M_AXI_GMEM_AWUSER_WIDTH),
+        .C_M_AXI_GMEM_ARUSER_WIDTH(C_M_AXI_GMEM_ARUSER_WIDTH),
+        .C_M_AXI_GMEM_WUSER_WIDTH(C_M_AXI_GMEM_WUSER_WIDTH),
+        .C_M_AXI_GMEM_RUSER_WIDTH(C_M_AXI_GMEM_RUSER_WIDTH),
+        .C_M_AXI_GMEM_BUSER_WIDTH(C_M_AXI_GMEM_BUSER_WIDTH),
+        .MAX_RD_OUTSTANDING(MAX_RD_OUTSTANDING),
+        .MAX_WR_OUTSTANDING(MAX_WR_OUTSTANDING),
+        .WR_FIFO_DEPTH(WR_FIFO_DEPTH)
+    ) u_dma (.*);
 endmodule
 
 `default_nettype wire

@@ -25,6 +25,27 @@ module q1_acc_mem import q1_pkg::*; (
     input  wire acc_rd_t   vpu_rd,
     output wire vec_t      vpu_data
 );
+    wire tile_t [1:0] raw;
+    tile_t [1:0] captured;
+    logic [1:0] cb, vb, pair_q;
+    always_ff @(posedge clock) begin
+        captured <= raw;
+        cb <= {cb[0], comp_port.bank};
+        vb <= {vb[0], vpu_rd.bank};
+        pair_q <= {pair_q[0], vpu_rd.pair_sel};
+    end
+    assign comp_data = captured[cb[1]];
+    assign vpu_data = captured[vb[1]][{pair_q[1],1'b0} +: 2];
+    for (genvar b = 0; b < 2; b++) begin : g_bank
+        for (genvar m = 0; m < 4; m++) begin : g_macro
+            wire comp = comp_port.bank == b && comp_port.en[m];
+            wire vpu = vpu_rd.en && vpu_rd.bank == b && vpu_rd.pair_sel == (m >= 2);
+            q1_prim_sram_1rw #(.WIDTH(96), .DEPTH(256)) u_mem (
+                .clock, .en(comp || vpu), .we(comp && comp_port.we),
+                .addr(comp ? comp_port.addr : vpu_rd.addr),
+                .wdata(comp_port.data[m]), .rdata(raw[b][m]));
+        end
+    end
 endmodule
 
 `default_nettype wire

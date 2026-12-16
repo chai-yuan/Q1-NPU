@@ -26,6 +26,16 @@ module q1_prim_sram_1rw #(
     input  wire [WIDTH-1:0]         wdata,
     output wire [WIDTH-1:0]         rdata
 );
+    // TARGET_SIM 基准模型，也可作为未绑定工艺宏时的推断模板。
+    logic [WIDTH-1:0] mem [0:DEPTH-1];
+    logic [WIDTH-1:0] data_q;
+    always_ff @(posedge clock) begin
+        if (en) begin
+            if (we) mem[addr] <= wdata;
+            else    data_q <= mem[addr];
+        end
+    end
+    assign rdata = data_q;
 endmodule
 
 `default_nettype wire

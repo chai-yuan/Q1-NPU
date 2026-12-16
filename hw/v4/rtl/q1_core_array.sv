@@ -39,6 +39,23 @@ module q1_core_array import q1_pkg::*; (
     output wire                       product_last,
     output wire tile_t                product
 );
+    wire use_lut = step.fmt == W_W2 || step.fmt == W_Q4 || step.fmt == W_FP4;
+    wire [3:0][3:0] valid, last;
+    for (genvar col = 0; col < 4; col++) begin : g_col
+        wire trits_t trits;
+        q1_weight_decode u_decode (.step, .codebook, .codes(weight[col].codes), .trits);
+        for (genvar row = 0; row < 4; row++) begin : g_row
+            q1_core_dot u_dot (
+                .clock, .reset, .abort, .step_valid, .step,
+                .radix3(use_lut ? codebook.radix3 : step.fmt == W_I8),
+                .act(act[row]), .trits, .a_scale(a_scale[row]), .w_scale(weight[col].scale),
+                .scale_bf16(step.scale_bf16), .exp_bias(use_lut ? codebook.exp_bias : 4'd0),
+                .product_valid(valid[row][col]), .product_last(last[row][col]),
+                .product(product[row][col]));
+        end
+    end
+    assign product_valid = valid[0][0];
+    assign product_last = last[0][0];
 endmodule
 
 `default_nettype wire

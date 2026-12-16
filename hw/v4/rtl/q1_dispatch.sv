@@ -49,6 +49,31 @@ module q1_dispatch import q1_pkg::*; #(
     output wire insn_t [3:0]    cmd,
     input  wire engine_status_t [3:0] status
 );
+    localparam int CW = $clog2(FIFO_DEPTH+1);
+    wire [3:0][CW-1:0] space;
+    wire [3:0][2:0] pop_mask, push_mask;
+    wire [3:0] retire, eligible, valid;
+    wire [3:0] issue = cmd_valid & cmd_ready;
+    wire run = !reset && !start && !abort;
+    wire [CW-1:0] lo = space[0] < space[1] ? space[0] : space[1];
+    wire [CW-1:0] hi = space[2] < space[3] ? space[2] : space[3];
+    assign min_free = lo < hi ? lo : hi;
+    assign empty = ~valid;
+    assign cmd_valid = valid & eligible & {4{run}};
+    assign wait_sem = valid & ~eligible & cmd_ready & {4{run}};
+
+    for (genvar q = 0; q < 4; q++) begin : g_queue
+        q1_prim_fifo #(.WIDTH($bits(insn_t)), .DEPTH(FIFO_DEPTH)) u_queue (
+            .clock, .reset(reset || start || abort),
+            .in_valid(run && enq_valid && enq_queue == q), .in_ready(), .in_data(enq_insn),
+            .out_valid(valid[q]), .out_ready(issue[q]), .out_data(cmd[q]), .free_count(space[q]));
+        assign pop_mask[q] = cmd[q].pop_mask;
+        assign push_mask[q] = status[q].push_mask;
+        assign retire[q] = status[q].retire && run;
+    end
+    q1_semaphore_unit u_sem (
+        .clock, .reset, .abort, .start, .pop_mask, .eligible,
+        .issue, .retire, .push_mask, .overflow(sem_overflow));
 endmodule
 
 `default_nettype wire

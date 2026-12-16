@@ -40,6 +40,131 @@ module q1_core_dot import q1_pkg::*; (
     output wire                  product_last,
     output wire ufp24_t          product
 );
+    typedef struct packed {
+        logic sign;
+        logic signed [10:0] exp;
+        logic [18:0] mant;
+    } scale_t;
+    function automatic scale_t combine(input bf16_t a, input logic [15:0] w);
+        logic [10:0] wm;
+        logic signed [10:0] we;
+        scale_t s;
+        wm = scale_bf16 ? {1'b1,w[6:0],3'b0} : {1'b1,w[9:0]};
+        we = scale_bf16 ? 11'(w[14:7]) : 11'(w[14:10])+11'd112;
+        if (!scale_bf16 && w[14:10] == 0) begin
+            // FP16 次正规数也在 uFP24 的正规范围内。
+            wm = {1'b0,w[9:0]};
+            we = 113;
+        end
+        s.sign = a[15]^w[15];
+        s.exp = $signed({3'b0,a[14:7]}) + we - 11'sd144 + 11'($signed(exp_bias));
+        s.mant = a[14:7] == 0 || we == 0 ? 0 : {1'b1,a[6:0]} * wm;
+        return s;
+    endfunction
+
+    logic signed [10:0] groups [8];
+    logic signed [12:0] halves [2];
+    for (genvar g = 0; g < 8; g++) begin : g_tree
+        logic signed [7:0] term [8];
+        logic signed [8:0] pair_sum [4];
+        logic signed [9:0] quad [2];
+        always_comb begin
+            for (int i = 0; i < 8; i++) begin
+                case (trits[g*8+i])
+                    1: term[i] = $signed(act[g*8+i]);
+                    2: term[i] = -$signed(act[g*8+i]);
+                    default: term[i] = 0;
+                endcase
+            end
+            for (int i = 0; i < 4; i++) pair_sum[i] = term[i*2] + term[i*2+1];
+            for (int i = 0; i < 2; i++) quad[i] = pair_sum[i*2] + pair_sum[i*2+1];
+        end
+        always_ff @(posedge clock) if (step_valid) groups[g] <= quad[0] + quad[1];
+    end
+    dot_step_t s1, s2;
+    logic r1, r2, v1, v2;
+    scale_t [1:0] scale1, scale2, scale3;
+    // 码本最多 13 * 32 * 127，需 17 位。I8 的单半最多 8 * 32 * 127。
+    logic signed [15:0] high [2];
+    logic signed [16:0] partial [2], next_sum [2];
+    logic signed [19:0] result_q [2], reduced [2];
+    for (genvar h = 0; h < 2; h++) begin : g_half
+        always_comb begin
+            next_sum[h] = 17'($signed(halves[h]));
+            if (s2.step != 0 && !(s2.fmt == W_I8 && s2.step == 3)) begin
+                if (s2.fmt == W_Q1 || s2.fmt == W_TQ1)
+                    next_sum[h] += partial[h];
+                else
+                    next_sum[h] += (partial[h] <<< 1) + (r2 ? partial[h] : 17'sd0);
+            end
+            reduced[h] = 20'($signed(next_sum[h]));
+            if (s2.fmt == W_I8) reduced[h] += 20'($signed(high[h])) <<< 4;
+        end
+        always_ff @(posedge clock) begin
+            if (step_valid && step.step == 0) scale1[h] <= combine(a_scale[h],w_scale[h]);
+            if (v1) halves[h] <= (13'(groups[4*h])+13'(groups[4*h+1])) +
+                                 (13'(groups[4*h+2])+13'(groups[4*h+3]));
+            if (v2) begin
+                partial[h] <= next_sum[h];
+                if (s2.step == 2) high[h] <= next_sum[h][15:0];
+            end
+        end
+    end
+    logic first, split_q, second, scaling, last_mul, valid_q, last_q;
+    logic [38:0] magnitude;
+    logic sign_q;
+    logic signed [10:0] exp_q;
+    ufp24_t product_q;
+    wire [19:0] integer_sum = second ? result_q[1] : result_q[0];
+    wire [19:0] abs_sum = integer_sum[19] ? -integer_sum : integer_sum;
+    wire scale_t factor = scale3[second];
+    function automatic ufp24_t normalize(input logic [38:0] mag);
+        logic [5:0] lead;
+        logic [38:0] norm;
+        lead = 0;
+        for (int i = 0; i < 39; i++) if (mag[i]) lead = 6'(i);
+        norm = mag << (38-lead);
+        return mag == 0 ? 0 : fp_pack(sign_q, exp_q + $signed({5'b0,lead}),norm[37:23]);
+    endfunction
+    always_ff @(posedge clock) begin
+        s1 <= step;
+        s2 <= s1;
+        r1 <= radix3;
+        r2 <= r1;
+        scale2 <= scale1;
+        if (v2 && s2.last) begin
+            result_q[0] <= s2.split32 ? reduced[0] : reduced[0]+reduced[1];
+            result_q[1] <= reduced[1];
+            split_q <= s2.split32;
+            scale3 <= scale2;
+        end
+        if (first || second) begin
+            magnitude <= abs_sum * factor.mant;
+            sign_q <= integer_sum[19]^factor.sign;
+            exp_q <= factor.exp;
+            last_mul <= second || !split_q;
+        end
+        product_q <= normalize(magnitude);
+        last_q <= last_mul;
+        if (reset || abort) begin
+            v1 <= 0;
+            v2 <= 0;
+            first <= 0;
+            second <= 0;
+            scaling <= 0;
+            valid_q <= 0;
+        end else begin
+            v1 <= step_valid;
+            v2 <= v1;
+            first <= v2 && s2.last;
+            second <= first && split_q;
+            scaling <= first || second;
+            valid_q <= scaling;
+        end
+    end
+    assign product_valid = valid_q && !abort;
+    assign product_last = product_valid && last_q;
+    assign product = product_q;
 endmodule
 
 `default_nettype wire

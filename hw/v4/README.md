@@ -1,6 +1,6 @@
-# Q1-NPU v4 设计框架
+# Q1-NPU v4 RTL
 
-建议先看 [架构审阅](REVIEW.md)，再对照 [Core 顶层](rtl/q1_core_top.sv) 和 [公共类型](rtl/q1_pkg.sv) 看接口。24 个模块均只有功能注释、参数和端口声明，无内部连线、实例或行为逻辑。
+从 [Core 顶层](rtl/q1_core_top.sv) 和 [公共类型](rtl/q1_pkg.sv) 查看接口。24 个模块已接入 [SoC 顶层](rtl/q1_soc_top.sv)。[编码说明](ENCODING.md) 记录了当前实现采用的宏指令、微码、张量布局和 MMIO。
 
 ## 总体数据流
 
@@ -28,12 +28,12 @@
 
 | 议题 | 本版约定 |
 | --- | --- |
-| 主指令 | 沿用 [ISA 草稿](ISA_CTRL_DRAFT.md) 的 10 位头。`SYNC` 用 `[11:10]` 选队列，`FINISH` 是全局尾栅栏。其余载荷保留原始位串，片内结构不规定外部位序 |
+| 主指令 | [宏指令](ENCODING.md#宏指令)使用 10 位公共头。`SYNC` 用 `[11:10]` 选队列，`FINISH` 是全局尾栅栏。载荷按 `q1_pkg` 的打包类型解释 |
 | 前端 | 四队列各 16 项，配置指令同队列保序。`min_free` 包括宽立即数所需的空间 |
 | Compute | 4×4 阵列，64 路三值点积，W8 采用六轮。发射前预约 Acc，按序返回 |
 | VPU | 单发射、8 路、128×16b IMEM。PWL 由 Load 装填。Q8 数据与头部可分时写 |
 | VSP | 4 Bank，每 Bank 暂用 512 字，深度集中在 `q1_pkg.sv`。Store 只读取 VSP |
-| DMA | Core 每拍 16 B，地址与行起点按 16 B 对齐。命令长度按实际拍数编码。外部默认 64b，可切换 128b |
+| DMA | Core 每拍 16 B，地址与行起点按 16 B 对齐。命令长度按实际拍数编码。外部 AXI4 数据位宽默认 128 位，设置 `C_M_AXI_GMEM_DATA_WIDTH=64` 可切换到 64 位 |
 
 ## 目录
 
@@ -61,11 +61,14 @@
 - `abort` 后不再产生新的退休、信号量发布或写使能。已经呈递给 AXI 的事务必须排空，
   DMA 空闲后才允许 Core 复位。
 
-## 接口检查
+## TARGET_SIM 位宽检查
 
-从 `hw/v4/` 运行，先读包文件。该检查覆盖声明和类型。功能、时序及面积需待实现后验证。
+在 `hw/v4/` 下用 Verilator 分别检查默认的 128 位配置和显式指定的 64 位配置。平台原语使用通用可推断 RTL，暂未绑定专用工艺宏或 FPGA 原语。
 
 ```sh
-verilator --lint-only -Wno-MULTITOP rtl/q1_pkg.sv $(find rtl -name '*.sv' ! -name q1_pkg.sv)
+verilator --lint-only -DTARGET_SIM -Wno-SYMRSVDWORD --top-module q1_soc_top \
+    rtl/q1_pkg.sv $(find rtl -name '*.sv' ! -name q1_pkg.sv)
+verilator --lint-only -DTARGET_SIM -Wno-SYMRSVDWORD --top-module q1_soc_top \
+    -GC_M_AXI_GMEM_DATA_WIDTH=64 rtl/q1_pkg.sv $(find rtl -name '*.sv' ! -name q1_pkg.sv)
 ```
 

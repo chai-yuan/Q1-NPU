@@ -42,6 +42,74 @@ module q1_fetch_unit import q1_pkg::*; #(
     output wire               decode_err,
     output wire               wait_dma
 );
+    logic active, error_q, finished;
+    logic [31:0] addr, left, remaining;
+    logic [5:0] reserved;
+    logic [1:0] outstanding;
+    dma_cmd_t pending;
+    queue_e route;
+    logic illegal;
+    wire run = active && !reset && !abort && !error_q;
+    assign enq_insn = insn_t'(fetch_rsp.data);
+    assign enq_queue = route;
+    always_comb begin
+        illegal = 0;
+        route = Q_LOAD;
+        case (enq_insn.opcode)
+            OP_LOAD: route = Q_LOAD;
+            OP_GEMM, OP_SET_CODEBOOK: route = Q_COMP;
+            OP_VPU_CFG, OP_VPU_EXEC, OP_VPU_PROG: route = Q_VPU;
+            OP_STORE: route = Q_STORE;
+            OP_SYNC: route = queue_e'(enq_insn.payload[1:0]);
+            OP_FINISH: illegal = |{enq_insn.pop_mask, enq_insn.push_mask};
+            default: illegal = 1;
+        endcase
+    end
+    wire receive = run && fetch_rsp.data_valid;
+    wire tail = enq_insn.opcode == OP_FINISH;
+    wire bad = receive && (illegal || (tail != (remaining == 1)));
+    assign enq_valid = receive && !tail && !bad;
+    assign finish_seen = finished && !start && !abort && !error_q;
+    assign decode_err = error_q;
+    assign fetch_req.data_ready = run;
+    assign fetch_req.cmd = run && !bad ? pending : '0;
+    assign wait_dma = run && (reserved != 0 || pending.valid) && !fetch_rsp.data_valid;
+
+    // 呈递时一次性扣减信用，cmd_ready 仅释放呈递寄存器。
+    wire [31:0] credit = 32'(min_free) - 32'(reserved);
+    wire [31:0] room = credit < 16 ? credit : 16;
+    wire [5:0] length = 6'(left < room ? left : room);
+    wire book = run && (!pending.valid || fetch_rsp.cmd_ready) &&
+                outstanding < 2 && length != 0 && !bad;
+    always_ff @(posedge clock) begin
+        if (reset || abort || start) begin
+            active <= start && !reset && !abort;
+            finished <= 0;
+            pending.valid <= 0;
+            outstanding <= 0;
+            reserved <= 0;
+            addr <= launch.addr;
+            left <= launch.count;
+            remaining <= launch.count;
+            if (reset) error_q <= 0;
+            else if (start && !abort && (launch.count == 0 || |launch.addr[3:0] ||
+                33'(launch.count) > ((33'h100000000 - 33'(launch.addr)) >> 4))) error_q <= 1;
+        end else if (run) begin
+            if (bad) error_q <= 1;
+            if (receive && tail && !bad) begin
+                finished <= 1;
+                active <= 0;
+            end
+            if (receive) remaining <= remaining - 1;
+            if (book) begin
+                pending <= '{valid:1'b1, addr:addr, beats:16'(length)};
+                addr <= addr + (32'(length) << 4);
+                left <= left - 32'(length);
+            end else if (fetch_rsp.cmd_ready) pending.valid <= 0;
+            reserved <= reserved + (book ? length : 0) - 6'(receive);
+            outstanding <= outstanding + 2'(book) - 2'(receive && fetch_rsp.last);
+        end
+    end
 endmodule
 
 `default_nettype wire

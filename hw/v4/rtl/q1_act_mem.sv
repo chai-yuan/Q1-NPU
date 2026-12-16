@@ -25,6 +25,24 @@ module q1_act_mem import q1_pkg::*; (
     output wire beat_t      act_data,
     output wire act_scale_t act_meta
 );
+    wire beat_t [1:0] data;
+    wire act_scale_t [1:0] meta;
+    logic bank_q;
+    always_ff @(posedge clock) bank_q <= act_rd.bank;
+    assign act_data = data[bank_q];
+    assign act_meta = meta[bank_q];
+    for (genvar b = 0; b < 2; b++) begin : g_bank
+        wire ld = load_wr.bank == b && (load_wr.data_en || load_wr.scale_en);
+        wire act_wr_t wr = ld ? load_wr : vpu_wr;
+        wire dw = wr.bank == b && wr.data_en;
+        wire sw = wr.bank == b && wr.scale_en;
+        q1_prim_sram_1rw #(.WIDTH(128), .DEPTH(1024)) u_data (
+            .clock, .en(dw || (act_rd.bank == b && act_rd.data_en)), .we(dw),
+            .addr(dw ? wr.data_addr : act_rd.data_addr), .wdata(wr.data), .rdata(data[b]));
+        q1_prim_sram_1rw #(.WIDTH(65), .DEPTH(128)) u_scale (
+            .clock, .en(sw || (act_rd.bank == b && act_rd.scale_en)), .we(sw),
+            .addr(sw ? wr.scale_addr : act_rd.scale_addr), .wdata(wr.meta), .rdata(meta[b]));
+    end
 endmodule
 
 `default_nettype wire

@@ -50,6 +50,96 @@ module q1_vpu_lsu import q1_pkg::*; (
     output wire vsp_wr_t       vsp_wr,
     output wire act_wr_t       act_wr
 );
+    logic rd0, rd1;
+    logic [1:0] reg0, reg1;
+    logic acc0, acc1;
+    logic [1:0] count;
+    logic pending;
+    beat_t low_row, high_row;
+    vmem_req_t second;
+    wire run = !abort && !reset;
+    wire accept = req_valid && req_ready;
+    wire load = req.op == VLD_DATA;
+    wire packing = req.op == VST_Q8 || (dual_row && req.op == VST_BF16);
+    wire complete = !packing || (dual_row && req.op == VST_Q8 ? count == 3 : count == 1);
+    // 第二行写口占用时，仍可接收下组的首片，或访问其他 Bank。
+    assign req_ready = run && (!pending || !complete ||
+                       (load && (req.target != second.target || req.bank != second.bank)));
+    assign acc_rd = '{en:accept && req.target == VM_ACC && req.op == VLD_DATA,
+                      bank:req.bank[0], pair_sel:req.addr[0], addr:req.addr[8:1]};
+    assign vsp_rd = '{en:accept && req.target == VM_VSP && req.op == VLD_DATA,
+                      bank:req.bank, addr:req.addr[$bits(vsp_addr_t)-1:0]};
+    assign wb_valid = rd1 && run;
+    assign wb_reg = reg1;
+    assign wb_data = acc1 ? acc_data : unpack_bf16(vsp_data);
+    assign idle = !rd0 && !rd1 && count == 0 && !pending;
+
+    function automatic vec_t unpack_bf16(input beat_t x);
+        vec_t r;
+        for (int i = 0; i < 8; i++) r[i] = from_bf16(x[i*16 +: 16]);
+        return r;
+    endfunction
+    function automatic beat_t pack_bf16(input vec_t x);
+        beat_t r;
+        for (int i = 0; i < 8; i++) r[i*16 +: 16] =
+            {x[i][23],x[i][22:15],x[i][14:8]};
+        return r;
+    endfunction
+    function automatic logic [63:0] pack_q8(input vec_t x);
+        logic [63:0] r;
+        for (int i = 0; i < 8; i++) r[i*8 +: 8] = fp_quant(x[i]);
+        return r;
+    endfunction
+    wire [63:0] bytes_q8 = pack_q8(store_data);
+    wire beat_t words_bf = pack_bf16(store_data);
+    beat_t row0, row1;
+    always_comb begin
+        row0 = low_row;
+        row1 = high_row;
+        if (dual_row && req.op == VST_Q8) begin
+            row0[32*count +: 32] = bytes_q8[31:0];
+            row1[32*count +: 32] = bytes_q8[63:32];
+        end else if (dual_row) begin
+            row0[64*count[0] +: 64] = words_bf[63:0];
+            row1[64*count[0] +: 64] = words_bf[127:64];
+        end else row0[64*count[0] +: 64] = bytes_q8;
+    end
+    wire write = run && (pending || (accept && !load && complete));
+    wire vmem_req_t dst = pending ? second : req;
+    wire beat_t data = pending ? high_row : req.op == VST_SCALE ? {64'd0,scales} :
+                       packing ? row0 : words_bf;
+    assign vsp_wr = '{en:write && dst.target == VM_VSP, bank:dst.bank,
+                      addr:vsp_addr_t'(dst.addr), data:data};
+    assign act_wr = '{bank:dst.bank[0], data_en:write && dst.target == VM_ACT && dst.op == VST_Q8,
+                      data_addr:dst.addr, data:data,
+                      scale_en:write && dst.target == VM_ACT && dst.op == VST_SCALE,
+                      scale_addr:dst.addr[9:3], meta:{1'b1,scales}};
+    always_ff @(posedge clock) begin
+        if (reset || abort) begin
+            rd0 <= 0;
+            rd1 <= 0;
+            count <= 0;
+            pending <= 0;
+        end else begin
+            rd1 <= rd0;
+            rd0 <= accept && load;
+            acc0 <= req.target == VM_ACC;
+            acc1 <= acc0;
+            reg0 <= req.reg_id;
+            reg1 <= reg0;
+            pending <= 0;
+            if (accept && packing) begin
+                low_row <= row0;
+                high_row <= row1;
+                count <= complete ? 0 : count+1'b1;
+                if (dual_row && complete) begin
+                    pending <= 1;
+                    second <= req;
+                    second.addr <= req.addr + row1_stride;
+                end
+            end
+        end
+    end
 endmodule
 
 `default_nettype wire

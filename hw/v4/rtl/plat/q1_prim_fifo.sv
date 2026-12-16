@@ -31,6 +31,35 @@ module q1_prim_fifo #(
     output wire [WIDTH-1:0]           out_data,
     output wire [$clog2(DEPTH+1)-1:0] free_count
 );
+    localparam int PTR = DEPTH > 1 ? $clog2(DEPTH) : 1;
+    localparam int CNT = $clog2(DEPTH+1);
+    logic [WIDTH-1:0] mem [0:DEPTH-1];
+    logic [PTR-1:0] rd, wr;
+    logic [CNT-1:0] used;
+    wire push = in_valid && in_ready;
+    wire pop = out_valid && out_ready;
+    assign in_ready = used != CNT'(DEPTH);
+    assign out_valid = used != 0;
+    assign free_count = CNT'(DEPTH) - used;
+    assign out_data = mem[rd];
+
+    function automatic logic [PTR-1:0] advance(input logic [PTR-1:0] ptr);
+        return ptr == PTR'(DEPTH-1) ? '0 : ptr + 1'b1;
+    endfunction
+    always_ff @(posedge clock) begin
+        if (reset) begin
+            rd <= '0;
+            wr <= '0;
+            used <= '0;
+        end else begin
+            if (push) begin
+                mem[wr] <= in_data;
+                wr <= advance(wr);
+            end
+            if (pop) rd <= advance(rd);
+            used <= used + CNT'(push) - CNT'(pop);
+        end
+    end
 endmodule
 
 `default_nettype wire

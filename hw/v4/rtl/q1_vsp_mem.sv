@@ -27,6 +27,26 @@ module q1_vsp_mem import q1_pkg::*; (
     input  wire vsp_rd_t       store_rd,
     output wire beat_t         store_data
 );
+    wire beat_t [3:0] raw;
+    beat_t [3:0] captured;
+    logic [1:0][1:0] vb, sb;
+    always_ff @(posedge clock) begin
+        captured <= raw;
+        vb <= {vb[0], vpu_rd.bank};
+        sb <= {sb[0], store_rd.bank};
+    end
+    assign vpu_data = captured[vb[1]];
+    assign store_data = captured[sb[1]];
+    for (genvar b = 0; b < 4; b++) begin : g_bank
+        wire ld = load_wr.en && load_wr.bank == b;
+        wire vw = vpu_wr.en && vpu_wr.bank == b;
+        wire vr = vpu_rd.en && vpu_rd.bank == b;
+        wire st = store_rd.en && store_rd.bank == b;
+        q1_prim_sram_1rw #(.WIDTH(128), .DEPTH(VSP_DEPTH)) u_mem (
+            .clock, .en(ld || vw || vr || st), .we(ld || vw),
+            .addr(ld ? load_wr.addr : vw ? vpu_wr.addr : vr ? vpu_rd.addr : store_rd.addr),
+            .wdata(ld ? load_wr.data : vpu_wr.data), .rdata(raw[b]));
+    end
 endmodule
 
 `default_nettype wire

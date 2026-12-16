@@ -36,6 +36,30 @@ module q1_semaphore_unit (
     input  wire [3:0][2:0] push_mask,
     output wire            overflow
 );
+    logic [3:0][2:0][7:0] tokens; // 按消费者及其 pop 位索引
+    wire [3:0][2:0] blocked, full_push;
+    logic overflow_q;
+    assign overflow = overflow_q;
+    for (genvar dst = 0; dst < 4; dst++) begin : g_dst
+        assign eligible[dst] = !(|blocked[dst]);
+        for (genvar i = 0; i < 3; i++) begin : g_source
+            localparam int SRC = i < dst ? i : i+1;
+            localparam int BIT_IDX = dst < SRC ? dst : dst-1;
+            wire inc = retire[SRC] && push_mask[SRC][BIT_IDX];
+            wire dec = issue[dst] && pop_mask[dst][i];
+            assign blocked[dst][i] = pop_mask[dst][i] && tokens[dst][i] == 0;
+            assign full_push[dst][i] = inc && !dec && (&tokens[dst][i]);
+            always_ff @(posedge clock) begin
+                if (reset || (start && !abort)) tokens[dst][i] <= 0;
+                else if (!abort && (inc != dec) && !full_push[dst][i])
+                    tokens[dst][i] <= inc ? tokens[dst][i]+1'b1 : tokens[dst][i]-1'b1;
+            end
+        end
+    end
+    always_ff @(posedge clock) begin
+        if (reset) overflow_q <= 0;
+        else if (!abort && !start && |full_push) overflow_q <= 1;
+    end
 endmodule
 
 `default_nettype wire

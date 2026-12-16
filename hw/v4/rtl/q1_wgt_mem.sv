@@ -21,6 +21,18 @@ module q1_wgt_mem import q1_pkg::*; (
     input  wire wgt_rd_t  wgt_rd,
     output wire wgt_row_t wgt_data
 );
+    wire wgt_row_t [1:0] rows;
+    logic bank_q;
+    always_ff @(posedge clock) bank_q <= wgt_rd.bank;
+    assign wgt_data = rows[bank_q];
+    for (genvar b = 0; b < 2; b++) begin : g_bank
+        for (genvar c = 0; c < 4; c++) begin : g_col
+            wire wr = wgt_wr.en && wgt_wr.bank == b && wgt_wr.col == c;
+            q1_prim_sram_1rw #(.WIDTH(144), .DEPTH(128)) u_mem (
+                .clock, .en(wr || (wgt_rd.en && wgt_rd.bank == b)), .we(wr),
+                .addr(wr ? wgt_wr.addr : wgt_rd.addr), .wdata(wgt_wr.data), .rdata(rows[b][c]));
+        end
+    end
 endmodule
 
 `default_nettype wire

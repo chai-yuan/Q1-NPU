@@ -59,6 +59,146 @@ module q1_soc_ctrl import q1_pkg::*; #(
     output wire [C_S_AXI_CONTROL_DATA_WIDTH-1:0]   s_axi_control_RDATA,
     output wire [1:0]                              s_axi_control_RRESP
 );
+    typedef enum logic [1:0] {IDLE, RUN, DRAIN} state_e;
+    state_e state;
+    logic aw_seen, w_seen, b_valid, r_valid;
+    logic [C_S_AXI_CONTROL_ADDR_WIDTH-1:0] aw_addr;
+    logic [31:0] w_data, r_data;
+    logic [3:0] strb;
+    assign s_axi_control_AWREADY = !ext_reset && !aw_seen && !b_valid;
+    assign s_axi_control_WREADY = !ext_reset && !w_seen && !b_valid;
+    assign s_axi_control_ARREADY = !ext_reset && !r_valid;
+    assign s_axi_control_BVALID = b_valid;
+    assign s_axi_control_RVALID = r_valid;
+    assign s_axi_control_BRESP = 0;
+    assign s_axi_control_RRESP = 0;
+    assign s_axi_control_RDATA = r_data;
+    wire write = aw_seen && w_seen;
+    wire control = write && aw_addr == 0;
+    wire request = control && strb[0] && w_data[0];
+    wire clear = control && strb[0] && w_data[4];
+    logic pending, irq_en, done;
+    logic [9:0] errors;
+    logic [63:0] base;
+    launch_t config_q;
+    logic [31:0] cycles, retired;
+    logic [31:0] perf [0:10];
+    wire [10:0] event_en = {core_status.fetch_wait_dma, core_status.wait_dma[Q_STORE],
+        core_status.wait_dma[Q_LOAD], core_status.wait_sem, core_status.active};
+    wire [9:0] fatal_bits = {1'b0,core_status.engine_fault,1'b0,dma_status.wr_err,
+        dma_status.rd_err,core_status.sem_overflow,core_status.decode_err};
+    wire [9:0] new_errors = fatal_bits | {request && state == IDLE && |base[3:0],
+        4'b0,request && state != IDLE,4'b0};
+    wire [31:0] mask = {{8{strb[3]}},{8{strb[2]}},{8{strb[1]}},{8{strb[0]}}};
+    function automatic logic [31:0] update(input logic [31:0] old);
+        return (old & ~mask) | (w_data & mask);
+    endfunction
+
+    assign irq = irq_en && (done || |errors);
+    assign launch_valid = pending && !clear && !ext_reset;
+    assign launch = config_q;
+    assign data_base_addr = base;
+    // RUN 同拍优先锁存故障，DRAIN 输出寄存的全局中止，避免组合反馈到状态总线。
+    assign abort = state == DRAIN || clear;
+    assign soft_reset = abort && !dma_status.busy;
+    wire [31:0] csr = {23'b0,irq_en,4'b0,|errors,state != IDLE,done,1'b0};
+    function automatic logic [31:0] read_reg(input logic [C_S_AXI_CONTROL_ADDR_WIDTH-1:0] addr);
+        case (addr)
+            'h00: return csr;
+            'h04: return cycles;
+            'h08: return config_q.addr;
+            'h0c: return config_q.count;
+            'h10: return base[31:0];
+            'h14: return base[63:32];
+            'h18: return retired;
+            'h1c: return 32'(errors);
+            'h20: return 32'h5131_5634;
+            default: begin
+                for (int i = 0; i < 11; i++)
+                    if (32'(addr) == 'h24 + i*4) return perf[i];
+                return 0;
+            end
+        endcase
+    endfunction
+
+    always_ff @(posedge clock) begin
+        if (ext_reset) begin
+            {aw_seen,w_seen,b_valid,r_valid} <= '0;
+        end else begin
+            if (s_axi_control_AWVALID && s_axi_control_AWREADY) begin
+                aw_seen <= 1;
+                aw_addr <= s_axi_control_AWADDR;
+            end
+            if (s_axi_control_WVALID && s_axi_control_WREADY) begin
+                w_seen <= 1;
+                w_data <= s_axi_control_WDATA;
+                strb <= s_axi_control_WSTRB;
+            end
+            if (write) begin
+                {aw_seen,w_seen} <= '0;
+                b_valid <= 1;
+            end else if (s_axi_control_BREADY) b_valid <= 0;
+            if (s_axi_control_ARVALID && s_axi_control_ARREADY) begin
+                r_valid <= 1;
+                r_data <= read_reg(s_axi_control_ARADDR);
+            end else if (s_axi_control_RREADY) r_valid <= 0;
+        end
+    end
+
+    always_ff @(posedge clock) begin
+        if (ext_reset || clear) begin
+            state <= !ext_reset && dma_status.busy ? DRAIN : IDLE;
+            {done,irq_en,pending,errors,cycles,retired} <= '0;
+            for (int i = 0; i < 11; i++) perf[i] <= 0;
+            if (ext_reset) begin
+                config_q <= '0;
+                base <= 0;
+            end
+        end else begin
+            if (control && strb[1]) irq_en <= w_data[8];
+            if (control && strb[0] && w_data[1]) done <= 0;
+            if (control && strb[0] && w_data[3]) errors <= 0;
+            if (write && state == IDLE) begin
+                case (aw_addr)
+                    'h04: cycles <= update(cycles);
+                    'h08: config_q.addr <= update(config_q.addr);
+                    'h0c: config_q.count <= update(config_q.count);
+                    'h10: base[31:0] <= update(base[31:0]);
+                    'h14: base[63:32] <= update(base[63:32]);
+                    'h18: retired <= update(retired);
+                    default: for (int i = 0; i < 11; i++)
+                        if (32'(aw_addr) == 'h24+i*4) perf[i] <= update(perf[i]);
+                endcase
+            end
+            if (state == RUN && !pending) begin
+                cycles <= cycles+1;
+                retired <= retired + $countones(core_status.retire) +
+                           32'(core_status.done && !(|fatal_bits));
+                for (int i = 0; i < 11; i++) if (event_en[i]) perf[i] <= perf[i]+1;
+            end
+            if (state != DRAIN && |new_errors) errors <= errors | new_errors;
+            case (state)
+                IDLE: if (request) begin
+                    done <= 0;
+                    if (!(|new_errors)) begin
+                        pending <= 1;
+                        state <= RUN;
+                    end
+                end
+                RUN: begin
+                    if (launch_valid && launch_ready) pending <= 0;
+                    if (|fatal_bits) begin
+                        pending <= 0;
+                        state <= DRAIN;
+                    end else if (core_status.done) begin
+                        done <= 1;
+                        state <= IDLE;
+                    end
+                end
+                default: if (!dma_status.busy) state <= IDLE;
+            endcase
+        end
+    end
 endmodule
 
 `default_nettype wire

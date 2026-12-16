@@ -218,7 +218,7 @@ package q1_pkg;
         logic       split32;
     } acc_tag_t;
 
-    // VPU 内部。微操作保持 16 位，R/M/S/C 子字段见 POSTPROC_DRAFT §3.4。
+    // VPU 内部。微操作保持 16 位，子字段见 ENCODING.md 的「16 位微指令」。
     typedef logic [15:0] uop_t;
     typedef enum logic [1:0] {
         VM_ACC, VM_VSP, VM_ACT
@@ -233,6 +233,161 @@ package q1_pkg;
         logic [9:0]  addr;      // Acc 9b 宏对号 {acc_addr[7:0],pair_sel}，VSP/Act 数据字地址
         logic [1:0]  reg_id;    // VLD 返回目标
     } vmem_req_t;
+
+    // 指令 payload 的首版视图。位号与软件约定见 ENCODING.md。
+    typedef enum logic [1:0] {LD_WGT, LD_ACT, LD_VSP, LD_PWL} load_target_e;
+    typedef struct packed {
+        logic [15:0] count, rows;
+        logic [31:0] stride, addr;
+        logic [5:0] reserved;
+        logic [9:0] offset;
+        logic [1:0] fmt, bank;
+        load_target_e target;
+    } transfer_t;
+
+    typedef struct packed {
+        logic [33:0] reserved;
+        logic [6:0] wgt_base, act_base;
+        logic [7:0] row_stride, k_stride, k;
+        logic [15:0] n;
+        logic [7:0] m;
+        logic [1:0] pad;
+        logic [9:0] acc_base;
+        logic scale_bf16, accum, decode_1d, g32;
+        weight_e fmt;
+        logic acc_bank, wgt_bank, act_bank;
+    } gemm_t;
+    typedef struct packed {
+        logic [2:0] target; // 0..3 VSP, 4..5 Acc, 6 Act
+        logic [1:0] fmt;
+        logic [9:0] base;
+    } agu_desc_t;
+    typedef struct packed {
+        logic [31:0] reserved;
+        logic override_imm;
+        bf16_t imm;
+        agu_desc_t [2:0] agu;
+        logic [8:0] inner_m1;
+        logic [7:0] outer_m1;
+        logic [6:0] pc;
+    } exec_t;
+    typedef struct packed {
+        logic [6:0] reserved;
+        bf16_t imm1, imm0;
+        logic [9:0] row1_stride;
+        logic [2:0][7:0] half_offset;
+        logic [2:0][3:0] inner_step;
+        logic [2:0][9:0] outer_stride;
+        logic act_bank, g32, dual_row;
+    } vcfg_t;
+    typedef enum logic [4:0] {
+        VADD, VSUB, VMUL, VFMA, VMAX, VMIN, VABS, VRELU,
+        VPWL, VEXP2_PREP, VLDEXP, VQUANT_ST, VRED_SUM, VRED_MAX,
+        SALU, SRSQRT, SRECIP, VLD, VST, AGU_CTRL, LOOP, HALT
+    } uopcode_e;
+
+    // 有限数、向零截断、下溢清零。指数传入时已含 127 偏置。
+    localparam ufp24_t FP_ONE = 24'h3f8000;
+    function automatic ufp24_t fp_pack(input logic sign, input logic signed [10:0] exp,
+                                      input logic [14:0] fraction);
+        if (exp <= 0) return '0;
+        if (exp >= 255) return {sign, 8'hfe, 15'h7fff};
+        return {sign, exp[7:0], fraction};
+    endfunction
+    function automatic ufp24_t from_bf16(input bf16_t value);
+        return fp_pack(value[15], 11'(value[14:7]), {value[6:0],8'b0});
+    endfunction
+    function automatic logic fp_less(input ufp24_t a, b);
+        if (a[23] != b[23]) return a[23];
+        return a[23] ? a[22:0] > b[22:0] : a[22:0] < b[22:0];
+    endfunction
+    function automatic ufp24_t fp_shift(input ufp24_t x, input logic signed [10:0] amount);
+        if (x[22:15] == 0) return 0;
+        return fp_pack(x[23],$signed({3'b0,x[22:15]}) + amount,x[14:0]);
+    endfunction
+    // 加法分三段，减法时将移出的非零尾数压入 sticky，避免向零截断偏一。
+    typedef struct packed {
+        logic sign, sub;
+        logic [7:0] exp;
+        logic [17:0] large_m, small_m;
+    } aligned_t;
+    typedef struct packed {
+        logic sign;
+        logic [7:0] exp;
+        logic [18:0] mag;
+    } sum_t;
+    function automatic aligned_t fp_align(input ufp24_t a, b);
+        ufp24_t x, y;
+        logic [7:0] diff;
+        logic [33:0] shifted;
+        {x,y} = a[22:0] >= b[22:0] ? {a,b} : {b,a};
+        diff = x[22:15] - y[22:15];
+        shifted = y[22:15] == 0 ? 0 : {1'b1,y[14:0],18'b0} >> (diff > 17 ? 17 : diff);
+        return {x[23],x[23]^y[23],x[22:15],{1'b1,x[14:0],2'b0},shifted[33:17],|shifted[16:0]};
+    endfunction
+    function automatic sum_t fp_sum(input aligned_t x);
+        logic [18:0] mag;
+        mag = x.sub ? x.large_m - x.small_m : x.large_m + x.small_m;
+        return {x.sign,x.exp,mag};
+    endfunction
+    function automatic ufp24_t fp_normal(input sum_t x);
+        logic [4:0] lead;
+        logic [18:0] m;
+        lead = 0;
+        for (int i = 0; i < 19; i++) if (x.mag[i]) lead = 5'(i);
+        m = x.mag << (18-lead);
+        if (x.mag == 0 || x.exp == 0) return 0;
+        return fp_pack(x.sign, 11'(x.exp)+11'(lead)-11'd17, m[17:3]);
+    endfunction
+    // VPU 的融合乘加仅在最终规格化时截断。乘积保留全部 32 位，
+    // 即使两项几乎相消，或乘积暂时超出 uFP24 指数范围，也不会提前损失精度。
+    function automatic ufp24_t fp_fma(input ufp24_t x, y, z);
+        logic [31:0] product, pm, zm, big, small_m;
+        logic signed [10:0] pe, ze, exponent, distance;
+        logic swap, sign, subtract;
+        logic [65:0] shifted;
+        logic [34:0] left, right, sum, normalized;
+        logic [5:0] lead;
+        product = {1'b1,x[14:0]} * {1'b1,y[14:0]};
+        pm = product[31] ? product : product << 1;
+        zm = {1'b1,z[14:0],16'b0};
+        pe = 11'(x[22:15]) + 11'(y[22:15]) - 11'd127 + 11'(product[31]);
+        ze = 11'(z[22:15]);
+        if (x[22:15] == 0 || y[22:15] == 0) begin
+            pm = 0;
+            pe = -256;
+        end
+        if (z[22:15] == 0) begin
+            zm = 0;
+            ze = -256;
+        end
+        swap = ze > pe || (ze == pe && zm > pm);
+        sign = swap ? z[23] : x[23]^y[23];
+        subtract = x[23]^y[23]^z[23];
+        exponent = swap ? ze : pe;
+        distance = swap ? ze-pe : pe-ze;
+        big = swap ? zm : pm;
+        small_m = swap ? pm : zm;
+        shifted = {small_m,34'b0} >> (distance > 33 ? 33 : distance[5:0]);
+        left = {1'b0,big,2'b0};
+        right = {1'b0,shifted[65:33],|shifted[32:0]};
+        sum = subtract ? left-right : left+right;
+        lead = 0;
+        for (int i = 0; i < 35; i++) if (sum[i]) lead = 6'(i);
+        normalized = sum << (34-lead);
+        if (sum == 0) return 0;
+        return fp_pack(sign,exponent+$signed({5'b0,lead})-11'sd33,normalized[33:19]);
+    endfunction
+    function automatic logic [7:0] fp_quant(input ufp24_t x);
+        logic [15:0] mag;
+        if (x[22:15] < 126) return 0;
+        mag = {1'b1,x[14:0]} >> (141-x[22:15]);
+        mag = (mag + 1'b1) >> 1;
+        if (x[22:15] >= 134 || mag > 127) mag = 127;
+        return x[23] ? -mag[7:0] : mag[7:0];
+    endfunction
+
+    localparam int DOT_LATENCY = 5;
 endpackage
 
 `default_nettype wire

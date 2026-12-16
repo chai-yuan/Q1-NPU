@@ -38,6 +38,70 @@ module q1_accumulate import q1_pkg::*; (
     input  wire tile_t     comp_data,
     output wire            idle
 );
+    // T 为最后一个 product 拍。T 合并 G32，T+3 读，T+5 加旧值，T+8 写。
+    // 日历下标为距写回的拍数。两次加法、读写均间隔 5，兼容 II=2、3、6。
+    localparam int SLOTS = DOT_LATENCY + 6 + 8;
+    logic [SLOTS-1:0] valid;
+    acc_tag_t [SLOTS-1:0] tags;
+    wire [4:0] finish = 5'(DOT_LATENCY+7) + 5'(steps) + 5'(tag.split32);
+    logic conflict;
+    always_comb begin
+        conflict = 0;
+        for (int i = 0; i < SLOTS; i++) begin
+            if (valid[i]) begin
+                // 同写回槽、连续产品、共享加法器或读写端口重叠。
+                if (i == int'(finish) ||
+                    (tag.split32 && i+1 == int'(finish)) ||
+                    (tags[i].split32 && i == int'(finish)+1) ||
+                    ((tag.split32 || tag.accum) && i+5 == int'(finish)) ||
+                    ((tags[i].split32 || tags[i].accum) && i == int'(finish)+5)) conflict = 1;
+                if (tags[i].addr == tag.addr && tags[i].bank == tag.bank &&
+                    |(tags[i].mask & tag.mask) &&
+                    (i >= int'(finish) || (tag.accum && i+5 >= int'(finish)))) conflict = 1;
+            end
+        end
+    end
+    assign reserve_ready = !abort && !reset && !conflict && steps >= 1 && steps <= 6;
+    assign idle = !(|valid);
+    always_ff @(posedge clock) begin
+        valid <= valid >> 1;
+        for (int i = 0; i < SLOTS-1; i++) tags[i] <= tags[i+1];
+        if (reserve_valid && reserve_ready) begin
+            valid[finish-1'b1] <= 1;
+            tags[finish-1'b1] <= tag;
+        end
+        if (reset || abort) valid <= 0;
+    end
+
+    tile_t low, added;
+    tile_t [2:0] bypass;
+    wire merge = valid[8] && tags[8].split32;
+    wire rd = valid[5] && tags[5].accum;
+    wire wr = valid[0];
+    tile_t subtotal, delayed;
+    always_ff @(posedge clock) begin
+        if (product_valid && !product_last) low <= product;
+        bypass <= {bypass[1:0],product};
+        delayed <= tags[5].split32 ? added : bypass[2];
+        subtotal <= delayed;
+    end
+    for (genvar r = 0; r < 4; r++) begin : g_row
+        for (genvar c = 0; c < 4; c++) begin : g_col
+            aligned_t align_q;
+            sum_t sum_q;
+            wire ufp24_t new_value = tags[3].decode_1d ? subtotal[0][c] : subtotal[r][c];
+            always_ff @(posedge clock) begin
+                align_q <= fp_align(merge ? low[r][c] : new_value,
+                                    merge ? product[r][c] : tags[3].accum ? comp_data[r][c] : 0);
+                sum_q <= fp_sum(align_q);
+                added[r][c] <= fp_normal(sum_q);
+            end
+        end
+    end
+    wire acc_tag_t port_tag = wr ? tags[0] : tags[5];
+    assign comp_port = '{bank:port_tag.bank, addr:port_tag.addr, data:added,
+        en:!reset && !abort && (wr || rd) ? port_tag.mask : 4'b0,
+        we:wr && !abort && !reset};
 endmodule
 
 `default_nettype wire

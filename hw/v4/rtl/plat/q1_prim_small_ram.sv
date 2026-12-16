@@ -25,6 +25,10 @@ module q1_prim_small_ram #(
     input  wire [WIDTH-1:0]         wdata,
     output wire [WIDTH-1:0]         rdata
 );
+    logic [WIDTH-1:0] mem [0:DEPTH-1];
+    always_ff @(posedge clock)
+        if (we) mem[addr] <= wdata;
+    assign rdata = mem[addr];
 endmodule
 
 `default_nettype wire

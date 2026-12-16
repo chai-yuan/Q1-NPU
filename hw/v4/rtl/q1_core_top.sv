@@ -67,6 +67,74 @@ module q1_core_top import q1_pkg::*; (
     output wire wr_req_t      store_req,
     input  wire wr_rsp_t      store_rsp
 );
+    logic busy;
+    wire start = launch_valid && launch_ready;
+    wire finish_seen, enq_valid, decode_err, sem_overflow, wait_dma;
+    wire queue_e enq_queue;
+    wire insn_t enq_insn;
+    wire [4:0] min_free;
+    wire [3:0] empty, wait_sem, cmd_valid, cmd_ready;
+    wire insn_t [3:0] cmd;
+    wire engine_status_t [3:0] engines;
+    wire wgt_wr_t wgt_wr;
+    wire wgt_rd_t wgt_rd;
+    wire wgt_row_t wgt_data;
+    wire act_wr_t act_load, act_vpu;
+    wire act_rd_t act_rd;
+    wire beat_t act_data, vsp_data, store_data;
+    wire act_scale_t act_meta;
+    wire acc_port_t comp_port;
+    wire tile_t comp_data;
+    wire acc_rd_t acc_rd;
+    wire vec_t acc_data;
+    wire vsp_wr_t vsp_load, vsp_vpu;
+    wire vsp_rd_t vsp_rd, store_rd;
+    wire pwl_wr_t pwl_wr;
+
+    q1_fetch_unit u_fetch (.clock, .reset, .abort, .start, .launch, .fetch_req, .fetch_rsp,
+        .min_free, .enq_valid, .enq_queue, .enq_insn, .finish_seen, .decode_err, .wait_dma);
+    q1_dispatch u_dispatch (.clock, .reset, .abort, .start, .enq_valid, .enq_queue, .enq_insn,
+        .min_free, .empty, .wait_sem, .sem_overflow, .cmd_valid, .cmd_ready, .cmd, .status(engines));
+    q1_load_engine u_load (.clock, .reset, .abort, .cmd_valid(cmd_valid[Q_LOAD]),
+        .cmd_ready(cmd_ready[Q_LOAD]), .cmd(cmd[Q_LOAD]), .status(engines[Q_LOAD]),
+        .load_req, .load_rsp, .wgt_wr, .act_wr(act_load), .vsp_wr(vsp_load), .pwl_wr);
+    q1_compute_engine u_compute (.clock, .reset, .abort, .cmd_valid(cmd_valid[Q_COMP]),
+        .cmd_ready(cmd_ready[Q_COMP]), .cmd(cmd[Q_COMP]), .status(engines[Q_COMP]),
+        .wgt_rd, .wgt_data, .act_rd, .act_data, .act_meta, .comp_port, .comp_data);
+    q1_vpu_engine u_vpu (.clock, .reset, .abort, .cmd_valid(cmd_valid[Q_VPU]),
+        .cmd_ready(cmd_ready[Q_VPU]), .cmd(cmd[Q_VPU]), .status(engines[Q_VPU]),
+        .pwl_wr, .acc_rd, .acc_data, .vsp_rd, .vsp_data, .vsp_wr(vsp_vpu), .act_wr(act_vpu));
+    q1_store_engine u_store (.clock, .reset, .abort, .cmd_valid(cmd_valid[Q_STORE]),
+        .cmd_ready(cmd_ready[Q_STORE]), .cmd(cmd[Q_STORE]), .status(engines[Q_STORE]),
+        .vsp_rd(store_rd), .vsp_data(store_data), .store_req, .store_rsp);
+    q1_wgt_mem u_wgt (.clock, .wgt_wr, .wgt_rd, .wgt_data);
+    q1_act_mem u_act (.clock, .load_wr(act_load), .vpu_wr(act_vpu), .act_rd, .act_data, .act_meta);
+    q1_acc_mem u_acc (.clock, .comp_port, .comp_data, .vpu_rd(acc_rd), .vpu_data(acc_data));
+    q1_vsp_mem u_vsp (.clock, .load_wr(vsp_load), .vpu_rd(vsp_rd), .vpu_data(vsp_data),
+        .vpu_wr(vsp_vpu), .store_rd, .store_data);
+
+    wire [3:0] faults, occupied;
+    for (genvar i = 0; i < 4; i++) begin : g_status
+        assign faults[i] = engines[i].fault;
+        assign occupied[i] = engines[i].busy;
+        assign status.retire[i] = engines[i].retire && !abort;
+        assign status.active[i] = engines[i].active;
+        assign status.wait_dma[i] = engines[i].wait_dma;
+    end
+    assign status.engine_fault = faults;
+    assign status.engine_busy = occupied;
+    wire ok = !reset && !abort && !decode_err && !sem_overflow && !(|faults);
+    assign launch_ready = ok && !busy;
+    assign status.done = ok && busy && finish_seen && &empty && !(|occupied) && !dma_busy;
+    assign status.busy = busy;
+    assign status.decode_err = decode_err;
+    assign status.sem_overflow = sem_overflow;
+    assign status.fetch_wait_dma = wait_dma;
+    assign status.wait_sem = wait_sem;
+    always_ff @(posedge clock) begin
+        if (reset || abort || status.done) busy <= 0;
+        else if (start) busy <= 1;
+    end
 endmodule
 
 `default_nettype wire

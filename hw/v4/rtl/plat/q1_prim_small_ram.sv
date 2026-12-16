@@ -20,15 +20,26 @@ module q1_prim_small_ram #(
     parameter int unsigned DEPTH = 128
 ) (
     input  wire                     clock,
+
     input  wire                     we,
     input  wire [$clog2(DEPTH)-1:0] addr,
     input  wire [WIDTH-1:0]         wdata,
     output wire [WIDTH-1:0]         rdata
 );
+
+    q1_plat_check u_plat_check ();
+
+    // 小表计入逻辑面积，TARGET_ASIC_STUB 也保留完整阵列。
     logic [WIDTH-1:0] mem [0:DEPTH-1];
-    always_ff @(posedge clock)
-        if (we) mem[addr] <= wdata;
+
+    always_ff @(posedge clock) begin
+        if (we) begin
+            mem[addr] <= wdata;
+        end
+    end
+
     assign rdata = mem[addr];
+
 endmodule
 
 `default_nettype wire

@@ -23,43 +23,71 @@ module q1_prim_fifo #(
 ) (
     input  wire                       clock,
     input  wire                       reset,
+
     input  wire                       in_valid,
     output wire                       in_ready,
     input  wire [WIDTH-1:0]           in_data,
+
     output wire                       out_valid,
     input  wire                       out_ready,
     output wire [WIDTH-1:0]           out_data,
+
     output wire [$clog2(DEPTH+1)-1:0] free_count
 );
-    localparam int PTR = DEPTH > 1 ? $clog2(DEPTH) : 1;
-    localparam int CNT = $clog2(DEPTH+1);
-    logic [WIDTH-1:0] mem [0:DEPTH-1];
-    logic [PTR-1:0] rd, wr;
-    logic [CNT-1:0] used;
-    wire push = in_valid && in_ready;
-    wire pop = out_valid && out_ready;
-    assign in_ready = used != CNT'(DEPTH);
-    assign out_valid = used != 0;
-    assign free_count = CNT'(DEPTH) - used;
-    assign out_data = mem[rd];
 
-    function automatic logic [PTR-1:0] advance(input logic [PTR-1:0] ptr);
-        return ptr == PTR'(DEPTH-1) ? '0 : ptr + 1'b1;
+    q1_plat_check u_plat_check ();
+
+    localparam int unsigned PTR_W   = (DEPTH > 1) ? $clog2(DEPTH) : 1;
+    localparam int unsigned COUNT_W = $clog2(DEPTH + 1);
+
+    logic [PTR_W-1:0]   rd_ptr;
+    logic [PTR_W-1:0]   wr_ptr;
+    logic [COUNT_W-1:0] cnt_q;
+
+    wire do_push = in_valid && in_ready;
+    wire do_pop  = out_valid && out_ready;
+
+    assign in_ready   = (cnt_q != COUNT_W'(DEPTH));
+    assign out_valid  = (cnt_q != '0);
+    assign free_count = COUNT_W'(DEPTH) - cnt_q;
+
+    // 各平台共用握手与指针逻辑，显式回绕以支持非 2 的幂深度。
+    function automatic logic [PTR_W-1:0] advance(input logic [PTR_W-1:0] ptr);
+        return (ptr == PTR_W'(DEPTH - 1)) ? '0 : ptr + PTR_W'(1);
     endfunction
+
     always_ff @(posedge clock) begin
         if (reset) begin
-            rd <= '0;
-            wr <= '0;
-            used <= '0;
+            rd_ptr <= '0;
+            wr_ptr <= '0;
+            cnt_q  <= '0;
         end else begin
-            if (push) begin
-                mem[wr] <= in_data;
-                wr <= advance(wr);
+            if (do_push) begin
+                wr_ptr <= advance(wr_ptr);
             end
-            if (pop) rd <= advance(rd);
-            used <= used + CNT'(push) - CNT'(pop);
+            if (do_pop) begin
+                rd_ptr <= advance(rd_ptr);
+            end
+
+            case ({do_push, do_pop})
+                2'b10:   cnt_q <= cnt_q + COUNT_W'(1);
+                2'b01:   cnt_q <= cnt_q - COUNT_W'(1);
+                default: cnt_q <= cnt_q;
+            endcase
         end
     end
+
+    // 各平台共用同步写、组合读阵列，TARGET_ASIC_STUB 也保留队列数据。
+    logic [WIDTH-1:0] mem [0:DEPTH-1];
+
+    always_ff @(posedge clock) begin
+        if (!reset && do_push) begin
+            mem[wr_ptr] <= in_data;
+        end
+    end
+
+    assign out_data = mem[rd_ptr];
+
 endmodule
 
 `default_nettype wire

@@ -47,7 +47,7 @@
 | `rtl/q1_core_array.sv`、`q1_weight_decode.sv`、`q1_core_dot.sv`、`q1_accumulate.sv` | 列译码、三值阵列和 Acc 写回边界 |
 | `rtl/q1_vpu_*.sv` | VPU 控制、算术和访存边界 |
 | `rtl/q1_soc_*.sv` | AXI 壳层、控制和 DMA 边界 |
-| `rtl/plat/` | SRAM、FIFO 和小型 RAM 的平台原语边界 |
+| `rtl/plat/` | SRAM、FIFO 和小型 RAM 原语，以及统一的编译目标检查 |
 
 ## 统一时序约定
 
@@ -61,14 +61,22 @@
 - `abort` 后不再产生新的退休、信号量发布或写使能。已经呈递给 AXI 的事务必须排空，
   DMA 空闲后才允许 Core 复位。
 
-## TARGET_SIM 位宽检查
+## 平台目标与位宽检查
 
-在 `hw/v4/` 下用 Verilator 分别检查默认的 128 位配置和显式指定的 64 位配置。平台原语使用通用可推断 RTL，暂未绑定专用工艺宏或 FPGA 原语。
+编译时将 `rtl/plat/q1_plat_check.sv` 与原语一起读入。以下目标必须且只能指定一个，漏选或多选都会在展开时直接报错。
+
+- `TARGET_SIM` 使用完整行为模型，1RW SRAM 同步读延迟为 1 拍。
+- `TARGET_ASIC_STUB` 用单寄存器替代每个 1RW SRAM，仅用于评估纯逻辑面积与时序。FIFO 和小型 RAM 保留完整功能。
+- `TARGET_ASIC` 和 `TARGET_FPGA` 暂时共用可推断 RTL，待工艺宏和 FPGA 原语确定后再绑定。
+
+在 `hw/v4/` 下用 Verilator 检查默认的 128 位配置和显式指定的 64 位配置。
 
 ```sh
-verilator --lint-only -DTARGET_SIM -Wno-SYMRSVDWORD --top-module q1_soc_top \
-    rtl/q1_pkg.sv $(find rtl -name '*.sv' ! -name q1_pkg.sv)
-verilator --lint-only -DTARGET_SIM -Wno-SYMRSVDWORD --top-module q1_soc_top \
-    -GC_M_AXI_GMEM_DATA_WIDTH=64 rtl/q1_pkg.sv $(find rtl -name '*.sv' ! -name q1_pkg.sv)
+for target in TARGET_SIM TARGET_ASIC_STUB; do
+    for width in 128 64; do
+        verilator --lint-only -D"$target" -Wno-SYMRSVDWORD --top-module q1_soc_top \
+            -GC_M_AXI_GMEM_DATA_WIDTH="$width" rtl/q1_pkg.sv $(find rtl -name '*.sv' ! -name q1_pkg.sv)
+    done
+done
 ```
 

@@ -5,6 +5,7 @@
 #   make -C sw                 Build q1-infer host + all model plugins (.so)
 #   make -C sw test            Build & run unit tests (soft backend)
 #   make -C sw test-remote     Build & run unit tests against hw/v2 Verilator sim
+#   make -C sw test-remote-v4-perf   Benchmark v4 GEMM against Verilator
 # =============================================================================
 
 CC ?= cc
@@ -57,9 +58,11 @@ TEST_SRCS := tests/test_q1_stack.c $(DRIVER_SRCS) $(ACCEL_CORE_SRCS) $(UTIL_FP_S
 TEST_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_SRCS:.c=.o))
 TEST_BIN  := $(BUILD_DIR)/tests/test_q1_stack
 
-TEST_V4_SRCS := tests/test_v4_smoke.c $(DRIVER_SRCS) $(UTIL_FP_SRCS)
-TEST_V4_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_V4_SRCS:.c=.o))
-TEST_V4_BIN  := $(BUILD_DIR)/tests/test_v4_smoke
+TEST_V4_COMMON    := $(addprefix $(OBJ_DIR)/,$(DRIVER_SRCS:.c=.o) $(UTIL_FP_SRCS:.c=.o))
+TEST_V4_OBJS      := $(OBJ_DIR)/tests/test_v4_smoke.o $(TEST_V4_COMMON)
+TEST_V4_BIN       := $(BUILD_DIR)/tests/test_v4_smoke
+TEST_V4_PERF_OBJS := $(OBJ_DIR)/tests/test_v4_perf.o $(TEST_V4_COMMON)
+TEST_V4_PERF_BIN  := $(BUILD_DIR)/tests/test_v4_perf
 
 QWEN3_GENERIC_SRCS := \
 	model/qwen3/generic/q1-qwen3-generic.c \
@@ -84,10 +87,10 @@ MAE_GENERIC_OBJS := $(addprefix $(OBJ_DIR)/,$(MAE_GENERIC_SRCS:.c=.o))
 MAE_GENERIC_SO   := $(MODEL_DIR)/q1_mae_generic.so
 
 MODELS := $(QWEN3_GENERIC_SO) $(QWEN3_Q1V3_SO) $(MAE_GENERIC_SO)
-ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(TEST_V4_OBJS) $(QWEN3_GENERIC_OBJS) $(QWEN3_Q1V3_OBJS) $(MAE_GENERIC_OBJS))
+ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(TEST_V4_OBJS) $(TEST_V4_PERF_OBJS) $(QWEN3_GENERIC_OBJS) $(QWEN3_Q1V3_OBJS) $(MAE_GENERIC_OBJS))
 DEPS := $(ALL_OBJS:.o=.d)
 
-.PHONY: all models q1-infer test test-remote test-remote-v3 test-remote-v4 clean
+.PHONY: all models q1-infer test test-remote test-remote-v3 test-remote-v4 test-remote-v4-perf clean
 
 all: q1-infer models
 
@@ -117,8 +120,10 @@ $(TEST_BIN): $(TEST_OBJS)
 	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(TEST_OBJS) $(LDLIBS)
 
 $(TEST_V4_BIN): $(TEST_V4_OBJS)
+$(TEST_V4_PERF_BIN): $(TEST_V4_PERF_OBJS)
+$(TEST_V4_BIN) $(TEST_V4_PERF_BIN):
 	@mkdir -p $(dir $@)
-	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(TEST_V4_OBJS) $(LDLIBS)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 test: $(TEST_BIN)
 	Q1_BACKEND=soft ./$(TEST_BIN)
@@ -136,6 +141,11 @@ test-remote-v3: $(TEST_BIN)
 test-remote-v4: $(TEST_V4_BIN)
 	$(MAKE) -C ../hw/sim/remote_sim HW=v4 build
 	Q1_SIM_ARGS="$(SIM_ARGS)" python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_V4_BIN)
+
+test-remote-v4-perf: AXI_DATA_WIDTH ?= 128
+test-remote-v4-perf: $(TEST_V4_PERF_BIN)
+	$(MAKE) -C ../hw/sim/remote_sim HW=v4 AXI_DATA_WIDTH=$(AXI_DATA_WIDTH) build >&2
+	Q1_SIM_ARGS="$(SIM_ARGS)" python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_V4_PERF_BIN) $(AXI_DATA_WIDTH) $(PERF_ARGS)
 
 clean:
 	$(RM) q1-infer

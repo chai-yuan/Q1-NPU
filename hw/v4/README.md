@@ -2,6 +2,8 @@
 
 从 [Core 顶层](rtl/q1_core_top.sv) 和 [公共类型](rtl/q1_pkg.sv) 查看接口。24 个模块已接入 [SoC 顶层](rtl/q1_soc_top.sv)。[编码说明](ENCODING.md) 记录宏指令、微码、张量布局和 MMIO，[量化格式规范](QUANT_FORMATS.md) 汇总全部权重/激活量化格式、合法分组矩阵、存储排布与码本配置。
 
+[GEMM 性能报告](reports/2026-12-17-51e37a1-gemm.md) 汇总 Prefill 和 Decode 的仿真结果、分块建议与复测命令。
+
 ## 总体数据流
 
 ```text

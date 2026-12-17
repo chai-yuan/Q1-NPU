@@ -3,7 +3,7 @@
 ## 分层结构
 
 - `driver/`：极薄硬件驱动抽象（`q1-driver.h` + `Q1_DrvOps` 依赖倒置注入；内部拆分 `q1-driver-core.c` 协议层与 `q1-transport-*.c` 传输层，依据 `CORE_ID` 自动识别硬件代际）。
-- `isa/`：纯头文件指令集编码与辅助工具（按版本分目录 `v2/`、`v3/`）。
+- `isa/`：纯头文件指令集编码与辅助工具（按版本分目录 `v2/`、`v3/`、`v4/`）。
 - `accel/`：轻量通用硬件加速库，根据注入的 `driver` 自动路由至 `soft` / `v2`（及后续 `v3`），无需构建期切换版本。
 - `util/`：跨模型家族基础设施（`q1-fp`、`q1-gguf`、`q1-bpe`）。
 - `model/`：插件化推理包目录：
@@ -28,6 +28,12 @@ make -C sw
 make -C sw test
 make -C sw test-remote
 make -C sw test-remote-v3
+
+# 5. v4 驱动与 ISA 冒烟测试、GEMM 性能回归
+make -C sw test-remote-v4
+make -C sw test-remote-v4-perf
 ```
+
+v4 的测试结果与 DDR 配置见 [GEMM 性能报告](../hw/v4/reports/2026-12-17-51e37a1-gemm.md)。
 
 远程协同仿真支持环境变量 `Q1_REMOTE_ADDR`（兼容 `BNN_REMOTE_ADDR`，默认 `127.0.0.1:12345`）、`Q1_REMOTE_MEM_BYTES`（默认 `512 MiB`）与 `Q1_BACKEND`（`soft` / `remote`）。

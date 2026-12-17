@@ -23,8 +23,6 @@ endif
 
 BUILD     := build
 SIM       := $(BUILD)/Vbnn_sim_top
-CASE      := ../simple_test/tests/case
-REFERENCE := $(CASE)/memory_out.img
 
 PKG_RTL    := $(wildcard $(RTL_DIR)/q1_pkg.sv $(RTL_DIR)/q1_fp_math.sv $(RTL_DIR)/bnn_fp_math.sv)
 PLAT_RTL   := $(sort $(wildcard $(RTL_DIR)/plat/*.sv))
@@ -59,19 +57,14 @@ $(SIM): $(SIM_RTL) $(CORE_RTL) remote_sim_main.cpp Makefile
 run: $(SIM)
 	$(SIM) --port 12345 $(EFFECTIVE_SIM_ARGS)
 
-# Run the regression test matching HW (v2: mock TCP client, v3: error & soft-reset DRAIN suite, v4: AXI error injection suite, probe: AXI probe suite).
+# Direct TCP checks. Full image and operator regressions live in simple_test and sw/tests.
 test: $(SIM)
 ifeq ($(HW),v4)
-	$(PYTHON) tests/test_v4_axi_err.py
-else ifeq ($(HW),v3)
-	$(PYTHON) tests/test_v3_error_drain.py
+	$(PYTHON) tests/test_v4_axi_err.py $(SIM)
 else ifeq ($(HW),probe)
-	$(PYTHON) tests/test_probe.py
+	$(PYTHON) tests/test_probe.py $(SIM)
 else
-	@if [ ! -f $(REFERENCE) ]; then $(MAKE) -C ../simple_test test; fi
-	$(PYTHON) tests/mock_client.py --server $(SIM) \
-		--commands $(CASE)/commands.hex --memory $(CASE)/memory.img \
-		--output $(BUILD)/memory_out.img --reference $(REFERENCE)
+	$(PYTHON) tests/test_mmio.py $(SIM) $(HW)
 endif
 
 clean:
@@ -81,5 +74,5 @@ help:
 	@printf '%s\n' \
 		'make / make build   Build $(SIM)' \
 		'make run            Start the TCP server on 127.0.0.1:12345 (supports DDR_PROFILE/SIM_ARGS)' \
-		'make test           Run the committed case through the mock TCP client' \
+		'make test           Run direct TCP checks for HW=v2, v3, v4 or probe' \
 		'make clean          Remove build outputs'

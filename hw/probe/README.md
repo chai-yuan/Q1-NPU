@@ -69,7 +69,7 @@
 ## 快速验证命令
 
 ```sh
-# 1. Verilator TCP 协同仿真全模式回归（NOP / READ / WRITE / COPY / 错误处理）
+# 1. Verilator TCP 协同仿真检查 DDR 行命中延迟、带宽节流及跨页 COPY
 make -C hw/sim/remote_sim HW=probe test
 
 # 2. 55nm ASIC 综合与 STA 评估（可用于快速验证 ASIC 工具链）

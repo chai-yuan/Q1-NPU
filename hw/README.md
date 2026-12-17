@@ -42,7 +42,7 @@ hw/
 # 构建 simple_test 与 remote_sim 两个仿真器
 make -C hw HW=v3 build
 
-# 运行全套硬件回归（离线固定用例校验 + TCP 协同仿真端到端比对）
+# 运行离线回归和 TCP 协同仿真专项测试
 make -C hw HW=v3 test
 
 # 启动 TCP 协同仿真服务端（默认监听 127.0.0.1:12345，供 sw/ ACCE=remote 连接）
@@ -72,11 +72,13 @@ make -C hw/sim/simple_test HW=v2 test   # 构建、运行并校验 v2 固定用�
 
 ```sh
 make -C hw/sim/remote_sim HW=v3         # 构建 build/Vbnn_sim_top
-make -C hw/sim/remote_sim HW=v3 test    # 运行 v3 远程协同仿真回归与甜点区基准
+make -C hw/sim/remote_sim HW=v3 test    # 检查 MMIO 字节使能和 DMA 传输中复位
 make -C hw/sim/remote_sim HW=v3 run     # 在 127.0.0.1:12345 启动 server
 ```
 
-软件栈可通过 `make -C sw test-remote-v3` 一键完成端到端协同仿真自检。
+`remote_sim/tests/` 共用一个 TCP 客户端。`HW=v2` 检查 MMIO 字节使能，`HW=v3` 另测 DMA 传输中的软复位与恢复，`HW=probe` 检查 DDR 时序和带宽模型，`HW=v4` 在指定读拍和写子突发上注入 AXI 错误并检查排空。v4 可指定 `AXI_DATA_WIDTH=64` 或 `128`。
+
+固定镜像与算子精度由 `simple_test` 验证。软件栈可通过 `make -C sw test-remote-v3` 或 `make -C sw test-remote-v4` 进行端到端协同仿真自检。
 
 ## 55nm 时序与面积分析 (`sta/`)
 

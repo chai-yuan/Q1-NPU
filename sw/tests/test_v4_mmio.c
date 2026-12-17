@@ -54,6 +54,17 @@ static void check_reset(uint32_t base) {
     CHECK(read_reg(INSN_ADDR) == CMD_OFFSET && read_reg(INSN_COUNT) == LOAD_COUNT + 1);
 }
 
+/* 以下错误流均在第一条指令上失败，故障指令和 FINISH 都不能退休。 */
+static void expect_dma_fault(uint32_t expected) {
+    uint32_t retired = read_reg(RETIRED);
+    write_reg(CTRL, START);
+    CHECK(wait_idle() == ERROR);
+    CHECK(read_reg(ERR_CODE) == expected);
+    CHECK(read_reg(RETIRED) == retired);
+    write_reg(CTRL, ERROR);
+    CHECK(read_reg(CTRL) == 0 && read_reg(ERR_CODE) == 0);
+}
+
 int main(void) {
     tx = q1_transport_default();
     CHECK(tx->open(0, &ctx) == Q1_OK);
@@ -133,51 +144,48 @@ int main(void) {
     write_reg(BASE_HI, 0);
     write_reg(INSN_ADDR, 0);
     write_reg(INSN_COUNT, 1);
-    write_reg(CTRL, START);
-    CHECK(wait_idle() == ERROR);
-    CHECK(read_reg(ERR_CODE) == Q1_V4_ERR_RD_RESP);
-    write_reg(CTRL, ERROR);
-    CHECK(read_reg(ERR_CODE) == 0);
+    expect_dma_fault(Q1_V4_ERR_RD_RESP);
 
-    /* 在已分配块末尾构造跨入空闲区的突发读（前半拍 OKAY，后半拍 SLVERR）。 */
+    /* 前 64 B 已分配，后 64 B 落在空闲区。上次完整 LOAD 已将 VSP0 写零。 */
     Q1_TransportMem small_buf;
     CHECK(tx->mem_alloc(ctx, 64, &small_buf) == Q1_OK);
     uint32_t small_phy = (uint32_t)tx->mem_phy_addr(small_buf);
     memset(tx->mem_ptr(small_buf), 0x5A, 64);
     CHECK(tx->mem_sync(ctx, small_buf, 0, 64, Q1_SYNC_TO_DEVICE) == Q1_OK);
 
-    Q1_V4Insn* err_stream = (Q1_V4Insn*)(buf + CMD_OFFSET);
-    err_stream[0] = q1_v4_insn_load(0, 0, Q1_V4_LD_VSP, 0, 0, 0, small_phy, 0, 1, 8);
-    err_stream[1] = q1_v4_insn_finish();
+    stream[0] = q1_v4_insn_load(0, 0, Q1_V4_LD_VSP, 0, 0, 0, small_phy, 0, 1, 8);
+    stream[1] = q1_v4_insn_finish();
     CHECK(tx->mem_sync(ctx, mem, CMD_OFFSET, 2 * sizeof(Q1_V4Insn), Q1_SYNC_TO_DEVICE) == Q1_OK);
-    write_reg(BASE_LO, 0);
     write_reg(INSN_ADDR, base + CMD_OFFSET);
     write_reg(INSN_COUNT, 2);
+    uint32_t active = read_reg(LOAD_ACTIVE);
+    expect_dma_fault(Q1_V4_ERR_RD_RESP);
+    uint32_t copied = (read_reg(LOAD_ACTIVE) - active) * 16;
+    CHECK(copied > 0 && copied <= 64);
+
+    /* DRAIN 保留 SRAM。只允许已接收的完整字覆盖前缀，坏拍不得进入 VSP。 */
+    memset(buf + DATA_OFFSET, 0xa5, 128);
+    CHECK(tx->mem_sync(ctx, mem, DATA_OFFSET, 128, Q1_SYNC_TO_DEVICE) == Q1_OK);
+    stream[0] = q1_v4_insn_store(0, 0, 0, 0, base + DATA_OFFSET, 0, 1, 128);
+    CHECK(tx->mem_sync(ctx, mem, CMD_OFFSET, sizeof(Q1_V4Insn), Q1_SYNC_TO_DEVICE) == Q1_OK);
     write_reg(CTRL, START);
-    CHECK(wait_idle() == ERROR);
-    CHECK(read_reg(ERR_CODE) == Q1_V4_ERR_RD_RESP);
-    write_reg(CTRL, ERROR);
+    CHECK(wait_idle() == DONE);
+    CHECK(tx->mem_sync(ctx, mem, DATA_OFFSET, 128, Q1_SYNC_FROM_DEVICE) == Q1_OK);
+    for (unsigned i = 0; i < 128; i++)
+        CHECK(buf[DATA_OFFSET + i] == (i < copied ? 0x5a : 0));
+    write_reg(CTRL, DONE);
 
     /* AXI 写错误：Store 写入已释放的未分配区 (SLVERR) 与越界区 (DECERR)，确认不抢跑报 DONE。 */
     tx->mem_free(ctx, small_buf);
-    err_stream[0] = q1_v4_insn_store(0, 0, 0, 0, small_phy, 0, 1, 64);
-    err_stream[1] = q1_v4_insn_finish();
-    CHECK(tx->mem_sync(ctx, mem, CMD_OFFSET, 2 * sizeof(Q1_V4Insn), Q1_SYNC_TO_DEVICE) == Q1_OK);
-    write_reg(CTRL, START);
-    CHECK(wait_idle() == ERROR);
-    CHECK(read_reg(ERR_CODE) == Q1_V4_ERR_WR_RESP);
-    write_reg(CTRL, ERROR);
-
-    err_stream[0] = q1_v4_insn_store(0, 0, 0, 0, 0, 0, 1, 64);
-    err_stream[1] = q1_v4_insn_finish();
-    CHECK(tx->mem_sync(ctx, mem, CMD_OFFSET, 2 * sizeof(Q1_V4Insn), Q1_SYNC_TO_DEVICE) == Q1_OK);
-    write_reg(CTRL, START);
-    CHECK(wait_idle() == ERROR);
-    CHECK(read_reg(ERR_CODE) == Q1_V4_ERR_WR_RESP);
-    write_reg(CTRL, ERROR);
+    const uint32_t invalid_dst[] = { small_phy, 0 };
+    for (unsigned i = 0; i < 2; i++) {
+        stream[0] = q1_v4_insn_store(0, 0, 0, 0, invalid_dst[i], 0, 1, 64);
+        CHECK(tx->mem_sync(ctx, mem, CMD_OFFSET, sizeof(Q1_V4Insn), Q1_SYNC_TO_DEVICE) == Q1_OK);
+        expect_dma_fault(Q1_V4_ERR_WR_RESP);
+    }
 
     /* 恢复正常提交验证。 */
-    err_stream[0] = q1_v4_insn_finish();
+    stream[0] = q1_v4_insn_finish();
     CHECK(tx->mem_sync(ctx, mem, CMD_OFFSET, sizeof(Q1_V4Insn), Q1_SYNC_TO_DEVICE) == Q1_OK);
     write_reg(INSN_COUNT, 1);
     write_reg(CTRL, START);

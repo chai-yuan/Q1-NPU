@@ -97,7 +97,7 @@ hw/sim/remote_sim/build/Vbnn_sim_top \
 
 ## 5. 最小 Python 客户端示例（绕开 Driver）
 
-完整可运行示例参见 [tests/test_v4_axi_err.py](tests/test_v4_axi_err.py) 与 [tests/test_probe.py](tests/test_probe.py)。核心收发循环仅需约 40 行：
+共享客户端见 [tests/remote.py](tests/remote.py)。[tests/test_v4_axi_err.py](tests/test_v4_axi_err.py) 和 [tests/test_probe.py](tests/test_probe.py) 分别演示错误注入和 DDR 建模验证。以下为核心收发循环。
 
 ```python
 import socket, struct

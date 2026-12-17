@@ -5,13 +5,13 @@
  * img2img.h —— 面向图像到图像（重建 / 掩码修复 / 去噪 / 超分等）推理包的统一任务接口（对应 Q1_TASK_IMG2IMG）。
  *
  * 适用于 MAE、图像补全、去噪、超分等所有 Image (+ optional Mask) -> Image 推理包：
- * - 宿主将打开后的 (Q1_Driver, const Q1_DrvOps*) 注入 open()，推理包不绑定具体传输层；
+ * - 纯软件平台包（required_hw_id == Q1_HW_ID_SOFT）允许 drv == NULL；
+ *   硬件平台包由宿主注入打开后的 (Q1_Driver, const Q1_DrvOps*)，推理包不绑定具体传输层；
  * - 仅暴露通用图像几何与掩码能力，不暴露具体模型内部结构（如 encoder/decoder 层数）；
  * - 同时提供高层推理 run() 与底层浮点对拍 forward_f32()，
- *   既方便 CLI 一键运行演示，也方便逐元素比对 PyTorch / generic(soft) / hw(v3) 数值精度。
+ *   既方便 CLI 一键运行演示，也方便逐元素比对 PyTorch / soft / hw 数值精度。
  */
 
-#include "../accel/q1-accel.h"
 #include "image.h"
 #include "model.h"
 
@@ -35,7 +35,7 @@ typedef struct {
 } Q1_Img2ImgConfig;
 
 typedef struct {
-    uint32_t max_batch_len; /* GEMM 最大 M 批大小，0 表示按硬件 tile 自动选择 */
+    uint32_t max_batch_len; /* GEMM 最大 M 批大小，0 表示按平台默认自动选择 */
     Q1_DType compute_dtype;
     int enable_stats;
 } Q1_Img2ImgOptions;
@@ -73,21 +73,22 @@ static inline void Q1_Img2ImgRunParamsInit(Q1_Img2ImgRunParams* params) {
     params->composite_visible = 1;
 }
 
+/* 平台中性的图像推理阶段耗时与执行统计。 */
 typedef struct {
     uint64_t load_ns;
     uint64_t infer_count;
     uint64_t infer_ns;
 
-    uint64_t npu_matmul_ns;
-    uint64_t cpu_norm_act_ns;
-    uint64_t cpu_attn_ns;
-    uint64_t cpu_io_ns;
+    uint64_t linear_ns;   /* 线性投影 / MatMul（含融合后处理）耗时 */
+    uint64_t norm_act_ns; /* LayerNorm / 激活耗时 */
+    uint64_t attn_ns;     /* 多头注意力耗时 */
+    uint64_t io_ns;       /* Patchify / Unpatchify / 位置编码耗时 */
 
-    Q1_Perf accel;
+    Q1_Perf  perf;
 } Q1_Img2ImgStats;
 
 typedef struct {
-    /* 打开模型；drv == NULL 表示纯软件执行，非 NULL 时须提供有效 drv_ops。 */
+    /* 打开模型；纯软件平台包忽略 drv/drv_ops，硬件平台包须传入有效句柄与虚表。 */
     Q1_Status (*open)(Q1_Driver drv, const Q1_DrvOps* drv_ops, const char* model_path, const Q1_Img2ImgOptions* opts,
                       Q1_Img2ImgCtx* out_ctx);
     void (*close)(Q1_Img2ImgCtx ctx);

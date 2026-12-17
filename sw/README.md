@@ -4,36 +4,38 @@
 
 - `driver/`：极薄硬件驱动抽象（`q1-driver.h` + `Q1_DrvOps` 依赖倒置注入；内部拆分 `q1-driver-core.c` 协议层与 `q1-transport-*.c` 传输层，依据 `CORE_ID` 自动识别硬件代际）。
 - `isa/`：纯头文件指令集编码与辅助工具（按版本分目录 `v2/`、`v3/`、`v4/`）。
-- `accel/`：轻量通用硬件加速库，根据注入的 `driver` 自动路由至 `soft` / `v2`（及后续 `v3`），无需构建期切换版本。
-- `util/`：跨模型家族基础设施（`q1-fp`、`q1-gguf`、`q1-bpe`）。
-- `model/`：插件化推理包目录：
-  - `model.h`：极薄通用推理包描述符（`Q1_ModelPkg`，同时兼容 `.so` 动态加载与静态链接）；
-  - `llm.h`：自回归 LLM 任务统一接口（`Q1_LlmOps`）；
-  - `qwen3/common/`：Qwen3 家族公共逻辑；
-  - `qwen3/generic/`：基于 `accel/` 的通用参考推理包（`build/models/q1_qwen3_generic.so`）。
+- `util/`：跨模型与跨平台共享基础设施：
+  - `q1-fp`：FP16 / BF16 与 FP32 精确位转换；
+  - `q1-quant`：量化格式 Trait 表、通用行反量化与纯 C11 软件线性层内核（单一事实来源，天然支持多量化与混合精度）；
+  - `q1-gguf`：流式只读 GGUF v3 读取器；
+  - `q1-bpe` / `q1-imgio`：BPE 分词器与图像读写工具。
+- `model/`：按 `(模型家族, 目标平台)` 二元组组织的插件化推理包目录：
+  - `model.h`：极薄通用推理包描述符（`Q1_ModelPkg`、`Q1_DType`、`Q1_Perf`，兼容 `.so` 动态加载与静态链接）；
+  - `llm.h` / `img2img.h`：领域任务统一接口（`Q1_LlmOps` / `Q1_Img2ImgOps`）；
+  - `qwen3/soft/`：纯 C11 软件平台 Qwen3 推理包（`build/models/q1_qwen3_soft.so`，不绑定特定 CPU，兼作精度基线）；
+  - `qwen3/q1v3/`：面向 `hw/v3` 的专用硬件 Qwen3 推理包（`build/models/q1_qwen3_q1v3.so`）；
+  - `mae/soft/`：纯 C11 软件平台 ViT MAE 推理包（`build/models/q1_mae_soft.so`）。
 
 ## 构建与运行
 
 ```bash
-# 1. 一键构建宿主程序 q1-infer 与所有推理包 (.so)（无需构建期区分 soft / remote / 硬件版本）
+# 1. 一键构建宿主程序 q1-infer 与全部推理包 (.so)
 make -C sw
 
-# 2. 纯软件后端推理（默认 --backend soft）
-./sw/q1-infer sw/build/models/q1_qwen3_generic.so qwen3-zh-nano-sft.gguf --prompt "春天" --steps 16 --stats
+# 2. 纯 C 软件平台推理（宿主依据 required_hw_id == Q1_HW_ID_SOFT 自动免驱动运行）
+./sw/q1-infer sw/build/models/q1_qwen3_soft.so Qwen3-zh-base-sft.gguf --prompt "春天" --steps 16 --stats
 
-# 3. 对接 hw/sim/remote_sim 的硬件协同仿真推理（--backend remote）
-./sw/q1-infer --backend remote sw/build/models/q1_qwen3_generic.so qwen3-zh-nano-sft.gguf --prompt "春天" --steps 8 --stats
+# 3. 硬件平台推理（宿主依据 required_hw_id 自动打开驱动并校验 CORE_ID 匹配）
+./sw/q1-infer sw/build/models/q1_qwen3_q1v3.so Qwen3-zh-base-sft.gguf --prompt "春天" --steps 8 --stats
 
-# 4. 运行自检回归（soft / hw/v2 / hw/v3 端到端测试）
+# 4. 运行软件栈框架单元测试（纯软件，不依赖硬件仿真）
 make -C sw test
-make -C sw test-remote
-make -C sw test-remote-v3
 
-# 5. v4 驱动与 ISA 冒烟测试、GEMM 性能回归
+# 5. v4 硬件闭环测试与 GEMM 性能回归（独立运行，不纳入默认 test）
 make -C sw test-remote-v4
 make -C sw test-remote-v4-perf
 ```
 
 v4 的测试结果与 DDR 配置见 [GEMM 性能报告](../hw/v4/reports/2026-12-17-51e37a1-gemm.md)。
 
-远程协同仿真支持环境变量 `Q1_REMOTE_ADDR`（兼容 `BNN_REMOTE_ADDR`，默认 `127.0.0.1:12345`）、`Q1_REMOTE_MEM_BYTES`（默认 `512 MiB`）与 `Q1_BACKEND`（`soft` / `remote`）。
+远程协同仿真支持环境变量 `Q1_REMOTE_ADDR`（兼容 `BNN_REMOTE_ADDR`，默认 `127.0.0.1:12345`）与 `Q1_REMOTE_MEM_BYTES`（默认 `512 MiB`）。

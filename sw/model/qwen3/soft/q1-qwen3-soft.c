@@ -1,9 +1,19 @@
+/*
+ * q1-qwen3-soft.c —— 纯 C11 软件平台 Qwen3 推理包 (q1_qwen3_soft.so)。
+ *
+ * 特点：
+ * - required_hw_id = Q1_HW_ID_SOFT，零硬件驱动与 accel 依赖，不绑定特定 CPU 指令集；
+ * - 逐张量基于 util/q1-quant Trait 表加载，天然兼容单一量化与任意层混合精度 GGUF；
+ * - 既可作为无硬件环境下的通用推理实现，也作为 hw/v3、hw/v4 专用推理包的黄金精度参考基线。
+ */
+
 #define _POSIX_C_SOURCE 200809L
 
-#include "q1-qwen3.h"
-#include "../../../util/q1-fp.h"
+#include "../../llm.h"
 #include "../../../util/q1-bpe.h"
+#include "../../../util/q1-fp.h"
 #include "../../../util/q1-gguf.h"
+#include "../../../util/q1-quant.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -12,24 +22,19 @@
 #include <string.h>
 #include <time.h>
 
-#define QWEN3_GROUP      128u
 #define QWEN3_MAX_LAYERS 128u
 #define QWEN3_MAX_HEADS  256u
 #define QWEN3_MAX_VOCAB  (1u << 20)
 #define QWEN3_PI         3.14159265358979323846
 
-static _Thread_local char g_qwen3_err[256];
+static _Thread_local char g_soft_err[256];
 
 static Q1_Status set_err(Q1_Status st, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_qwen3_err, sizeof g_qwen3_err, fmt, ap);
+    vsnprintf(g_soft_err, sizeof g_soft_err, fmt, ap);
     va_end(ap);
     return st;
-}
-
-const char* Q1_Qwen3LastError(void) {
-    return g_qwen3_err;
 }
 
 static uint64_t now_ns(void) {
@@ -39,76 +44,15 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
-typedef struct {
-    float* attn_norm;
-    float* ffn_norm;
-    float* q_norm;
-    float* k_norm;
+static void* alloc_aligned_64(size_t bytes) {
+    size_t sz = Q1_ALIGN_UP(bytes ? bytes : 1u, 64u);
+    void* p = NULL;
+    if (posix_memalign(&p, 64u, sz) != 0)
+        return NULL;
+    return p;
+}
 
-    Q1_Weight wq, wk, wv, wo;
-    Q1_Weight w_gate, w_up, w_down;
-
-    /* 针对 Decode (M=1) 预编译固化的命令流，推理循环直接零开销重放。 */
-    Q1_Cmd cmd_qkv;
-    Q1_Cmd cmd_wo;
-    Q1_Cmd cmd_ffn;
-} Qwen3Layer;
-
-struct q1_qwen3 {
-    Q1_Device dev;
-    Q1_Caps caps;
-    Q1_Bpe* bpe;
-
-    Q1_Qwen3Config cfg;
-    int enable_stats;
-    uint32_t kv_dim;
-    float eps;
-    float rope_base;
-    float rope_freq_scale;
-    float rope_mscale;
-    int32_t rope_corr0;
-    int32_t rope_corr1;
-    int rope_yarn;
-
-    uint8_t* emb_q1_0; /* 常驻内存的 token_embd.weight [V][C/128 * 18B]，加载完即关闭 GGUF */
-    float* final_norm;
-    Q1_Weight lm_head;
-    Q1_Cmd cmd_lm_head;
-    Qwen3Layer* layers;
-
-    /* 单一零拷贝设备激活工作区（Arena）：CPU 算子原地读写，NPU 原地 DMA。 */
-    Q1_Buffer ws;
-    size_t stride_c;
-    size_t stride_kv;
-    size_t stride_ff;
-    size_t stride_v;
-    size_t off_x;
-    size_t off_tmp;
-    size_t off_norm;
-    size_t off_q;
-    size_t off_k;
-    size_t off_v;
-    size_t off_attn;
-    size_t off_gate;
-    size_t off_up;
-    size_t off_logits;
-
-    /* KV Cache（BF16 紧凑连续存储 [L][max_seq_len][kv_dim]，内存与带宽减半）与预计算 RoPE 表。 */
-    uint16_t* k_cache;
-    uint16_t* v_cache;
-    float* rope_cos;
-    float* rope_sin;
-    float* attn_scores;
-
-    /* 供采样器复用的临时数组（按需惰性分配一次）。 */
-    float* sample_logits;
-    uint32_t* sample_idx;
-
-    uint32_t pos;
-    Q1_Qwen3Stats stats;
-};
-
-/* ---------------- 元素读写适配（透明兼容 F32 / F16 / BF16 激活工作区） ---------------- */
+/* ---------------- 元素读写适配（兼容 F32 / F16 / BF16 激活工作区） ---------------- */
 
 static inline float elem_get(const uint8_t* row_ptr, uint32_t i, Q1_DType dt) {
     if (dt == Q1_DTYPE_F32)
@@ -125,50 +69,88 @@ static inline void elem_set(uint8_t* row_ptr, uint32_t i, Q1_DType dt, float v) 
     ((uint16_t*)row_ptr)[i] = dt == Q1_DTYPE_F16 ? q1_f32_to_fp16(v) : q1_f32_to_bf16(v);
 }
 
-/* ---------------- CPU 侧轻量算子（直接原地操作零拷贝工作区） ---------------- */
+/* ---------------- 模型数据结构 ---------------- */
 
-static void embed_tokens(const Q1_Qwen3* m, const int32_t* tokens, uint32_t rows, uint8_t* dst_base) {
-    uint32_t groups = m->cfg.hidden_size / QWEN3_GROUP;
-    size_t emb_row_bytes = (size_t)groups * 18u;
+typedef struct {
+    float* attn_norm;
+    float* ffn_norm;
+    float* q_norm;
+    float* k_norm;
+
+    Q1_SoftWeight wq, wk, wv, wo;
+    Q1_SoftWeight w_gate, w_up, w_down;
+} Qwen3SoftLayer;
+
+struct q1_llm_ctx {
+    Q1_Bpe* bpe;
+
+    Q1_LlmConfig cfg;
+    int          enable_stats;
+    uint32_t     kv_dim;
+    float        eps;
+    float        rope_base;
+    float        rope_freq_scale;
+    float        rope_mscale;
+    int32_t      rope_corr0;
+    int32_t      rope_corr1;
+    int          rope_yarn;
+
+    /* Token Embedding 原始块与格式（支持任意已注册格式按行反量化） */
+    uint32_t      emb_type;
+    size_t        emb_row_bytes;
+    uint8_t*      emb_raw;
+    float*        final_norm;
+    Q1_SoftWeight lm_head;
+    Qwen3SoftLayer* layers;
+
+    /* 激活工作区 Arena */
+    uint8_t* ws;
+    size_t stride_c;
+    size_t stride_kv;
+    size_t stride_ff;
+    size_t stride_v;
+    size_t off_x;
+    size_t off_tmp;
+    size_t off_norm;
+    size_t off_q;
+    size_t off_k;
+    size_t off_v;
+    size_t off_attn;
+    size_t off_gate;
+    size_t off_up;
+    size_t off_logits;
+
+    /* 线性层与 Embedding 复用临时缓存 */
+    Q1_SoftScratch linear_scratch;
+    float*         emb_row_f32;
+
+    /* BF16 KV Cache 与预计算 RoPE 表 */
+    uint16_t* k_cache;
+    uint16_t* v_cache;
+    float*    rope_cos;
+    float*    rope_sin;
+    float*    attn_scores;
+    float*    sample_logits;
+
+    uint32_t    pos;
+    Q1_LlmStats stats;
+};
+
+/* ---------------- 核心算子 ---------------- */
+
+static void embed_tokens(struct q1_llm_ctx* m, const int32_t* tokens, uint32_t rows, uint8_t* dst_base) {
     Q1_DType dt = m->cfg.compute_dtype;
+    uint32_t C  = m->cfg.hidden_size;
 
     for (uint32_t r = 0; r < rows; r++) {
-        const uint8_t* src_row = m->emb_q1_0 + (size_t)(uint32_t)tokens[r] * emb_row_bytes;
+        const uint8_t* src_row = m->emb_raw + (size_t)(uint32_t)tokens[r] * m->emb_row_bytes;
         uint8_t* dst_row       = dst_base + (size_t)r * m->stride_c;
-
         if (dt == Q1_DTYPE_F32) {
-            float* out = (float*)dst_row;
-            for (uint32_t g = 0; g < groups; g++) {
-                const uint8_t* blk = src_row + (size_t)g * 18u;
-                uint16_t raw_s = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
-                float s = q1_fp16_to_f32(raw_s);
-                const uint8_t* bits = blk + 2u;
-                float* out_g = out + (size_t)g * QWEN3_GROUP;
-                for (uint32_t b = 0; b < 16u; b++) {
-                    uint8_t byte = bits[b];
-                    float* p = out_g + (b << 3);
-                    p[0] = (byte & 0x01u) ? s : -s;
-                    p[1] = (byte & 0x02u) ? s : -s;
-                    p[2] = (byte & 0x04u) ? s : -s;
-                    p[3] = (byte & 0x08u) ? s : -s;
-                    p[4] = (byte & 0x10u) ? s : -s;
-                    p[5] = (byte & 0x20u) ? s : -s;
-                    p[6] = (byte & 0x40u) ? s : -s;
-                    p[7] = (byte & 0x80u) ? s : -s;
-                }
-            }
+            (void)Q1_QuantDequantRow(m->emb_type, src_row, (float*)dst_row, C);
         } else {
-            for (uint32_t g = 0; g < groups; g++) {
-                const uint8_t* blk = src_row + (size_t)g * 18u;
-                uint16_t raw_s = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
-                float s = q1_fp16_to_f32(raw_s);
-                const uint8_t* bits = blk + 2u;
-                uint32_t base = g * QWEN3_GROUP;
-                for (uint32_t j = 0; j < QWEN3_GROUP; j++) {
-                    float val = ((bits[j >> 3] >> (j & 7u)) & 1u) ? s : -s;
-                    elem_set(dst_row, base + j, dt, val);
-                }
-            }
+            (void)Q1_QuantDequantRow(m->emb_type, src_row, m->emb_row_f32, C);
+            for (uint32_t i = 0; i < C; i++)
+                elem_set(dst_row, i, dt, m->emb_row_f32[i]);
         }
     }
 }
@@ -207,7 +189,6 @@ static void rmsnorm_rows(const uint8_t* src_base, size_t src_stride,
     }
 }
 
-/* 对多头向量原地执行每头 QK-RMSNorm + RoPE 旋转。 */
 static void qk_norm_and_rope(uint8_t* vec_base, size_t row_stride,
                              uint32_t rows, uint32_t n_heads, uint32_t head_dim,
                              const float* head_norm, float eps,
@@ -261,8 +242,7 @@ static void qk_norm_and_rope(uint8_t* vec_base, size_t row_stride,
     }
 }
 
-/* 更新当前层 KV Cache 并计算因果 GQA 多头注意力。 */
-static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
+static void causal_gqa_attention(struct q1_llm_ctx* m, uint32_t layer_idx,
                                  uint32_t start_pos, uint32_t rows,
                                  const uint8_t* q_base,
                                  const uint8_t* k_base,
@@ -279,7 +259,6 @@ static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
     uint16_t* layer_k = m->k_cache + (size_t)layer_idx * m->cfg.max_seq_len * kv_dim;
     uint16_t* layer_v = m->v_cache + (size_t)layer_idx * m->cfg.max_seq_len * kv_dim;
 
-    /* 1. 写入新增 rows 行的 BF16 K / V 缓存 */
     for (uint32_t r = 0; r < rows; r++) {
         uint16_t* dst_k = layer_k + (size_t)(start_pos + r) * kv_dim;
         uint16_t* dst_v = layer_v + (size_t)(start_pos + r) * kv_dim;
@@ -296,7 +275,6 @@ static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
         }
     }
 
-    /* 2. 逐位置、逐 Query 头计算因果 Softmax 与加权 V 累加（BF16 移位直转 FP32 累加） */
     float* scores = m->attn_scores;
     for (uint32_t r = 0; r < rows; r++) {
         uint32_t cur_pos = start_pos + r;
@@ -353,10 +331,10 @@ static void causal_gqa_attention(Q1_Qwen3* m, uint32_t layer_idx,
     }
 }
 
-/* ---------------- 模型加载与预编译 ---------------- */
+/* ---------------- 模型加载与生命周期 ---------------- */
 
 typedef struct {
-    void* data;
+    void*  data;
     size_t cap;
 } ScratchBuf;
 
@@ -371,10 +349,10 @@ static Q1_Status scratch_ensure(ScratchBuf* s, size_t need) {
     return Q1_OK;
 }
 
-static Q1_Status load_q1_weight(Q1_Qwen3* m, const Q1_Gguf* gguf, ScratchBuf* scratch,
-                                Q1_Weight* out_w,
-                                uint32_t in_features, uint32_t out_features,
-                                const char* fmt, ...) {
+static Q1_Status load_soft_weight(const Q1_Gguf* gguf, ScratchBuf* scratch,
+                                  Q1_SoftWeight* out_w,
+                                  uint32_t in_features, uint32_t out_features,
+                                  const char* fmt, ...) {
     char name[128];
     va_list ap;
     va_start(ap, fmt);
@@ -382,10 +360,12 @@ static Q1_Status load_q1_weight(Q1_Qwen3* m, const Q1_Gguf* gguf, ScratchBuf* sc
     va_end(ap);
 
     const Q1_GgufTensor* t = Q1_GgufFindTensor(gguf, name);
-    if (!t || t->type != Q1_GGUF_TYPE_Q1_0 || t->rank != 2 ||
-        t->dims[0] != in_features || t->dims[1] != out_features) {
-        return set_err(Q1_EINVAL, "missing or invalid Q1_0 tensor '%s' (expected %u->%u)",
+    if (!t || t->rank != 2u || t->dims[0] != in_features || t->dims[1] != out_features) {
+        return set_err(Q1_EINVAL, "missing or invalid 2D tensor '%s' (expected %u->%u)",
                        name, in_features, out_features);
+    }
+    if (!Q1_QuantFind(t->type)) {
+        return set_err(Q1_ENOTSUP, "unsupported tensor format %u for '%s'", t->type, name);
     }
 
     Q1_Status st = scratch_ensure(scratch, t->bytes);
@@ -396,20 +376,13 @@ static Q1_Status load_q1_weight(Q1_Qwen3* m, const Q1_Gguf* gguf, ScratchBuf* sc
     if (st != Q1_OK)
         return set_err(st, "Q1_GgufReadTensor('%s'): %s", name, Q1_StatusString(st));
 
-    Q1_WeightDesc desc = {
-        .format       = Q1_WEIGHT_Q1_0_G128,
-        .out_features = out_features,
-        .in_features  = in_features,
-        .data         = scratch->data,
-        .bytes        = t->bytes
-    };
-    st = Q1_WeightCreate(m->dev, &desc, out_w);
+    st = Q1_SoftWeightInit(out_w, t->type, in_features, out_features, scratch->data, t->bytes);
     if (st != Q1_OK)
-        return set_err(st, "Q1_WeightCreate('%s'): %s", name, Q1_StatusString(st));
+        return set_err(st, "Q1_SoftWeightInit('%s'): %s", name, Q1_StatusString(st));
     return Q1_OK;
 }
 
-static Q1_Status init_rope_tables(Q1_Qwen3* m) {
+static Q1_Status init_rope_tables(struct q1_llm_ctx* m) {
     uint32_t half = m->cfg.head_dim >> 1;
     uint32_t max_seq = m->cfg.max_seq_len;
     m->rope_cos = malloc((size_t)max_seq * half * sizeof(float));
@@ -436,105 +409,76 @@ static Q1_Status init_rope_tables(Q1_Qwen3* m) {
     return Q1_OK;
 }
 
-static Q1_Status compile_decode_cmds(Q1_Qwen3* m) {
-    Q1_DType dt = m->cfg.compute_dtype;
-    Q1_View vx      = Q1_MakeView(m->ws, dt, m->off_x,      m->stride_c);
-    Q1_View vtmp    = Q1_MakeView(m->ws, dt, m->off_tmp,    m->stride_c);
-    Q1_View vnorm   = Q1_MakeView(m->ws, dt, m->off_norm,   m->stride_c);
-    Q1_View vq      = Q1_MakeView(m->ws, dt, m->off_q,      m->stride_c);
-    Q1_View vk      = Q1_MakeView(m->ws, dt, m->off_k,      m->stride_kv);
-    Q1_View vv      = Q1_MakeView(m->ws, dt, m->off_v,      m->stride_kv);
-    Q1_View vattn   = Q1_MakeView(m->ws, dt, m->off_attn,   m->stride_c);
-    Q1_View vgate   = Q1_MakeView(m->ws, dt, m->off_gate,   m->stride_ff);
-    Q1_View vup     = Q1_MakeView(m->ws, dt, m->off_up,     m->stride_ff);
-    Q1_View vlogits = Q1_MakeView(m->ws, dt, m->off_logits, m->stride_v);
-
-    Q1_Epilogue ep_silu     = { .act  = Q1_ACT_SILU };
-    Q1_Epilogue ep_mul_gate = { .fuse = Q1_FUSE_MUL, .aux = vgate };
-    Q1_Epilogue ep_add_x    = { .fuse = Q1_FUSE_ADD, .aux = vx };
-    Q1_Epilogue ep_add_tmp  = { .fuse = Q1_FUSE_ADD, .aux = vtmp };
-
-    for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
-        Qwen3Layer* blk = &m->layers[l];
-        Q1_Status st = Q1_CmdCreate(m->dev, &blk->cmd_qkv);
-        if (st == Q1_OK) st = Q1_CmdMatMul(blk->cmd_qkv, blk->wq, &vnorm, &vq, 1u, NULL);
-        if (st == Q1_OK) st = Q1_CmdMatMul(blk->cmd_qkv, blk->wk, &vnorm, &vk, 1u, NULL);
-        if (st == Q1_OK) st = Q1_CmdMatMul(blk->cmd_qkv, blk->wv, &vnorm, &vv, 1u, NULL);
-        if (st == Q1_OK) st = Q1_CmdCompile(blk->cmd_qkv);
-        if (st != Q1_OK)
-            return set_err(st, "compile QKV cmd (layer %u): %s", l, Q1_StatusString(st));
-
-        /* WO 输出 + 残差 vx -> 写入乒乓缓冲 vtmp */
-        st = Q1_CmdCreate(m->dev, &blk->cmd_wo);
-        if (st == Q1_OK) st = Q1_CmdMatMul(blk->cmd_wo, blk->wo, &vattn, &vtmp, 1u, &ep_add_x);
-        if (st == Q1_OK) st = Q1_CmdCompile(blk->cmd_wo);
-        if (st != Q1_OK)
-            return set_err(st, "compile WO cmd (layer %u): %s", l, Q1_StatusString(st));
-
-        /* FFN：Gate[SiLU]->vgate，Up[MUL vgate]->vup，Down[ADD vtmp]->写回 vx（零额外拷贝！） */
-        st = Q1_CmdCreate(m->dev, &blk->cmd_ffn);
-        if (st == Q1_OK) st = Q1_CmdMatMul(blk->cmd_ffn, blk->w_gate, &vnorm, &vgate, 1u, &ep_silu);
-        if (st == Q1_OK) st = Q1_CmdMatMul(blk->cmd_ffn, blk->w_up,   &vnorm, &vup,   1u, &ep_mul_gate);
-        if (st == Q1_OK) st = Q1_CmdMatMul(blk->cmd_ffn, blk->w_down, &vup,   &vx,    1u, &ep_add_tmp);
-        if (st == Q1_OK) st = Q1_CmdCompile(blk->cmd_ffn);
-        if (st != Q1_OK)
-            return set_err(st, "compile FFN cmd (layer %u): %s", l, Q1_StatusString(st));
+static void soft_close(Q1_LlmCtx m) {
+    if (!m)
+        return;
+    if (m->layers) {
+        for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
+            Qwen3SoftLayer* blk = &m->layers[l];
+            Q1_SoftWeightFree(&blk->wq);
+            Q1_SoftWeightFree(&blk->wk);
+            Q1_SoftWeightFree(&blk->wv);
+            Q1_SoftWeightFree(&blk->wo);
+            Q1_SoftWeightFree(&blk->w_gate);
+            Q1_SoftWeightFree(&blk->w_up);
+            Q1_SoftWeightFree(&blk->w_down);
+            free(blk->attn_norm);
+            free(blk->ffn_norm);
+            free(blk->q_norm);
+            free(blk->k_norm);
+        }
+        free(m->layers);
     }
-
-    Q1_Status st = Q1_CmdCreate(m->dev, &m->cmd_lm_head);
-    if (st == Q1_OK) st = Q1_CmdMatMul(m->cmd_lm_head, m->lm_head, &vnorm, &vlogits, 1u, NULL);
-    if (st == Q1_OK) st = Q1_CmdCompile(m->cmd_lm_head);
-    if (st != Q1_OK)
-        return set_err(st, "compile lm_head cmd: %s", Q1_StatusString(st));
-
-    return Q1_OK;
+    Q1_SoftWeightFree(&m->lm_head);
+    Q1_SoftScratchFree(&m->linear_scratch);
+    free(m->ws);
+    free(m->emb_raw);
+    free(m->emb_row_f32);
+    free(m->final_norm);
+    free(m->k_cache);
+    free(m->v_cache);
+    free(m->rope_cos);
+    free(m->rope_sin);
+    free(m->attn_scores);
+    free(m->sample_logits);
+    Q1_BpeDestroy(m->bpe);
+    free(m);
 }
 
-Q1_Status Q1_Qwen3Open(Q1_Device device,
-                       const char* gguf_path,
-                       const Q1_Qwen3Options* opts,
-                       Q1_Qwen3** out_model) {
-    g_qwen3_err[0] = '\0';
-    if (out_model)
-        *out_model = NULL;
-    if (!device || !gguf_path || !out_model)
-        return set_err(Q1_EINVAL, "invalid Q1_Qwen3Open arguments");
+static Q1_Status soft_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
+                           const char* model_path, const Q1_LlmOptions* opts,
+                           Q1_LlmCtx* out_ctx) {
+    (void)drv;
+    (void)drv_ops;
+    g_soft_err[0] = '\0';
+    if (out_ctx)
+        *out_ctx = NULL;
+    if (!model_path || !out_ctx)
+        return set_err(Q1_EINVAL, "invalid open arguments");
 
     uint64_t t_start = now_ns();
 
-    Q1_Qwen3Options effective_opts;
-    Q1_Qwen3OptionsInit(&effective_opts);
+    Q1_LlmOptions effective_opts;
+    Q1_LlmOptionsInit(&effective_opts);
     if (opts)
         effective_opts = *opts;
 
-    Q1_Qwen3* m = calloc(1, sizeof *m);
+    Q1_DType dt = effective_opts.compute_dtype;
+    if (dt != Q1_DTYPE_BF16 && dt != Q1_DTYPE_F32 && dt != Q1_DTYPE_F16)
+        return set_err(Q1_ENOTSUP, "unsupported compute_dtype %d for qwen3_soft", (int)dt);
+
+    struct q1_llm_ctx* m = calloc(1, sizeof *m);
     if (!m)
         return set_err(Q1_ENOMEM, "out of memory");
-    m->dev          = device;
-    m->enable_stats = effective_opts.enable_stats;
+    m->cfg.compute_dtype = dt;
+    m->enable_stats      = effective_opts.enable_stats;
 
     Q1_Gguf* gguf = NULL;
     ScratchBuf scratch = { NULL, 0 };
 
-    Q1_Status st = Q1_DeviceGetCaps(device, &m->caps);
+    Q1_Status st = Q1_GgufOpen(model_path, &gguf);
     if (st != Q1_OK) {
-        set_err(st, "Q1_DeviceGetCaps: %s", Q1_StatusString(st));
-        goto fail;
-    }
-
-    Q1_DType dt = effective_opts.compute_dtype;
-    if (dt == Q1_DTYPE_I8 || dt == Q1_DTYPE_Q8_G128 ||
-        !(m->caps.in_dtypes & Q1_DTYPE_BIT(dt)) ||
-        !(m->caps.out_dtypes & Q1_DTYPE_BIT(dt)) ||
-        !(m->caps.weight_formats & Q1_WEIGHT_FMT_BIT(Q1_WEIGHT_Q1_0_G128))) {
-        st = set_err(Q1_ENOTSUP, "device does not support requested compute dtype or Q1_0_G128");
-        goto fail;
-    }
-    m->cfg.compute_dtype = dt;
-
-    st = Q1_GgufOpen(gguf_path, &gguf);
-    if (st != Q1_OK) {
-        set_err(st, "failed to open GGUF '%s'", gguf_path);
+        set_err(st, "failed to open GGUF '%s'", model_path);
         goto fail;
     }
 
@@ -562,32 +506,32 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     }
 
     const Q1_GgufTensor* emb = Q1_GgufFindTensor(gguf, "token_embd.weight");
-    if (!emb || emb->type != Q1_GGUF_TYPE_Q1_0 || emb->rank != 2 ||
-        emb->dims[0] != m->cfg.hidden_size || emb->dims[1] == 0 || emb->dims[1] > QWEN3_MAX_VOCAB) {
+    if (!emb || emb->rank != 2u || !Q1_QuantFind(emb->type) ||
+        emb->dims[0] != m->cfg.hidden_size || emb->dims[1] == 0u || emb->dims[1] > QWEN3_MAX_VOCAB) {
         st = set_err(Q1_EINVAL, "missing or invalid token_embd.weight");
         goto fail;
     }
     m->cfg.vocab_size = (uint32_t)emb->dims[1];
+    m->emb_type       = emb->type;
+    st = Q1_QuantRowBytes(emb->type, m->cfg.hidden_size, &m->emb_row_bytes);
+    if (st != Q1_OK) {
+        set_err(st, "invalid token_embd.weight row geometry");
+        goto fail;
+    }
 
-    if (m->cfg.n_layers == 0 || m->cfg.n_layers > QWEN3_MAX_LAYERS ||
-        m->cfg.n_heads == 0 || m->cfg.n_heads > QWEN3_MAX_HEADS ||
-        m->cfg.n_kv_heads == 0 || (m->cfg.n_heads % m->cfg.n_kv_heads) != 0 ||
-        m->cfg.head_dim == 0 || m->cfg.head_dim > 256u || (m->cfg.head_dim % 2u) != 0 ||
+    if (m->cfg.n_layers == 0u || m->cfg.n_layers > QWEN3_MAX_LAYERS ||
+        m->cfg.n_heads == 0u || m->cfg.n_heads > QWEN3_MAX_HEADS ||
+        m->cfg.n_kv_heads == 0u || (m->cfg.n_heads % m->cfg.n_kv_heads) != 0u ||
+        m->cfg.head_dim == 0u || m->cfg.head_dim > 256u || (m->cfg.head_dim % 2u) != 0u ||
         val_len != m->cfg.head_dim ||
         (uint64_t)m->cfg.n_heads * m->cfg.head_dim != m->cfg.hidden_size ||
-        (m->cfg.hidden_size % QWEN3_GROUP) != 0 ||
-        (m->cfg.ffn_size % QWEN3_GROUP) != 0 ||
         m->eps <= 0.0f || m->rope_base <= 0.0f) {
         st = set_err(Q1_EINVAL, "unsupported or inconsistent Qwen3 dimensions");
         goto fail;
     }
     m->kv_dim = m->cfg.n_kv_heads * m->cfg.head_dim;
-    if ((m->kv_dim % QWEN3_GROUP) != 0) {
-        st = set_err(Q1_EINVAL, "Qwen3 kv_dim (%u) is not aligned to 128", m->kv_dim);
-        goto fail;
-    }
 
-    /* 解析可选 YaRN / 线性 RoPE 缩放参数 */
+    /* 可选 YaRN / 线性 RoPE 缩放参数 */
     float rope_factor = 1.0f;
     (void)Q1_GgufGetF32(gguf, "qwen3.rope.scaling.factor", &rope_factor);
     if (rope_factor <= 0.0f)
@@ -602,7 +546,7 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
         strcmp(rope_type, "yarn") == 0) {
         uint32_t orig_ctx = m->cfg.train_ctx_len;
         (void)Q1_GgufGetU32(gguf, "qwen3.rope.scaling.original_context_length", &orig_ctx);
-        if (orig_ctx > 0) {
+        if (orig_ctx > 0u) {
             m->rope_yarn = 1;
             double hd = (double)m->cfg.head_dim;
             double base = (double)m->rope_base;
@@ -614,9 +558,8 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
         }
     }
 
-    /* 确定 KV Cache 与分批长度 */
     uint32_t seq_len = effective_opts.max_seq_len;
-    if (seq_len == 0)
+    if (seq_len == 0u)
         seq_len = m->cfg.train_ctx_len < 1024u ? m->cfg.train_ctx_len : 1024u;
     if (seq_len > m->cfg.train_ctx_len) {
         st = set_err(Q1_EINVAL, "max_seq_len (%u) exceeds model train_ctx_len (%u)",
@@ -625,52 +568,48 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     }
     m->cfg.max_seq_len = seq_len;
 
-    uint32_t batch_len = effective_opts.max_batch_len;
-    if (batch_len == 0)
-        batch_len = m->caps.tile_m ? m->caps.tile_m : 128u;
+    uint32_t batch_len = effective_opts.max_batch_len ? effective_opts.max_batch_len : 128u;
     if (batch_len > seq_len)
         batch_len = seq_len;
     m->cfg.max_batch_len = batch_len;
 
-    /* 构建分词器 */
     st = Q1_BpeCreate(gguf, &m->bpe);
     if (st != Q1_OK) {
         set_err(st, "failed to initialize BPE tokenizer");
         goto fail;
     }
 
-    /* 加载 Norm 权重、词表 Embedding 与 lm_head（共享 token_embd.weight，仅读盘一次） */
     st = Q1_GgufReadF32Tensor(gguf, &m->final_norm, m->cfg.hidden_size, "output_norm.weight");
     if (st != Q1_OK) {
         set_err(st, "failed to read output_norm.weight");
         goto fail;
     }
 
-    m->emb_q1_0 = malloc(emb->bytes);
-    if (!m->emb_q1_0) {
-        st = set_err(Q1_ENOMEM, "out of memory for token_embd.weight (%zu bytes)", emb->bytes);
+    m->emb_raw = malloc(emb->bytes);
+    m->emb_row_f32 = malloc((size_t)m->cfg.hidden_size * sizeof(float));
+    if (!m->emb_raw || !m->emb_row_f32) {
+        st = set_err(Q1_ENOMEM, "out of memory for token_embd.weight");
         goto fail;
     }
-    st = Q1_GgufReadTensor(gguf, emb, m->emb_q1_0, emb->bytes);
+    st = Q1_GgufReadTensor(gguf, emb, m->emb_raw, emb->bytes);
     if (st != Q1_OK) {
         set_err(st, "Q1_GgufReadTensor('token_embd.weight'): %s", Q1_StatusString(st));
         goto fail;
     }
 
-    {
-        Q1_WeightDesc lm_desc = {
-            .format       = Q1_WEIGHT_Q1_0_G128,
-            .out_features = m->cfg.vocab_size,
-            .in_features  = m->cfg.hidden_size,
-            .data         = m->emb_q1_0,
-            .bytes        = emb->bytes
-        };
-        st = Q1_WeightCreate(m->dev, &lm_desc, &m->lm_head);
-        if (st != Q1_OK) {
-            set_err(st, "Q1_WeightCreate('token_embd.weight'): %s", Q1_StatusString(st));
-            goto fail;
-        }
+    /* 优先加载独立的 output.weight，否则与 token_embd.weight 共享词表权重。 */
+    if (Q1_GgufFindTensor(gguf, "output.weight")) {
+        st = load_soft_weight(gguf, &scratch, &m->lm_head,
+                              m->cfg.hidden_size, m->cfg.vocab_size, "output.weight");
+    } else {
+        st = Q1_SoftWeightInit(&m->lm_head, emb->type,
+                               m->cfg.hidden_size, m->cfg.vocab_size,
+                               m->emb_raw, emb->bytes);
+        if (st != Q1_OK)
+            set_err(st, "Q1_SoftWeightInit('token_embd.weight'): %s", Q1_StatusString(st));
     }
+    if (st != Q1_OK)
+        goto fail;
 
     m->layers = calloc(m->cfg.n_layers, sizeof *m->layers);
     if (!m->layers) {
@@ -679,7 +618,7 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     }
 
     for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
-        Qwen3Layer* blk = &m->layers[l];
+        Qwen3SoftLayer* blk = &m->layers[l];
         if (Q1_GgufReadF32Tensor(gguf, &blk->attn_norm, m->cfg.hidden_size,
                                  "blk.%u.attn_norm.weight", l) != Q1_OK ||
             Q1_GgufReadF32Tensor(gguf, &blk->ffn_norm, m->cfg.hidden_size,
@@ -692,33 +631,31 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
             goto fail;
         }
 
-        if ((st = load_q1_weight(m, gguf, &scratch, &blk->wq,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_q.weight", l)) != Q1_OK ||
-            (st = load_q1_weight(m, gguf, &scratch, &blk->wk,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_k.weight", l)) != Q1_OK ||
-            (st = load_q1_weight(m, gguf, &scratch, &blk->wv,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_v.weight", l)) != Q1_OK ||
-            (st = load_q1_weight(m, gguf, &scratch, &blk->wo,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_output.weight", l)) != Q1_OK ||
-            (st = load_q1_weight(m, gguf, &scratch, &blk->w_gate, m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_gate.weight", l)) != Q1_OK ||
-            (st = load_q1_weight(m, gguf, &scratch, &blk->w_up,   m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_up.weight", l)) != Q1_OK ||
-            (st = load_q1_weight(m, gguf, &scratch, &blk->w_down, m->cfg.ffn_size,    m->cfg.hidden_size, "blk.%u.ffn_down.weight", l)) != Q1_OK) {
+        if ((st = load_soft_weight(gguf, &scratch, &blk->wq,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_q.weight", l)) != Q1_OK ||
+            (st = load_soft_weight(gguf, &scratch, &blk->wk,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_k.weight", l)) != Q1_OK ||
+            (st = load_soft_weight(gguf, &scratch, &blk->wv,     m->cfg.hidden_size, m->kv_dim,          "blk.%u.attn_v.weight", l)) != Q1_OK ||
+            (st = load_soft_weight(gguf, &scratch, &blk->wo,     m->cfg.hidden_size, m->cfg.hidden_size, "blk.%u.attn_output.weight", l)) != Q1_OK ||
+            (st = load_soft_weight(gguf, &scratch, &blk->w_gate, m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_gate.weight", l)) != Q1_OK ||
+            (st = load_soft_weight(gguf, &scratch, &blk->w_up,   m->cfg.hidden_size, m->cfg.ffn_size,    "blk.%u.ffn_up.weight", l)) != Q1_OK ||
+            (st = load_soft_weight(gguf, &scratch, &blk->w_down, m->cfg.ffn_size,    m->cfg.hidden_size, "blk.%u.ffn_down.weight", l)) != Q1_OK) {
             goto fail;
         }
     }
 
-    /* 所有张量已完成重排与常驻装载，立刻释放临时读缓冲并关闭 GGUF 文件。 */
     free(scratch.data);
     scratch.data = NULL;
     scratch.cap  = 0;
     Q1_GgufClose(gguf);
     gguf = NULL;
 
-    /* 规划并分配单一零拷贝设备激活工作区（Arena），各子区域按 64B Cache Line 对齐以防伪共享 */
-    uint32_t align = m->caps.align_bytes ? m->caps.align_bytes : Q1_ALIGN;
-    size_t sub_align = align > 64u ? align : 64u;
-    m->stride_c  = Q1_ALIGN_UP((size_t)m->cfg.hidden_size * Q1_DTypeSize(dt), align);
-    m->stride_kv = Q1_ALIGN_UP((size_t)m->kv_dim          * Q1_DTypeSize(dt), align);
-    m->stride_ff = Q1_ALIGN_UP((size_t)m->cfg.ffn_size    * Q1_DTypeSize(dt), align);
-    m->stride_v  = Q1_ALIGN_UP((size_t)m->cfg.vocab_size  * Q1_DTypeSize(dt), align);
+    /* 规划激活工作区 Arena（64B Cache Line 对齐） */
+    size_t sub_align = 64u;
+    m->stride_c  = Q1_DefaultStride(m->cfg.hidden_size, dt);
+    m->stride_kv = Q1_DefaultStride(m->kv_dim,          dt);
+    m->stride_ff = Q1_DefaultStride(m->cfg.ffn_size,    dt);
+    m->stride_v  = Q1_DefaultStride(m->cfg.vocab_size,  dt);
 
-    size_t ws_bytes = 0;
+    size_t ws_bytes = 0u;
     m->off_x      = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
     m->off_tmp    = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
     m->off_norm   = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
@@ -728,15 +665,14 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     m->off_attn   = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_c,  sub_align);
     m->off_gate   = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_ff, sub_align);
     m->off_up     = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * m->stride_ff, sub_align);
-    m->off_logits = ws_bytes; ws_bytes += Q1_ALIGN_UP(m->stride_v,                      sub_align); /* 仅末位 token 需要计算 lm_head */
+    m->off_logits = ws_bytes; ws_bytes += Q1_ALIGN_UP(m->stride_v,                      sub_align);
 
-    st = Q1_BufferAlloc(device, ws_bytes, &m->ws);
-    if (st != Q1_OK) {
-        set_err(st, "Q1_BufferAlloc(workspace %zu bytes): %s", ws_bytes, Q1_StatusString(st));
+    m->ws = alloc_aligned_64(ws_bytes);
+    if (!m->ws) {
+        st = set_err(Q1_ENOMEM, "out of memory for workspace (%zu bytes)", ws_bytes);
         goto fail;
     }
 
-    /* 分配 BF16 KV Cache 与 RoPE 表 */
     size_t kv_elems = (size_t)m->cfg.n_layers * seq_len * m->kv_dim;
     m->k_cache     = calloc(kv_elems, sizeof(uint16_t));
     m->v_cache     = calloc(kv_elems, sizeof(uint16_t));
@@ -747,236 +683,169 @@ Q1_Status Q1_Qwen3Open(Q1_Device device,
     }
 
     st = init_rope_tables(m);
-    if (st == Q1_OK)
-        st = compile_decode_cmds(m);
     if (st != Q1_OK)
         goto fail;
 
-    Q1_DeviceResetPerf(device);
     m->stats.load_ns = now_ns() - t_start;
-    *out_model = m;
+    *out_ctx = m;
     return Q1_OK;
 
 fail:
     free(scratch.data);
     Q1_GgufClose(gguf);
-    Q1_Qwen3Close(m);
+    soft_close(m);
     return st;
 }
 
-void Q1_Qwen3Close(Q1_Qwen3* m) {
-    if (!m)
-        return;
-    if (m->layers) {
-        for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
-            Qwen3Layer* blk = &m->layers[l];
-            Q1_CmdDestroy(blk->cmd_qkv);
-            Q1_CmdDestroy(blk->cmd_wo);
-            Q1_CmdDestroy(blk->cmd_ffn);
-            Q1_WeightDestroy(blk->wq);
-            Q1_WeightDestroy(blk->wk);
-            Q1_WeightDestroy(blk->wv);
-            Q1_WeightDestroy(blk->wo);
-            Q1_WeightDestroy(blk->w_gate);
-            Q1_WeightDestroy(blk->w_up);
-            Q1_WeightDestroy(blk->w_down);
-            free(blk->attn_norm);
-            free(blk->ffn_norm);
-            free(blk->q_norm);
-            free(blk->k_norm);
-        }
-        free(m->layers);
-    }
-    Q1_CmdDestroy(m->cmd_lm_head);
-    Q1_WeightDestroy(m->lm_head);
-    Q1_BufferFree(m->ws);
-    free(m->emb_q1_0);
-    free(m->final_norm);
-    free(m->k_cache);
-    free(m->v_cache);
-    free(m->rope_cos);
-    free(m->rope_sin);
-    free(m->attn_scores);
-    free(m->sample_logits);
-    free(m->sample_idx);
-    Q1_BpeDestroy(m->bpe);
-    free(m);
+static void soft_get_config(const Q1_LlmCtx m, Q1_LlmConfig* out_cfg) {
+    if (m && out_cfg)
+        *out_cfg = m->cfg;
 }
 
-void Q1_Qwen3GetConfig(const Q1_Qwen3* model, Q1_Qwen3Config* out_cfg) {
-    if (model && out_cfg)
-        *out_cfg = model->cfg;
+static uint32_t soft_pos(const Q1_LlmCtx m) {
+    return m ? m->pos : 0u;
 }
 
-uint32_t Q1_Qwen3Pos(const Q1_Qwen3* model) {
-    return model ? model->pos : 0u;
+static void soft_reset(Q1_LlmCtx m) {
+    if (m)
+        m->pos = 0u;
 }
 
-void Q1_Qwen3Reset(Q1_Qwen3* model) {
-    if (model)
-        model->pos = 0u;
-}
-
-Q1_Status Q1_Qwen3Truncate(Q1_Qwen3* model, uint32_t pos) {
-    g_qwen3_err[0] = '\0';
-    if (!model || pos > model->pos)
+static Q1_Status soft_truncate(Q1_LlmCtx m, uint32_t pos) {
+    g_soft_err[0] = '\0';
+    if (!m || pos > m->pos)
         return set_err(Q1_EINVAL, "invalid truncate position %u (current pos %u)",
-                       pos, model ? model->pos : 0u);
-    model->pos = pos;
+                       pos, m ? m->pos : 0u);
+    m->pos = pos;
     return Q1_OK;
 }
 
-/* ---------------- 核心前向推理（支持批量 GEMM Prefill 与预编译 Decode） ---------------- */
+/* ---------------- 前向推理 ---------------- */
 
-static Q1_Status forward_chunk(Q1_Qwen3* m,
+static Q1_Status forward_chunk(struct q1_llm_ctx* m,
                                const int32_t* tokens,
                                uint32_t rows,
                                uint32_t start_pos,
                                float* out_logits) {
     Q1_DType dt   = m->cfg.compute_dtype;
-    uint8_t* base = (uint8_t*)Q1_BufferPtr(m->ws);
+    uint8_t* base = m->ws;
     int st_en     = m->enable_stats;
     uint64_t t0   = 0;
+    Q1_Perf* perf = st_en ? &m->stats.perf : NULL;
 
-    Q1_View vx    = Q1_MakeView(m->ws, dt, m->off_x,    m->stride_c);
-    Q1_View vtmp  = Q1_MakeView(m->ws, dt, m->off_tmp,  m->stride_c);
-    Q1_View vnorm = Q1_MakeView(m->ws, dt, m->off_norm, m->stride_c);
-    Q1_View vq    = Q1_MakeView(m->ws, dt, m->off_q,    m->stride_c);
-    Q1_View vk    = Q1_MakeView(m->ws, dt, m->off_k,    m->stride_kv);
-    Q1_View vv    = Q1_MakeView(m->ws, dt, m->off_v,    m->stride_kv);
-    Q1_View vattn = Q1_MakeView(m->ws, dt, m->off_attn, m->stride_c);
-    Q1_View vgate = Q1_MakeView(m->ws, dt, m->off_gate, m->stride_ff);
-    Q1_View vup   = Q1_MakeView(m->ws, dt, m->off_up,   m->stride_ff);
+    uint8_t* px      = base + m->off_x;
+    uint8_t* ptmp    = base + m->off_tmp;
+    uint8_t* pnorm   = base + m->off_norm;
+    uint8_t* pq      = base + m->off_q;
+    uint8_t* pk      = base + m->off_k;
+    uint8_t* pv      = base + m->off_v;
+    uint8_t* pattn   = base + m->off_attn;
+    uint8_t* pgate   = base + m->off_gate;
+    uint8_t* pup     = base + m->off_up;
+    uint8_t* plogits = base + m->off_logits;
 
-    Q1_Epilogue ep_silu     = { .act  = Q1_ACT_SILU };
-    Q1_Epilogue ep_mul_gate = { .fuse = Q1_FUSE_MUL, .aux = vgate };
-    Q1_Epilogue ep_add_x    = { .fuse = Q1_FUSE_ADD, .aux = vx };
-    Q1_Epilogue ep_add_tmp  = { .fuse = Q1_FUSE_ADD, .aux = vtmp };
+    Q1_SoftPostOp post_silu     = { NULL, Q1_SOFT_ACT_SILU, Q1_SOFT_FUSE_NONE, NULL, 0u };
+    Q1_SoftPostOp post_mul_gate = { NULL, Q1_SOFT_ACT_NONE, Q1_SOFT_FUSE_MUL,  pgate, m->stride_ff };
+    Q1_SoftPostOp post_add_x    = { NULL, Q1_SOFT_ACT_NONE, Q1_SOFT_FUSE_ADD,  px,    m->stride_c };
+    Q1_SoftPostOp post_add_tmp  = { NULL, Q1_SOFT_ACT_NONE, Q1_SOFT_FUSE_ADD,  ptmp,  m->stride_c };
 
-    /* 1. Token Embedding 按行反量化直写工作区 */
+    /* 1. Token Embedding */
     if (st_en) t0 = now_ns();
-    embed_tokens(m, tokens, rows, base + m->off_x);
-    Q1_BufferSync(m->ws, m->off_x, (size_t)rows * m->stride_c, Q1_SYNC_TO_DEVICE);
-    if (st_en) m->stats.cpu_embed_ns += now_ns() - t0;
+    embed_tokens(m, tokens, rows, px);
+    if (st_en) m->stats.embed_ns += now_ns() - t0;
 
-    /* 2. 逐层推进 Transformer Block */
+    /* 2. Transformer Block 循环 */
     for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
-        Qwen3Layer* blk = &m->layers[l];
+        const Qwen3SoftLayer* blk = &m->layers[l];
 
-        /* 2.1 Attention Pre-RMSNorm */
         if (st_en) t0 = now_ns();
-        Q1_BufferSync(m->ws, m->off_x, (size_t)rows * m->stride_c, Q1_SYNC_FROM_DEVICE);
-        rmsnorm_rows(base + m->off_x, m->stride_c,
-                     base + m->off_norm, m->stride_c,
+        rmsnorm_rows(px, m->stride_c, pnorm, m->stride_c,
                      blk->attn_norm, rows, m->cfg.hidden_size, m->eps, dt);
-        Q1_BufferSync(m->ws, m->off_norm, (size_t)rows * m->stride_c, Q1_SYNC_TO_DEVICE);
-        if (st_en) m->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) m->stats.norm_rope_ns += now_ns() - t0;
 
-        /* 2.2 QKV 线性投影（M==1 重放合并命令流；M>1 走批量 GEMM） */
         if (st_en) t0 = now_ns();
-        Q1_Status st;
-        if (rows == 1u) {
-            st = Q1_CmdRun(blk->cmd_qkv);
-        } else {
-            st = Q1_MatMul(m->dev, blk->wq, &vnorm, &vq, rows, NULL);
-            if (st == Q1_OK) st = Q1_MatMul(m->dev, blk->wk, &vnorm, &vk, rows, NULL);
-            if (st == Q1_OK) st = Q1_MatMul(m->dev, blk->wv, &vnorm, &vv, rows, NULL);
-        }
-        if (st_en) m->stats.npu_matmul_ns += now_ns() - t0;
+        Q1_Status st = Q1_SoftLinear(&m->linear_scratch, &blk->wq, pnorm, dt, m->stride_c,
+                                     pq, dt, m->stride_c, rows, NULL, perf);
+        if (st == Q1_OK)
+            st = Q1_SoftLinear(&m->linear_scratch, &blk->wk, pnorm, dt, m->stride_c,
+                               pk, dt, m->stride_kv, rows, NULL, perf);
+        if (st == Q1_OK)
+            st = Q1_SoftLinear(&m->linear_scratch, &blk->wv, pnorm, dt, m->stride_c,
+                               pv, dt, m->stride_kv, rows, NULL, perf);
+        if (st_en) m->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
-            return set_err(st, "QKV MatMul failed at layer %u: %s", l, Q1_StatusString(st));
+            return set_err(st, "QKV linear failed at layer %u: %s", l, Q1_StatusString(st));
 
-        /* 2.3 QK-RMSNorm + RoPE */
         if (st_en) t0 = now_ns();
-        Q1_BufferSync(m->ws, m->off_q, (size_t)rows * m->stride_c,  Q1_SYNC_FROM_DEVICE);
-        Q1_BufferSync(m->ws, m->off_k, (size_t)rows * m->stride_kv, Q1_SYNC_FROM_DEVICE);
-        Q1_BufferSync(m->ws, m->off_v, (size_t)rows * m->stride_kv, Q1_SYNC_FROM_DEVICE);
-
-        qk_norm_and_rope(base + m->off_q, m->stride_c, rows,
+        qk_norm_and_rope(pq, m->stride_c, rows,
                          m->cfg.n_heads, m->cfg.head_dim, blk->q_norm, m->eps,
                          m->rope_cos, m->rope_sin, start_pos, dt);
-        qk_norm_and_rope(base + m->off_k, m->stride_kv, rows,
+        qk_norm_and_rope(pk, m->stride_kv, rows,
                          m->cfg.n_kv_heads, m->cfg.head_dim, blk->k_norm, m->eps,
                          m->rope_cos, m->rope_sin, start_pos, dt);
-        if (st_en) m->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) m->stats.norm_rope_ns += now_ns() - t0;
 
-        /* 2.4 KV Cache 写入与因果 GQA 注意力 */
         if (st_en) t0 = now_ns();
-        causal_gqa_attention(m, l, start_pos, rows,
-                             base + m->off_q, base + m->off_k, base + m->off_v,
-                             base + m->off_attn);
-        Q1_BufferSync(m->ws, m->off_attn, (size_t)rows * m->stride_c, Q1_SYNC_TO_DEVICE);
-        if (st_en) m->stats.cpu_attn_ns += now_ns() - t0;
+        causal_gqa_attention(m, l, start_pos, rows, pq, pk, pv, pattn);
+        if (st_en) m->stats.attn_ns += now_ns() - t0;
 
-        /* 2.5 输出投影 WO + 残差 vx -> 写入乒乓缓冲 vtmp */
         if (st_en) t0 = now_ns();
-        st = (rows == 1u)
-            ? Q1_CmdRun(blk->cmd_wo)
-            : Q1_MatMul(m->dev, blk->wo, &vattn, &vtmp, rows, &ep_add_x);
-        if (st_en) m->stats.npu_matmul_ns += now_ns() - t0;
+        st = Q1_SoftLinear(&m->linear_scratch, &blk->wo, pattn, dt, m->stride_c,
+                           ptmp, dt, m->stride_c, rows, &post_add_x, perf);
+        if (st_en) m->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
-            return set_err(st, "WO MatMul failed at layer %u: %s", l, Q1_StatusString(st));
+            return set_err(st, "WO linear failed at layer %u: %s", l, Q1_StatusString(st));
 
-        /* 2.6 FFN Pre-RMSNorm（从乒乓缓冲 vtmp 读取） */
         if (st_en) t0 = now_ns();
-        Q1_BufferSync(m->ws, m->off_tmp, (size_t)rows * m->stride_c, Q1_SYNC_FROM_DEVICE);
-        rmsnorm_rows(base + m->off_tmp, m->stride_c,
-                     base + m->off_norm, m->stride_c,
+        rmsnorm_rows(ptmp, m->stride_c, pnorm, m->stride_c,
                      blk->ffn_norm, rows, m->cfg.hidden_size, m->eps, dt);
-        Q1_BufferSync(m->ws, m->off_norm, (size_t)rows * m->stride_c, Q1_SYNC_TO_DEVICE);
-        if (st_en) m->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) m->stats.norm_rope_ns += now_ns() - t0;
 
-        /* 2.7 SwiGLU FFN（Gate[SiLU]->vgate，Up[MUL vgate]->vup，Down[ADD vtmp]->写回 vx） */
         if (st_en) t0 = now_ns();
-        if (rows == 1u) {
-            st = Q1_CmdRun(blk->cmd_ffn);
-        } else {
-            st = Q1_MatMul(m->dev, blk->w_gate, &vnorm, &vgate, rows, &ep_silu);
-            if (st == Q1_OK) st = Q1_MatMul(m->dev, blk->w_up,   &vnorm, &vup,   rows, &ep_mul_gate);
-            if (st == Q1_OK) st = Q1_MatMul(m->dev, blk->w_down, &vup,   &vx,    rows, &ep_add_tmp);
-        }
-        if (st_en) m->stats.npu_matmul_ns += now_ns() - t0;
+        st = Q1_SoftLinear(&m->linear_scratch, &blk->w_gate, pnorm, dt, m->stride_c,
+                           pgate, dt, m->stride_ff, rows, &post_silu, perf);
+        if (st == Q1_OK)
+            st = Q1_SoftLinear(&m->linear_scratch, &blk->w_up, pnorm, dt, m->stride_c,
+                               pup, dt, m->stride_ff, rows, &post_mul_gate, perf);
+        if (st == Q1_OK)
+            st = Q1_SoftLinear(&m->linear_scratch, &blk->w_down, pup, dt, m->stride_ff,
+                               px, dt, m->stride_c, rows, &post_add_tmp, perf);
+        if (st_en) m->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
-            return set_err(st, "FFN MatMul failed at layer %u: %s", l, Q1_StatusString(st));
+            return set_err(st, "FFN linear failed at layer %u: %s", l, Q1_StatusString(st));
     }
 
-    /* 3. 仅当需要输出 logits 时，对最后一行执行 Final RMSNorm 与预编译的 lm_head (1 x V) */
+    /* 3. Final RMSNorm + lm_head（仅末位 token） */
     if (out_logits) {
-        size_t last_off = m->off_x + (size_t)(rows - 1u) * m->stride_c;
+        const uint8_t* last_x = px + (size_t)(rows - 1u) * m->stride_c;
         if (st_en) t0 = now_ns();
-        Q1_BufferSync(m->ws, last_off, m->stride_c, Q1_SYNC_FROM_DEVICE);
-        rmsnorm_rows(base + last_off, m->stride_c,
-                     base + m->off_norm, m->stride_c,
+        rmsnorm_rows(last_x, m->stride_c, pnorm, m->stride_c,
                      m->final_norm, 1u, m->cfg.hidden_size, m->eps, dt);
-        Q1_BufferSync(m->ws, m->off_norm, m->stride_c, Q1_SYNC_TO_DEVICE);
-        if (st_en) m->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) m->stats.norm_rope_ns += now_ns() - t0;
 
         if (st_en) t0 = now_ns();
-        Q1_Status st = Q1_CmdRun(m->cmd_lm_head);
-        if (st_en) m->stats.npu_matmul_ns += now_ns() - t0;
+        Q1_Status st = Q1_SoftLinear(&m->linear_scratch, &m->lm_head, pnorm, dt, m->stride_c,
+                                     plogits, dt, m->stride_v, 1u, NULL, perf);
+        if (st_en) m->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
-            return set_err(st, "lm_head MatMul failed: %s", Q1_StatusString(st));
+            return set_err(st, "lm_head linear failed: %s", Q1_StatusString(st));
 
-        Q1_BufferSync(m->ws, m->off_logits, m->stride_v, Q1_SYNC_FROM_DEVICE);
-        const uint8_t* logits_ptr = base + m->off_logits;
         if (dt == Q1_DTYPE_F32) {
-            memcpy(out_logits, logits_ptr, (size_t)m->cfg.vocab_size * sizeof(float));
+            memcpy(out_logits, plogits, (size_t)m->cfg.vocab_size * sizeof(float));
         } else {
             for (uint32_t v = 0; v < m->cfg.vocab_size; v++)
-                out_logits[v] = elem_get(logits_ptr, v, dt);
+                out_logits[v] = elem_get(plogits, v, dt);
         }
     }
 
     return Q1_OK;
 }
 
-Q1_Status Q1_Qwen3Forward(Q1_Qwen3* m,
-                          const int32_t* tokens,
-                          uint32_t n_tokens,
-                          float* out_logits) {
-    g_qwen3_err[0] = '\0';
-    if (!m || !tokens || n_tokens == 0)
-        return set_err(Q1_EINVAL, "invalid Q1_Qwen3Forward arguments");
+static Q1_Status soft_forward(Q1_LlmCtx m, const int32_t* tokens,
+                              uint32_t n_tokens, float* out_logits) {
+    g_soft_err[0] = '\0';
+    if (!m || !tokens || n_tokens == 0u)
+        return set_err(Q1_EINVAL, "invalid forward arguments");
     if (m->pos > m->cfg.max_seq_len || n_tokens > m->cfg.max_seq_len - m->pos)
         return set_err(Q1_EINVAL, "context overflow: pos=%u + n_tokens=%u > max_seq_len=%u",
                        m->pos, n_tokens, m->cfg.max_seq_len);
@@ -988,7 +857,7 @@ Q1_Status Q1_Qwen3Forward(Q1_Qwen3* m,
     }
 
     uint64_t call_start = m->enable_stats ? now_ns() : 0;
-    uint32_t done = 0;
+    uint32_t done = 0u;
     while (done < n_tokens) {
         uint32_t rem   = n_tokens - done;
         uint32_t batch = rem < m->cfg.max_batch_len ? rem : m->cfg.max_batch_len;
@@ -1015,29 +884,29 @@ Q1_Status Q1_Qwen3Forward(Q1_Qwen3* m,
     return Q1_OK;
 }
 
-/* ---------------- 分词与高层一键流式生成 ---------------- */
+/* ---------------- 分词与采样生成 ---------------- */
 
-Q1_Status Q1_Qwen3Tokenize(const Q1_Qwen3* model, const char* text, int parse_special,
-                           int32_t* out_ids, uint32_t capacity, uint32_t* out_count) {
-    g_qwen3_err[0] = '\0';
-    if (!model)
+static Q1_Status soft_tokenize(const Q1_LlmCtx m, const char* text, int parse_special,
+                               int32_t* out_ids, uint32_t capacity, uint32_t* out_count) {
+    g_soft_err[0] = '\0';
+    if (!m)
         return set_err(Q1_EINVAL, "model is NULL");
-    Q1_Status st = Q1_BpeEncode(model->bpe, text, parse_special, out_ids, capacity, out_count);
+    Q1_Status st = Q1_BpeEncode(m->bpe, text, parse_special, out_ids, capacity, out_count);
     if (st != Q1_OK)
         return set_err(st, "tokenization failed or token buffer too small");
     return Q1_OK;
 }
 
-Q1_Status Q1_Qwen3TokenBytes(const Q1_Qwen3* model, int32_t token_id,
-                             const char** out_bytes, size_t* out_len) {
-    g_qwen3_err[0] = '\0';
-    if (!model)
+static Q1_Status soft_token_bytes(const Q1_LlmCtx m, int32_t token_id,
+                                  const char** out_bytes, size_t* out_len) {
+    g_soft_err[0] = '\0';
+    if (!m)
         return set_err(Q1_EINVAL, "model is NULL");
-    return Q1_BpeDecodeToken(model->bpe, token_id, out_bytes, out_len);
+    return Q1_BpeDecodeToken(m->bpe, token_id, out_bytes, out_len);
 }
 
-int Q1_Qwen3IsEog(const Q1_Qwen3* model, int32_t token_id) {
-    return model ? Q1_BpeIsEog(model->bpe, token_id) : 0;
+static int soft_is_eog(const Q1_LlmCtx m, int32_t token_id) {
+    return m ? Q1_BpeIsEog(m->bpe, token_id) : 0;
 }
 
 static uint64_t xorshift64(uint64_t* state) {
@@ -1057,10 +926,8 @@ typedef struct {
 static int cmp_cand_desc(const void* a, const void* b) {
     const SampleCand* ca = (const SampleCand*)a;
     const SampleCand* cb = (const SampleCand*)b;
-    if (ca->logit < cb->logit)
-        return 1;
-    if (ca->logit > cb->logit)
-        return -1;
+    if (ca->logit < cb->logit) return 1;
+    if (ca->logit > cb->logit) return -1;
     return (ca->id > cb->id) - (ca->id < cb->id);
 }
 
@@ -1105,7 +972,7 @@ static void apply_repeat_penalty(float* logits, uint32_t vocab_size,
     }
 }
 
-static int32_t sample_token(Q1_Qwen3* m, const float* logits,
+static int32_t sample_token(struct q1_llm_ctx* m, const float* logits,
                             float temperature, uint32_t top_k, float top_p,
                             uint64_t* rng) {
     uint32_t V = m->cfg.vocab_size;
@@ -1124,7 +991,6 @@ static int32_t sample_token(Q1_Qwen3* m, const float* logits,
     if (n_cand > 256u) {
         cands = malloc((size_t)n_cand * sizeof(SampleCand));
         if (!cands) {
-            /* OOM 回退到贪心 */
             uint32_t best = 0;
             for (uint32_t i = 1; i < V; i++) {
                 if (logits[i] > logits[best])
@@ -1197,20 +1063,17 @@ static int32_t sample_token(Q1_Qwen3* m, const float* logits,
     return picked;
 }
 
-Q1_Status Q1_Qwen3Generate(Q1_Qwen3* m,
-                           const char* prompt,
-                           const Q1_Qwen3GenParams* params,
-                           Q1_Qwen3TokenCallback on_token,
-                           void* user_data,
-                           uint32_t* out_generated) {
-    g_qwen3_err[0] = '\0';
+static Q1_Status soft_generate(Q1_LlmCtx m, const char* prompt, const Q1_LlmGenParams* params,
+                               Q1_LlmTokenCallback on_token, void* user_data,
+                               uint32_t* out_generated) {
+    g_soft_err[0] = '\0';
     if (out_generated)
         *out_generated = 0u;
     if (!m || !prompt)
-        return set_err(Q1_EINVAL, "invalid Q1_Qwen3Generate arguments");
+        return set_err(Q1_EINVAL, "invalid generate arguments");
 
-    Q1_Qwen3GenParams gp;
-    Q1_Qwen3GenParamsInit(&gp);
+    Q1_LlmGenParams gp;
+    Q1_LlmGenParamsInit(&gp);
     if (params)
         gp = *params;
 
@@ -1233,9 +1096,9 @@ Q1_Status Q1_Qwen3Generate(Q1_Qwen3* m,
         text = formatted;
     }
 
-    uint32_t prompt_len = 0;
+    uint32_t prompt_len = 0u;
     (void)Q1_BpeEncode(m->bpe, text, 1, NULL, 0, &prompt_len);
-    if (prompt_len == 0) {
+    if (prompt_len == 0u) {
         free(formatted);
         return set_err(Q1_EINVAL, "prompt encoded to zero tokens");
     }
@@ -1263,7 +1126,7 @@ Q1_Status Q1_Qwen3Generate(Q1_Qwen3* m,
         return set_err(Q1_ENOMEM, "out of memory for logits");
     }
 
-    st = Q1_Qwen3Forward(m, ids, prompt_len, gp.max_new_tokens > 0 ? logits : NULL);
+    st = soft_forward(m, ids, prompt_len, gp.max_new_tokens > 0u ? logits : NULL);
     if (st != Q1_OK) {
         free(ids);
         free(logits);
@@ -1289,7 +1152,7 @@ Q1_Status Q1_Qwen3Generate(Q1_Qwen3* m,
     free(ids);
 
     uint64_t rng = gp.seed;
-    uint32_t generated = 0;
+    uint32_t generated = 0u;
     for (uint32_t step = 0; step < gp.max_new_tokens; step++) {
         if (recent)
             apply_repeat_penalty(logits, m->cfg.vocab_size, recent, recent_len, gp.repeat_penalty);
@@ -1305,12 +1168,12 @@ Q1_Status Q1_Qwen3Generate(Q1_Qwen3* m,
         }
 
         const char* piece = NULL;
-        size_t piece_len  = 0;
+        size_t piece_len  = 0u;
         st = Q1_BpeDecodeToken(m->bpe, next, &piece, &piece_len);
         if (st != Q1_OK) {
             free(recent);
             free(logits);
-            return set_err(st, "failed to decode token %d", (int)next);
+            return set_err(st, "BPE decode failed");
         }
 
         generated++;
@@ -1320,7 +1183,7 @@ Q1_Status Q1_Qwen3Generate(Q1_Qwen3* m,
         if (step + 1u == gp.max_new_tokens || m->pos >= m->cfg.max_seq_len)
             break;
 
-        st = Q1_Qwen3Forward(m, &next, 1u, logits);
+        st = soft_forward(m, &next, 1u, logits);
         if (st != Q1_OK) {
             free(recent);
             free(logits);
@@ -1335,21 +1198,51 @@ Q1_Status Q1_Qwen3Generate(Q1_Qwen3* m,
     return Q1_OK;
 }
 
-/* ---------------- 统计查询 ---------------- */
-
-Q1_Status Q1_Qwen3GetStats(const Q1_Qwen3* model, Q1_Qwen3Stats* out_stats) {
-    if (!model || !out_stats)
+static Q1_Status soft_get_stats(const Q1_LlmCtx m, Q1_LlmStats* out_stats) {
+    if (!m || !out_stats)
         return Q1_EINVAL;
-    *out_stats = model->stats;
-    (void)Q1_DeviceGetPerf(model->dev, &out_stats->accel);
+    *out_stats = m->stats;
     return Q1_OK;
 }
 
-void Q1_Qwen3ResetStats(Q1_Qwen3* model) {
-    if (!model)
+static void soft_reset_stats(Q1_LlmCtx m) {
+    if (!m)
         return;
-    uint64_t saved_load = model->stats.load_ns;
-    memset(&model->stats, 0, sizeof model->stats);
-    model->stats.load_ns = saved_load;
-    (void)Q1_DeviceResetPerf(model->dev);
+    uint64_t saved_load = m->stats.load_ns;
+    memset(&m->stats, 0, sizeof m->stats);
+    m->stats.load_ns = saved_load;
+}
+
+static const char* soft_last_error(void) {
+    return g_soft_err;
+}
+
+static const Q1_LlmOps g_qwen3_soft_llm_ops = {
+    .open        = soft_open,
+    .close       = soft_close,
+    .get_config  = soft_get_config,
+    .pos         = soft_pos,
+    .reset       = soft_reset,
+    .truncate    = soft_truncate,
+    .forward     = soft_forward,
+    .tokenize    = soft_tokenize,
+    .token_bytes = soft_token_bytes,
+    .is_eog      = soft_is_eog,
+    .generate    = soft_generate,
+    .get_stats   = soft_get_stats,
+    .reset_stats = soft_reset_stats,
+    .last_error  = soft_last_error
+};
+
+static const Q1_ModelPkg g_qwen3_soft_pkg = {
+    .abi_version    = Q1_MODEL_ABI_VERSION,
+    .task_kind      = Q1_TASK_LLM,
+    .pkg_name       = "qwen3_soft",
+    .model_family   = "qwen3",
+    .required_hw_id = Q1_HW_ID_SOFT,
+    .ops            = &g_qwen3_soft_llm_ops
+};
+
+const Q1_ModelPkg* q1_model_pkg_get(void) {
+    return &g_qwen3_soft_pkg;
 }

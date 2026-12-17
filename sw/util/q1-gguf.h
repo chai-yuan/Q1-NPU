@@ -22,12 +22,17 @@ extern "C" {
 
 typedef struct q1_gguf Q1_Gguf;
 
-/* 常用 GGML 张量元素编码编号。 */
+/*
+ * GGUF 张量元素编码编号。
+ * - 与上游 GGML 布局完全一致的格式沿用标准编号（F32=0, F16=1, BF16=30, Q1_0=41 等）；
+ * - 后续 Q1-NPU 自定义非标准分组格式统一使用 >= 128 的私有号段，避免与上游 GGML 冲突。
+ */
 typedef enum {
-    Q1_GGUF_TYPE_F32  = 0,
-    Q1_GGUF_TYPE_F16  = 1,
-    Q1_GGUF_TYPE_BF16 = 30,
-    Q1_GGUF_TYPE_Q1_0 = 41
+    Q1_GGUF_TYPE_F32         = 0,
+    Q1_GGUF_TYPE_F16         = 1,
+    Q1_GGUF_TYPE_BF16        = 30,
+    Q1_GGUF_TYPE_Q1_0        = 41,
+    Q1_GGUF_TYPE_CUSTOM_BASE = 128
 } Q1_GgufType;
 
 /* 指向 Q1_Gguf 内部自持字符串池的原始字节串（不保证 NUL 结尾，生命周期与 Q1_Gguf 绑定）。 */

@@ -25,10 +25,10 @@ extern "C" {
 #define Q1_ALIGN_UP(x, a) (((size_t)(x) + ((size_t)(a) - 1u)) & ~((size_t)(a) - 1u))
 
 /* 已知硬件架构 CORE_ID 魔数。 */
-#define Q1_HW_ID_ANY 0x00000000u /* 任意硬件 / 纯软件兼容 */
-#define Q1_HW_ID_V2  0x424E4E32u /* "BNN2" —— hw/v2 64-bit 原子指令架构 */
-#define Q1_HW_ID_V3  0x51315633u /* "Q1V3" —— hw/v3 128-bit 解耦指令流架构 */
-#define Q1_HW_ID_V4  0x51315634u /* "Q1V4" —— hw/v4 128-bit 四队列 + VPU 架构 */
+#define Q1_HW_ID_SOFT 0x00000000u /* 纯 C 软件平台，不依赖硬件驱动 */
+#define Q1_HW_ID_V2   0x424E4E32u /* "BNN2" —— hw/v2 64-bit 原子指令架构 */
+#define Q1_HW_ID_V3   0x51315633u /* "Q1V3" —— hw/v3 128-bit 解耦指令流架构 */
+#define Q1_HW_ID_V4   0x51315634u /* "Q1V4" —— hw/v4 128-bit 四队列 + VPU 架构 */
 
 /* 设备物理/DMA 地址类型（兼容 32-bit Zynq SoC 与未来 64-bit 总线空间）。 */
 typedef uint64_t q1_phy_addr_t;
@@ -111,6 +111,7 @@ typedef struct {
                                size_t capacity,
                                size_t* out_count);
     Q1_Status     (*perf_reset)(Q1_Driver drv);
+    uint32_t      (*last_error)(Q1_Driver drv);
 } Q1_DrvOps;
 
 /* ---------------- 设备生命周期 ---------------- */

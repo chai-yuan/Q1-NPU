@@ -1,7 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "q1-gguf.h"
-#include "../accel/q1-accel-internal.h"
+#include "q1-fp.h"
+#include "q1-quant.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -467,39 +468,7 @@ static Q1_Status parse_kv_entry(StreamReader* sr, KvEntry* kv) {
 }
 
 static Q1_Status calc_tensor_bytes(const Q1_GgufTensor* t, size_t* out_bytes) {
-    uint64_t elems = 1;
-    for (uint32_t d = 0; d < t->rank; d++) {
-        if (t->dims[d] == 0 || elems > UINT64_MAX / t->dims[d])
-            return Q1_EINVAL;
-        elems *= t->dims[d];
-    }
-
-    uint64_t bytes = 0;
-    switch (t->type) {
-    case Q1_GGUF_TYPE_F32:
-        if (elems > UINT64_MAX / 4u) return Q1_EINVAL;
-        bytes = elems * 4u;
-        break;
-    case Q1_GGUF_TYPE_F16:
-    case Q1_GGUF_TYPE_BF16:
-        if (elems > UINT64_MAX / 2u) return Q1_EINVAL;
-        bytes = elems * 2u;
-        break;
-    case Q1_GGUF_TYPE_Q1_0:
-        if (t->dims[0] % 128u != 0 || elems % 128u != 0)
-            return Q1_EINVAL;
-        if ((elems / 128u) > UINT64_MAX / 18u)
-            return Q1_EINVAL;
-        bytes = (elems / 128u) * 18u;
-        break;
-    default:
-        return Q1_ENOTSUP;
-    }
-
-    if (bytes > SIZE_MAX)
-        return Q1_EINVAL;
-    *out_bytes = (size_t)bytes;
-    return Q1_OK;
+    return Q1_QuantTensorBytes(t->type, t->dims, t->rank, out_bytes);
 }
 
 static const KvEntry* find_kv(const Q1_Gguf* g, const char* key) {

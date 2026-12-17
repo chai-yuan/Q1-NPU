@@ -5,7 +5,8 @@
  * model.h —— Q1-NPU 通用推理包（.so 插件 / 静态链接包）统一入口契约。
  *
  * 设计原则：
- * 1. 保持极薄、与具体任务无关：仅承载 ABI 版本、任务类型、硬件版本要求与任务虚表指针；
+ * 1. 保持极薄、与具体任务无关：承载基础数值类型、统一性能统计、ABI 版本、
+ *    任务类型、目标平台标识（Q1_HW_ID_SOFT / Q1_HW_ID_V3 / Q1_HW_ID_V4）与任务虚表；
  * 2. 具体任务接口按领域拆分为独立头文件（如 model/llm.h、model/img2img.h 等）；
  * 3. 每个推理包导出唯一入口符号 q1_model_pkg_get()：
  *    - Linux/Host 上通过 dlopen + dlsym("q1_model_pkg_get") 动态加载；
@@ -18,8 +19,50 @@
 extern "C" {
 #endif
 
-#define Q1_MODEL_ABI_VERSION 1u
+#define Q1_MODEL_ABI_VERSION 2u
 #define Q1_MODEL_PKG_SYMBOL  "q1_model_pkg_get"
+
+/* 激活与输出张量的标量元素数据类型。 */
+typedef enum {
+    Q1_DTYPE_I8   = 0, /* 有符号 INT8，对称量化范围 [-127, 127] */
+    Q1_DTYPE_F16  = 1, /* IEEE-754 binary16 (uint16_t 位模式) */
+    Q1_DTYPE_BF16 = 2, /* bfloat16 (uint16_t 位模式) */
+    Q1_DTYPE_F32  = 3  /* IEEE-754 binary32 (float) */
+} Q1_DType;
+
+#define Q1_DTYPE_BIT(dt) (1u << (unsigned)(dt))
+
+static inline size_t Q1_DTypeSize(Q1_DType dt) {
+    switch (dt) {
+    case Q1_DTYPE_I8:   return 1u;
+    case Q1_DTYPE_F16:
+    case Q1_DTYPE_BF16: return 2u;
+    case Q1_DTYPE_F32:  return 4u;
+    default:            return 0u;
+    }
+}
+
+static inline size_t Q1_RowBytes(uint32_t cols, Q1_DType dt) {
+    return (size_t)cols * Q1_DTypeSize(dt);
+}
+
+static inline size_t Q1_DefaultStride(uint32_t cols, Q1_DType dt) {
+    return Q1_ALIGN_UP(Q1_RowBytes(cols, dt), Q1_ALIGN);
+}
+
+/* 平台无关的执行统计与底层硬件性能计数器快照（纯软件平台 hw_* 字段为 0）。 */
+#define Q1_MAX_HW_COUNTERS 16u
+
+typedef struct {
+    uint64_t submit_calls; /* 硬件指令流提交次数（纯软件平台为 0） */
+    uint64_t matmul_ops;   /* 累计执行的逻辑线性层/MatMul 算子个数 */
+    uint64_t logical_macs; /* 累计逻辑乘加数 sum(M * N * K) */
+    uint64_t hw_insns;     /* 累计提交给硬件执行的指令条数（纯软件平台为 0） */
+    uint64_t hw_cycles;    /* 硬件周期计数器累计值（纯软件平台为 0） */
+
+    uint32_t       hw_counter_count;                /* 硬件自描述计数器有效条数（纯软件平台为 0） */
+    Q1_PerfCounter hw_counters[Q1_MAX_HW_COUNTERS]; /* 底层硬件性能计数器快照（版本无关） */
+} Q1_Perf;
 
 typedef enum {
     Q1_TASK_UNKNOWN = 0,
@@ -30,9 +73,9 @@ typedef enum {
 typedef struct {
     uint32_t    abi_version;    /* 须等于 Q1_MODEL_ABI_VERSION */
     Q1_TaskKind task_kind;      /* 决定 ops 指向的任务虚表类型 */
-    const char* pkg_name;       /* 推理包名称，如 "qwen3_generic" / "qwen3_q1v3" */
-    const char* model_family;   /* 适用模型家族，如 "qwen3" */
-    uint32_t    required_hw_id; /* Q1_HW_ID_ANY(0) 表示任意硬件/软件，否则须匹配 driver.hw_id */
+    const char* pkg_name;       /* 推理包名称，如 "qwen3_soft" / "qwen3_q1v3" / "qwen3_q1v4" */
+    const char* model_family;   /* 适用模型家族，如 "qwen3" / "mae" */
+    uint32_t    required_hw_id; /* Q1_HW_ID_SOFT(0) 表示纯软件平台；否则须匹配 driver.hw_id */
     const void* ops;            /* 对应 task_kind 的只读操作虚表 */
 } Q1_ModelPkg;
 

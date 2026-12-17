@@ -37,7 +37,14 @@
 #define QWEN3_MAX_VOCAB   (1u << 20)
 #define QWEN3_PI          3.14159265358979323846
 #define V3_MAX_STORES_PER_SEG (Q1_V3_FIFO_DEPTH - 1u) /* Store 还要容纳 OP_FINISH */
-#define V3_PWL_SLOT_BYTES 272u /* Q1_ALIGN_UP(264, 16) */
+#define V3_PWL_SLOT_BYTES     272u /* Q1_ALIGN_UP(264, 16) */
+#define V3_Q8_G128_BYTES      136u
+
+typedef struct {
+    uint16_t scale_bf16;
+    uint16_t reserved[3];
+    int8_t   qs[128];
+} V3BlockQ8G128;
 
 static _Thread_local char g_v3_err[256];
 
@@ -295,10 +302,10 @@ static Q1_Status emit_single_matmul(const struct q1_llm_ctx* ctx,
                                     V3EmitBuf* eb) {
     const V3Weight* w = sp->weight;
     size_t tile_in_bytes = (sp->act_fmt == Q1_V3_ACT_FMT_Q8_G128)
-                         ? Q1_Q8_G128_BLOCK_BYTES
+                         ? V3_Q8_G128_BYTES
                          : ((size_t)Q1_V3_TILE_K * 2u);
     size_t tile_out_bytes = (sp->out_fmt == Q1_V3_OUT_FMT_Q8_G128)
-                          ? Q1_Q8_G128_BLOCK_BYTES
+                          ? V3_Q8_G128_BYTES
                           : ((size_t)Q1_V3_MAX_COLS * 2u);
     int need_pwl = (sp->act_mode == Q1_V3_ACT_MODE_PWL_LUT);
     int need_aux = (sp->fuse_mode != Q1_V3_FUSE_NONE);
@@ -600,10 +607,10 @@ static Q1_Status run_compiled_cmd(struct q1_llm_ctx* ctx, const V3CompiledCmd* c
                                          seg->insn_offset, seg->insn_count, NULL);
         if (st != Q1_OK)
             return st;
-        ctx->stats.accel.submit_calls++;
-        ctx->stats.accel.matmul_ops   += seg->op_count;
-        ctx->stats.accel.logical_macs += seg->logical_macs;
-        ctx->stats.accel.hw_insns     += seg->insn_count;
+        ctx->stats.perf.submit_calls++;
+        ctx->stats.perf.matmul_ops   += seg->op_count;
+        ctx->stats.perf.logical_macs += seg->logical_macs;
+        ctx->stats.perf.hw_insns     += seg->insn_count;
     }
     return Q1_OK;
 }
@@ -630,10 +637,10 @@ static Q1_Status run_eager_buf(struct q1_llm_ctx* ctx, V3EmitBuf* eb) {
                                          seg->insn_offset, seg->insn_count, NULL);
         if (st != Q1_OK)
             return st;
-        ctx->stats.accel.submit_calls++;
-        ctx->stats.accel.matmul_ops   += seg->op_count;
-        ctx->stats.accel.logical_macs += seg->logical_macs;
-        ctx->stats.accel.hw_insns     += seg->insn_count;
+        ctx->stats.perf.submit_calls++;
+        ctx->stats.perf.matmul_ops   += seg->op_count;
+        ctx->stats.perf.logical_macs += seg->logical_macs;
+        ctx->stats.perf.hw_insns     += seg->insn_count;
     }
     return Q1_OK;
 }
@@ -644,7 +651,7 @@ static void quantize_f32_row_to_q8_g128(const float* src, uint32_t cols, uint8_t
     uint32_t groups = cols / QWEN3_GROUP;
     for (uint32_t g = 0; g < groups; g++) {
         const float* x = src + (size_t)g * QWEN3_GROUP;
-        Q1_BlockQ8G128* blk = (Q1_BlockQ8G128*)(dst + (size_t)g * Q1_Q8_G128_BLOCK_BYTES);
+        V3BlockQ8G128* blk = (V3BlockQ8G128*)(dst + (size_t)g * V3_Q8_G128_BYTES);
         float max_abs = 0.0f;
         for (uint32_t i = 0; i < QWEN3_GROUP; i++) {
             float a = fabsf(x[i]);
@@ -1356,8 +1363,8 @@ static Q1_Status q1v3_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     ctx->stride_kv_bf16 = Q1_ALIGN_UP((size_t)ctx->kv_dim          * 2u, align);
     ctx->stride_ff_bf16 = Q1_ALIGN_UP((size_t)ctx->cfg.ffn_size    * 2u, align);
     ctx->stride_v_bf16  = Q1_ALIGN_UP((size_t)ctx->cfg.vocab_size  * 2u, align);
-    ctx->stride_c_q8    = Q1_ALIGN_UP((size_t)(ctx->cfg.hidden_size / QWEN3_GROUP) * Q1_Q8_G128_BLOCK_BYTES, align);
-    ctx->stride_ff_q8   = Q1_ALIGN_UP((size_t)(ctx->cfg.ffn_size    / QWEN3_GROUP) * Q1_Q8_G128_BLOCK_BYTES, align);
+    ctx->stride_c_q8    = Q1_ALIGN_UP((size_t)(ctx->cfg.hidden_size / QWEN3_GROUP) * V3_Q8_G128_BYTES, align);
+    ctx->stride_ff_q8   = Q1_ALIGN_UP((size_t)(ctx->cfg.ffn_size    / QWEN3_GROUP) * V3_Q8_G128_BYTES, align);
 
     size_t ws_bytes = 0;
     ctx->off_x       = ws_bytes; ws_bytes += Q1_ALIGN_UP((size_t)batch_len * ctx->stride_c_bf16,  sub_align);
@@ -1419,7 +1426,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
     if (st_en) t0 = now_ns();
     embed_tokens_bf16(ctx, tokens, rows, base + ctx->off_x);
     ctx->dops->mem_sync(ctx->ws, ctx->off_x, (size_t)rows * ctx->stride_c_bf16, Q1_SYNC_TO_DEVICE);
-    if (st_en) ctx->stats.cpu_embed_ns += now_ns() - t0;
+    if (st_en) ctx->stats.embed_ns += now_ns() - t0;
 
     for (uint32_t l = 0; l < ctx->cfg.n_layers; l++) {
         V3Layer* blk = &ctx->layers[l];
@@ -1432,7 +1439,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                            ctx->row_f32_scratch,
                            blk->attn_norm, rows, ctx->cfg.hidden_size, ctx->eps);
         ctx->dops->mem_sync(ctx->ws, ctx->off_norm_q8, (size_t)rows * ctx->stride_c_q8, Q1_SYNC_TO_DEVICE);
-        if (st_en) ctx->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) ctx->stats.norm_rope_ns += now_ns() - t0;
 
         /* 2. 融合 QKV 投影（共享常驻 Act Bank 0） */
         if (st_en) t0 = now_ns();
@@ -1448,7 +1455,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
             if (st == Q1_OK) st = run_eager_buf(ctx, &eb);
             emit_buf_free(&eb);
         }
-        if (st_en) ctx->stats.npu_matmul_ns += now_ns() - t0;
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
             return set_err(st, "QKV failed at layer %u: %s", l, Q1_StatusString(st));
 
@@ -1464,7 +1471,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
         qk_norm_and_rope_bf16(base + ctx->off_k, ctx->stride_kv_bf16, rows,
                               ctx->cfg.n_kv_heads, ctx->cfg.head_dim, blk->k_norm, ctx->eps,
                               ctx->rope_cos, ctx->rope_sin, start_pos);
-        if (st_en) ctx->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) ctx->stats.norm_rope_ns += now_ns() - t0;
 
         /* 4. 因果 GQA Attention -> 直接输出 Q8_G128 */
         if (st_en) t0 = now_ns();
@@ -1472,7 +1479,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                          base + ctx->off_q, base + ctx->off_k, base + ctx->off_v,
                          base + ctx->off_attn_q8);
         ctx->dops->mem_sync(ctx->ws, ctx->off_attn_q8, (size_t)rows * ctx->stride_c_q8, Q1_SYNC_TO_DEVICE);
-        if (st_en) ctx->stats.cpu_attn_ns += now_ns() - t0;
+        if (st_en) ctx->stats.attn_ns += now_ns() - t0;
 
         /* 5. WO + 残差 vx -> vtmp */
         if (st_en) t0 = now_ns();
@@ -1487,7 +1494,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
             if (st == Q1_OK) st = run_eager_buf(ctx, &eb);
             emit_buf_free(&eb);
         }
-        if (st_en) ctx->stats.npu_matmul_ns += now_ns() - t0;
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
             return set_err(st, "WO failed at layer %u: %s", l, Q1_StatusString(st));
 
@@ -1499,7 +1506,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                            ctx->row_f32_scratch,
                            blk->ffn_norm, rows, ctx->cfg.hidden_size, ctx->eps);
         ctx->dops->mem_sync(ctx->ws, ctx->off_norm_q8, (size_t)rows * ctx->stride_c_q8, Q1_SYNC_TO_DEVICE);
-        if (st_en) ctx->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) ctx->stats.norm_rope_ns += now_ns() - t0;
 
         /* 7. SwiGLU FFN（gate[SiLU] -> up[MUL, 硬件直出 Q8_G128] -> down[ADD vtmp]） */
         if (st_en) t0 = now_ns();
@@ -1516,7 +1523,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
             if (st == Q1_OK) st = run_eager_buf(ctx, &eb);
             emit_buf_free(&eb);
         }
-        if (st_en) ctx->stats.npu_matmul_ns += now_ns() - t0;
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
             return set_err(st, "FFN failed at layer %u: %s", l, Q1_StatusString(st));
     }
@@ -1530,11 +1537,11 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                            ctx->row_f32_scratch,
                            ctx->final_norm, 1u, ctx->cfg.hidden_size, ctx->eps);
         ctx->dops->mem_sync(ctx->ws, ctx->off_norm_q8, ctx->stride_c_q8, Q1_SYNC_TO_DEVICE);
-        if (st_en) ctx->stats.cpu_norm_rope_ns += now_ns() - t0;
+        if (st_en) ctx->stats.norm_rope_ns += now_ns() - t0;
 
         if (st_en) t0 = now_ns();
         Q1_Status st = run_compiled_cmd(ctx, &ctx->cmd_lm_head);
-        if (st_en) ctx->stats.npu_matmul_ns += now_ns() - t0;
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
         if (st != Q1_OK)
             return set_err(st, "lm_head failed: %s", Q1_StatusString(st));
 
@@ -1911,21 +1918,21 @@ static Q1_Status q1v3_get_stats(const Q1_LlmCtx ctx, Q1_LlmStats* out_stats) {
     if (!ctx || !out_stats)
         return Q1_EINVAL;
     *out_stats = ctx->stats;
-    out_stats->accel.hw_counter_count = 0u;
+    out_stats->perf.hw_counter_count = 0u;
     if (ctx->dops->perf_read) {
         size_t total = 0u;
         Q1_Status st = ctx->dops->perf_read(ctx->drv,
-                                            out_stats->accel.hw_counters,
+                                            out_stats->perf.hw_counters,
                                             Q1_MAX_HW_COUNTERS,
                                             &total);
         if (st != Q1_OK)
             return st;
-        out_stats->accel.hw_counter_count = (uint32_t)(total < Q1_MAX_HW_COUNTERS ? total : Q1_MAX_HW_COUNTERS);
-        const Q1_PerfCounter* cyc = Q1_PerfFindCounter(out_stats->accel.hw_counters,
-                                                       out_stats->accel.hw_counter_count,
+        out_stats->perf.hw_counter_count = (uint32_t)(total < Q1_MAX_HW_COUNTERS ? total : Q1_MAX_HW_COUNTERS);
+        const Q1_PerfCounter* cyc = Q1_PerfFindCounter(out_stats->perf.hw_counters,
+                                                       out_stats->perf.hw_counter_count,
                                                        "cycles");
         if (cyc)
-            out_stats->accel.hw_cycles = cyc->value;
+            out_stats->perf.hw_cycles = cyc->value;
     }
     return Q1_OK;
 }

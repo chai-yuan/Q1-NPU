@@ -5,13 +5,13 @@
  * llm.h —— 面向自回归大语言模型推理包的统一任务接口（对应 Q1_TASK_LLM）。
  *
  * 适用于 Qwen3 / Llama / Gemma 等所有自回归 LLM 推理包：
- * - 宿主将打开后的 (Q1_Driver, const Q1_DrvOps*) 注入 open()，推理包不绑定具体传输层；
+ * - 纯软件平台包（required_hw_id == Q1_HW_ID_SOFT）允许 drv == NULL；
+ *   硬件平台包由宿主注入打开后的 (Q1_Driver, const Q1_DrvOps*)，推理包不绑定具体传输层；
  * - 同时提供高层流式生成 generate() 与底层步进 forward(tokens -> logits)，
- *   既方便 CLI 一键运行，也方便对拍不同推理包（如 generic vs q1v3）的原始 logits 精度。
+ *   既方便 CLI 一键运行，也方便对拍不同平台推理包（如 soft vs q1v3 / q1v4）的原始 logits 精度。
  */
 
 #include "model.h"
-#include "../accel/q1-accel.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -73,6 +73,7 @@ static inline void Q1_LlmGenParamsInit(Q1_LlmGenParams* params) {
     params->seed              = 42ull;
 }
 
+/* 平台中性的 LLM 阶段耗时与执行统计。 */
 typedef struct {
     uint64_t load_ns;
     uint64_t prefill_tokens;
@@ -80,12 +81,12 @@ typedef struct {
     uint64_t prefill_ns;
     uint64_t decode_ns;
 
-    uint64_t npu_matmul_ns;
-    uint64_t cpu_norm_rope_ns;
-    uint64_t cpu_attn_ns;
-    uint64_t cpu_embed_ns;
+    uint64_t linear_ns;    /* 线性投影 / MatMul（含融合后处理）耗时 */
+    uint64_t norm_rope_ns; /* RMSNorm + QK-Norm + RoPE 耗时 */
+    uint64_t attn_ns;      /* KV-Cache 与 GQA Attention 耗时 */
+    uint64_t embed_ns;     /* Token Embedding 查表耗时 */
 
-    Q1_Perf  accel;
+    Q1_Perf  perf;
 } Q1_LlmStats;
 
 typedef int (*Q1_LlmTokenCallback)(int32_t token_id,
@@ -94,7 +95,7 @@ typedef int (*Q1_LlmTokenCallback)(int32_t token_id,
                                    void* user_data);
 
 typedef struct {
-    /* 打开模型；drv == NULL 表示纯软件执行，非 NULL 时须提供有效 drv_ops。 */
+    /* 打开模型；纯软件平台包忽略 drv/drv_ops，硬件平台包须传入有效句柄与虚表。 */
     Q1_Status   (*open)(Q1_Driver drv, const Q1_DrvOps* drv_ops,
                         const char* model_path, const Q1_LlmOptions* opts,
                         Q1_LlmCtx* out_ctx);

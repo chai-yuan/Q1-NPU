@@ -474,7 +474,8 @@ static const Q1_DrvOps g_drv_ops = {
     .mem_sync     = Q1_DrvMemSync,
     .submit       = Q1_DrvSubmit,
     .perf_read    = Q1_DrvPerfRead,
-    .perf_reset   = Q1_DrvPerfReset
+    .perf_reset   = Q1_DrvPerfReset,
+    .last_error   = Q1_DrvLastError
 };
 
 const Q1_DrvOps* Q1_DrvGetOps(void) {

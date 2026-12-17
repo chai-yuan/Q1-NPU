@@ -1,16 +1,18 @@
 /*
- * q1-infer.c —— Q1-NPU 插件化推理与软硬件剖析宿主工具。
+ * q1-infer.c —— Q1-NPU 插件化推理与性能剖析宿主工具。
  *
  * 用法：
  *   ./q1-infer PKG.so MODEL.gguf [options]
- *   ./q1-infer --backend remote build/models/q1_qwen3_generic.so qwen3-zh-nano-sft.gguf --stats
- *   ./q1-infer build/models/q1_mae_generic.so mae.gguf --input in.jpg --output out.png --grid cmp.png --stats
+ *   ./q1-infer build/models/q1_qwen3_soft.so qwen3-zh-nano-sft.gguf --stats
+ *   ./q1-infer build/models/q1_qwen3_q1v3.so qwen3-zh-nano-sft.gguf --stats
+ *   ./q1-infer build/models/q1_mae_soft.so mae.gguf --input in.jpg --output out.png --grid cmp.png --stats
  *
  * 设计特点：
- * 1. 宿主负责打开底层 driver（--backend soft|remote，默认 soft），
- *    并将 (Q1_Driver, const Q1_DrvOps*) 注入 .so 推理包，推理包不绑死传输层；
- * 2. 通过 model/model.h 校验 ABI 版本、任务类型与硬件 CORE_ID 匹配，防止错配跑飞；
- * 3. 按 task_kind 自动路由至 model/llm.h (Q1_TASK_LLM) 或 model/img2img.h (Q1_TASK_IMG2IMG)。
+ * 1. 推理包 (.so) 通过 model/model.h 声明目标平台 required_hw_id：
+ *    - Q1_HW_ID_SOFT(0)：纯 C 软件平台，宿主不打开硬件驱动；
+ *    - 非 0（如 Q1_HW_ID_V3 / Q1_HW_ID_V4）：宿主自动打开底层驱动、校验 CORE_ID 匹配，
+ *      并将 (Q1_Driver, const Q1_DrvOps*) 注入推理包；
+ * 2. 按 task_kind 自动路由至 model/llm.h (Q1_TASK_LLM) 或 model/img2img.h (Q1_TASK_IMG2IMG)。
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -58,11 +60,11 @@ static void print_usage(const char* prog) {
     fprintf(stderr,
             "Usage: %s PKG.so MODEL.gguf [options]\n"
             "Common options:\n"
-            "  --backend soft|remote Device backend (default: $Q1_BACKEND or soft)\n"
-            "  --batch N             Max GEMM batch size (default: auto tile_m)\n"
+            "  --backend auto|remote Hardware transport (default: auto by package required_hw_id)\n"
+            "  --batch N             Max GEMM batch size (default: auto)\n"
             "  --dtype f32|bf16|f16  Activation/output dtype (default: bf16)\n"
             "  --seed N              RNG seed (default: 42)\n"
-            "  --stats               Print NPU/CPU breakdown & hardware cycle stats\n"
+            "  --stats               Print stage breakdown & hardware cycle stats\n"
             "LLM options (Q1_TASK_LLM):\n"
             "  --prompt TEXT         Input prompt text (default: \"春天\")\n"
             "  --ids FILE            Read whitespace-separated token IDs from file\n"
@@ -108,7 +110,7 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
     a->composite_visible = 1;
 
     const char* env_be = getenv("Q1_BACKEND");
-    a->backend = (env_be && *env_be) ? env_be : "soft";
+    a->backend = (env_be && *env_be) ? env_be : "auto";
 
     for (int i = 1; i < argc; i++) {
         const char* arg = argv[i];
@@ -265,17 +267,17 @@ static int run_from_ids_file(const Q1_LlmOps* ops, Q1_LlmCtx model, const CliArg
     return 0;
 }
 
-static void print_hw_counters(const Q1_Perf* accel) {
-    if (accel->hw_counter_count == 0u)
+static void print_hw_counters(const Q1_Perf* perf) {
+    if (perf->hw_counter_count == 0u)
         return;
     fprintf(stderr, "HW Perf Counters:\n");
-    for (uint32_t i = 0; i < accel->hw_counter_count; i++) {
-        const Q1_PerfCounter* c = &accel->hw_counters[i];
+    for (uint32_t i = 0; i < perf->hw_counter_count; i++) {
+        const Q1_PerfCounter* c = &perf->hw_counters[i];
         const char* name = c->name ? c->name : "unknown";
         if (c->unit == Q1_COUNTER_CYCLES &&
             strcmp(name, "cycles") != 0 &&
-            accel->hw_cycles > 0u) {
-            double pct = 100.0 * (double)c->value / (double)accel->hw_cycles;
+            perf->hw_cycles > 0u) {
+            double pct = 100.0 * (double)c->value / (double)perf->hw_cycles;
             fprintf(stderr, "  %-17s : %12" PRIu64 " (%5.1f%% of cycles)\n",
                     name, c->value, pct);
         } else if (c->unit == Q1_COUNTER_BYTES) {
@@ -296,8 +298,7 @@ static void print_llm_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const 
     double load_ms    = (double)st.load_ns / 1e6;
     double prefill_ms = (double)st.prefill_ns / 1e6;
     double decode_ms  = (double)st.decode_ns / 1e6;
-    double compute_ns = (double)(st.npu_matmul_ns + st.cpu_norm_rope_ns +
-                                 st.cpu_attn_ns + st.cpu_embed_ns);
+    double compute_ns = (double)(st.linear_ns + st.norm_rope_ns + st.attn_ns + st.embed_ns);
     if (compute_ns <= 0.0)
         compute_ns = 1.0;
 
@@ -308,14 +309,13 @@ static void print_llm_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const 
             "Prefill     : %" PRIu64 " tokens in %.2f ms (%.2f tok/s)\n"
             "Decode      : %" PRIu64 " tokens in %.2f ms (%.2f tok/s)\n"
             "Stage Breakdown:\n"
-            "  NPU MatMul (+Epi) : %8.2f ms (%5.1f%%)\n"
-            "  CPU Norm + RoPE   : %8.2f ms (%5.1f%%)\n"
-            "  CPU GQA Attention : %8.2f ms (%5.1f%%)\n"
-            "  CPU Embedding     : %8.2f ms (%5.1f%%)\n"
-            "Accelerator Counters:\n"
-            "  Submits / Ops     : %" PRIu64 " / %" PRIu64 " (SW Epilogues: %" PRIu64 ")\n"
-            "  Logical MACs      : %" PRIu64 "\n"
-            "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
+            "  Linear (+PostOp)  : %8.2f ms (%5.1f%%)\n"
+            "  Norm + RoPE       : %8.2f ms (%5.1f%%)\n"
+            "  GQA Attention     : %8.2f ms (%5.1f%%)\n"
+            "  Embedding         : %8.2f ms (%5.1f%%)\n"
+            "Execution Counters:\n"
+            "  Submits / Ops     : %" PRIu64 " / %" PRIu64 "\n"
+            "  Logical MACs      : %" PRIu64 "\n",
             pkg->pkg_name ? pkg->pkg_name : "unknown",
             cfg.n_layers, cfg.hidden_size, cfg.ffn_size,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
@@ -324,14 +324,17 @@ static void print_llm_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const 
             st.prefill_ns ? ((double)st.prefill_tokens * 1e9 / (double)st.prefill_ns) : 0.0,
             st.decode_tokens, decode_ms,
             st.decode_ns ? ((double)st.decode_tokens * 1e9 / (double)st.decode_ns) : 0.0,
-            (double)st.npu_matmul_ns / 1e6,    100.0 * (double)st.npu_matmul_ns / compute_ns,
-            (double)st.cpu_norm_rope_ns / 1e6, 100.0 * (double)st.cpu_norm_rope_ns / compute_ns,
-            (double)st.cpu_attn_ns / 1e6,      100.0 * (double)st.cpu_attn_ns / compute_ns,
-            (double)st.cpu_embed_ns / 1e6,     100.0 * (double)st.cpu_embed_ns / compute_ns,
-            st.accel.submit_calls, st.accel.matmul_ops, st.accel.epilogue_sw_ops,
-            st.accel.logical_macs,
-            st.accel.hw_insns, st.accel.hw_cycles);
-    print_hw_counters(&st.accel);
+            (double)st.linear_ns / 1e6,    100.0 * (double)st.linear_ns / compute_ns,
+            (double)st.norm_rope_ns / 1e6, 100.0 * (double)st.norm_rope_ns / compute_ns,
+            (double)st.attn_ns / 1e6,      100.0 * (double)st.attn_ns / compute_ns,
+            (double)st.embed_ns / 1e6,     100.0 * (double)st.embed_ns / compute_ns,
+            st.perf.submit_calls, st.perf.matmul_ops,
+            st.perf.logical_macs);
+    if (st.perf.hw_insns > 0u || st.perf.hw_cycles > 0u) {
+        fprintf(stderr, "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
+                st.perf.hw_insns, st.perf.hw_cycles);
+    }
+    print_hw_counters(&st.perf);
 }
 
 static void print_img2img_stats(const Q1_ModelPkg* pkg, const Q1_Img2ImgOps* ops, const Q1_Img2ImgCtx model) {
@@ -342,8 +345,7 @@ static void print_img2img_stats(const Q1_ModelPkg* pkg, const Q1_Img2ImgOps* ops
 
     double load_ms  = (double)st.load_ns / 1e6;
     double infer_ms = (double)st.infer_ns / 1e6;
-    double compute_ns = (double)(st.npu_matmul_ns + st.cpu_norm_act_ns +
-                                 st.cpu_attn_ns + st.cpu_io_ns);
+    double compute_ns = (double)(st.linear_ns + st.norm_act_ns + st.attn_ns + st.io_ns);
     if (compute_ns <= 0.0)
         compute_ns = 1.0;
 
@@ -353,14 +355,13 @@ static void print_img2img_stats(const Q1_ModelPkg* pkg, const Q1_Img2ImgOps* ops
             "Load        : %.2f ms\n"
             "Infer       : %" PRIu64 " images in %.2f ms (%.2f img/s)\n"
             "Stage Breakdown:\n"
-            "  NPU MatMul (+Epi) : %8.2f ms (%5.1f%%)\n"
-            "  CPU Norm + Act    : %8.2f ms (%5.1f%%)\n"
-            "  CPU Attention     : %8.2f ms (%5.1f%%)\n"
-            "  CPU Patch / IO    : %8.2f ms (%5.1f%%)\n"
-            "Accelerator Counters:\n"
-            "  Submits / Ops     : %" PRIu64 " / %" PRIu64 " (SW Epilogues: %" PRIu64 ")\n"
-            "  Logical MACs      : %" PRIu64 "\n"
-            "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
+            "  Linear (+PostOp)  : %8.2f ms (%5.1f%%)\n"
+            "  Norm + Act        : %8.2f ms (%5.1f%%)\n"
+            "  Attention         : %8.2f ms (%5.1f%%)\n"
+            "  Patch / IO        : %8.2f ms (%5.1f%%)\n"
+            "Execution Counters:\n"
+            "  Submits / Ops     : %" PRIu64 " / %" PRIu64 "\n"
+            "  Logical MACs      : %" PRIu64 "\n",
             pkg->pkg_name ? pkg->pkg_name : "unknown",
             cfg.in_width, cfg.in_height, cfg.in_channels,
             cfg.out_width, cfg.out_height, cfg.out_channels,
@@ -368,14 +369,17 @@ static void print_img2img_stats(const Q1_ModelPkg* pkg, const Q1_Img2ImgOps* ops
             load_ms,
             st.infer_count, infer_ms,
             st.infer_ns ? ((double)st.infer_count * 1e9 / (double)st.infer_ns) : 0.0,
-            (double)st.npu_matmul_ns / 1e6,   100.0 * (double)st.npu_matmul_ns / compute_ns,
-            (double)st.cpu_norm_act_ns / 1e6, 100.0 * (double)st.cpu_norm_act_ns / compute_ns,
-            (double)st.cpu_attn_ns / 1e6,     100.0 * (double)st.cpu_attn_ns / compute_ns,
-            (double)st.cpu_io_ns / 1e6,       100.0 * (double)st.cpu_io_ns / compute_ns,
-            st.accel.submit_calls, st.accel.matmul_ops, st.accel.epilogue_sw_ops,
-            st.accel.logical_macs,
-            st.accel.hw_insns, st.accel.hw_cycles);
-    print_hw_counters(&st.accel);
+            (double)st.linear_ns / 1e6,   100.0 * (double)st.linear_ns / compute_ns,
+            (double)st.norm_act_ns / 1e6, 100.0 * (double)st.norm_act_ns / compute_ns,
+            (double)st.attn_ns / 1e6,     100.0 * (double)st.attn_ns / compute_ns,
+            (double)st.io_ns / 1e6,       100.0 * (double)st.io_ns / compute_ns,
+            st.perf.submit_calls, st.perf.matmul_ops,
+            st.perf.logical_macs);
+    if (st.perf.hw_insns > 0u || st.perf.hw_cycles > 0u) {
+        fprintf(stderr, "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
+                st.perf.hw_insns, st.perf.hw_cycles);
+    }
+    print_hw_counters(&st.perf);
 }
 
 static int run_llm_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* drv_ops, const CliArgs* args) {
@@ -609,12 +613,27 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    /* 2. 根据 --backend 打开底层驱动（soft 时 drv == NULL），校验硬件版本匹配 */
+    /* 2. 依据推理包 required_hw_id 决定是否打开底层硬件驱动，并校验硬件版本匹配 */
     Q1_Driver drv = NULL;
     const Q1_DrvOps* drv_ops = NULL;
-    uint32_t hw_id = Q1_HW_ID_ANY;
+    uint32_t hw_id = Q1_HW_ID_SOFT;
 
-    if (strcmp(args.backend, "remote") == 0 || strcmp(args.backend, "hw") == 0) {
+    if (strcmp(args.backend, "auto") != 0 &&
+        strcmp(args.backend, "soft") != 0 &&
+        strcmp(args.backend, "remote") != 0 &&
+        strcmp(args.backend, "hw") != 0) {
+        fprintf(stderr, "error: unsupported backend '%s' (use auto or remote)\n", args.backend);
+        dlclose(dl);
+        return 1;
+    }
+
+    if (pkg->required_hw_id != Q1_HW_ID_SOFT) {
+        if (strcmp(args.backend, "soft") == 0) {
+            fprintf(stderr, "error: package '%s' requires hw_id=0x%08x, cannot run with --backend soft\n",
+                    pkg->pkg_name ? pkg->pkg_name : args.pkg_path, pkg->required_hw_id);
+            dlclose(dl);
+            return 1;
+        }
         Q1_Status st = Q1_DrvOpen(0, &drv);
         if (st != Q1_OK) {
             fprintf(stderr, "error: Q1_DrvOpen: %s\n", Q1_StatusString(st));
@@ -630,19 +649,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         hw_id = info.hw_id;
-    } else if (strcmp(args.backend, "soft") != 0) {
-        fprintf(stderr, "error: unsupported backend '%s' (use soft or remote)\n", args.backend);
-        dlclose(dl);
-        return 1;
-    }
-
-    if (pkg->required_hw_id != Q1_HW_ID_ANY && pkg->required_hw_id != hw_id) {
-        fprintf(stderr, "error: package '%s' requires hw_id=0x%08x, but current device has 0x%08x\n",
-                pkg->pkg_name ? pkg->pkg_name : args.pkg_path, pkg->required_hw_id, hw_id);
-        if (drv)
+        if (pkg->required_hw_id != hw_id) {
+            fprintf(stderr, "error: package '%s' requires hw_id=0x%08x, but current device has 0x%08x\n",
+                    pkg->pkg_name ? pkg->pkg_name : args.pkg_path, pkg->required_hw_id, hw_id);
             Q1_DrvClose(drv);
-        dlclose(dl);
-        return 1;
+            dlclose(dl);
+            return 1;
+        }
     }
 
     /* 3. 按任务类型路由执行 */

@@ -43,7 +43,7 @@
 | --- | --- | --- | --- |
 | Wgt (`fmt=0` Data) | 16 B 码字（`0..511`） | 16 B 字 | `count * 16` B，按列 0..3 条带化直通入 Data SRAM，零填充 |
 | Wgt (`fmt=1` Scale) | 16 B 缩放字（`0..63`） | 16 B 字 | `count * 16` B，每拍含相邻两组 4 列 × 16b scale，直通入 Scale SRAM |
-| Act | Block128 | Block128 | 裸数据 128 B，量化时前置 16 B 头字，低 32 位依次存两个 BF16 scale（G128 用槽 0，G64 用槽 0/1） |
+| Act | Block128 | Block128 | 三种格式的 128 B 激活数据均限 `[-127,+127]`，软件打包时拒绝 `-128`。裸 INT8 无头字，Q8 前置 16 B 头字，低 32 位依次存两个 BF16 scale（G128 用槽 0，G64 用槽 0/1） |
 | VSP、PWL | 16 B 字 | 16 B 字 | 直通 |
 | STORE | VSP 16 B 字 | 字节 | 每行消耗 `ceil(count/16)` 个 VSP 字，行尾无效字节的 WSTRB 为 0 |
 

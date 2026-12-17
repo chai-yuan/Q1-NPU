@@ -19,7 +19,7 @@
 
 /* ---------------- 简易指令流构建与提交辅助 ---------------- */
 
-#define MAX_STREAM_INSNS 256u
+#define MAX_STREAM_INSNS 257u /* 256 次 SYNC 发布触发 8-bit 信号量溢出，另加 FINISH */
 
 typedef struct {
     Q1_V4Insn insns[MAX_STREAM_INSNS];
@@ -80,6 +80,12 @@ static uint32_t grp_scales128(uint32_t w_grp) {
     }
 }
 
+/* 每列四个 G32 scale 各不相同，相邻四元组也不同。二的幂可直接用于 MXFP4。 */
+static float g32_scale(uint32_t col, uint32_t kb, uint32_t group) {
+    static const float scales[] = { 0.125f, 0.25f, 0.5f, 1.0f };
+    return scales[(col + col / 4u + kb + group) % 4u];
+}
+
 /*
  * 将单列单 K128 的原始码字按 4 列条带化布局写入 DDR Data 缓冲区：
  *   w_data 逻辑视图：[k_word = 0 .. K*words128 - 1][n_quad = 0 .. N/4 - 1][col = 0..3][16 B]
@@ -112,6 +118,7 @@ static void put_wgt_scale(uint8_t* base, uint32_t n_cols, uint32_t k_grp,
 static void put_act_block(uint8_t* base, uint32_t act_fmt, uint32_t k_blocks,
                           uint32_t row, uint32_t kb,
                           uint16_t s0_bf16, uint16_t s1_bf16, const int8_t qs[128]) {
+    CHECK(q1_v4_act_block_valid(qs));
     size_t blk_bytes = (act_fmt == Q1_V4_ACT_FMT_INT8) ? 128u : 144u;
     uint8_t* dst = base + ((size_t)row * k_blocks + kb) * blk_bytes;
     if (act_fmt == Q1_V4_ACT_FMT_INT8) {

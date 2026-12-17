@@ -80,10 +80,18 @@ typedef struct {
 #define Q1_V4_WGT_SUB_DATA      0u
 #define Q1_V4_WGT_SUB_SCALE     1u
 
-/* OP_LOAD Act 格式 [15:14] */
+/* OP_LOAD Act 格式 [15:14]。三种格式只允许 [-127,127]，W_I8 权重可用 -128。 */
 #define Q1_V4_ACT_FMT_INT8      0u
 #define Q1_V4_ACT_FMT_Q8_G128   1u
 #define Q1_V4_ACT_FMT_Q8_G64    2u
+
+/* 打包前检查整个 Block128。LOAD 直接搬运数据，不检查激活码值。 */
+static inline int q1_v4_act_block_valid(const int8_t qs[128]) {
+    for (unsigned i = 0; i < 128; i++)
+        if (qs[i] == INT8_MIN)
+            return 0;
+    return 1;
+}
 
 /* OP_GEMM 权重格式 [15:13] (weight_e) */
 #define Q1_V4_W_Q1              0u

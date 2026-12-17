@@ -10,7 +10,8 @@
  *   4. Decode 1D GEMM (M=1) + VPU(dual_row=0) 读回；
  *   5. VPU 微核：VPWL (SiLU)、RMSNorm (VRED_SUM + SRSQRT)、
  *      Softmax (VRED_MAX + VEXP2_PREP + VLDEXP + SRECIP)、以及片上 VQUANT_ST -> Act (G64) 接下游 GEMM；
- *   6. 异常检测 (REG_ERR_CODE 0x1C) 与 DRAIN 自动恢复后继续正常提交。
+ *   6. VPU 查表、向量算术、操作数标志、Q8 单双行拼包与 scale 头精确检查；
+ *   7. 异常检测 (REG_ERR_CODE 0x1C) 与 DRAIN 自动恢复后继续正常提交。
  */
 
 #include "v4_test.h"
@@ -80,7 +81,7 @@ static void test_vsp_load_store_loopback(Q1_Driver drv, Q1_DrvMem cmd_mem) {
     printf("PASS [1] VSP LOAD -> STORE 2D stride & tail WSTRB (%" PRIu64 " cycles)\n", cycles);
 }
 
-/* ---------------- 测试 2：Prefill 2D GEMM（全 5 种权重格式 + 全合法分组） ---------------- */
+/* ---------------- 测试 2：Prefill 2D GEMM（5 种权重格式，完整分组矩阵见 perf） ---------------- */
 
 typedef struct {
     const char* name;
@@ -173,8 +174,8 @@ static void run_prefill_gemm_case(Q1_Driver drv, Q1_DrvMem cmd_mem, const GemmTe
         for (uint32_t n = 0u; n < N; n++) {
             float ws_vals[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             for (uint32_t g = 0u; g < s128; g++) {
-                /* 选精确 2 的幂次或 0.25 倍数，降低 BF16/FP16 舍入噪声 */
-                float sv = 0.125f * (float)(1u + ((n + kb * 3u + g * 2u) % 4u));
+                float sv = s128 == 4u ? g32_scale(n, kb, g)
+                                      : 0.125f * (float)(1u + ((n + kb * 3u + g * 2u) % 4u));
                 if (tc->w_fmt == Q1_V4_W_I8)
                     sv *= 0.125f;
                 uint16_t s_raw = encode_w_scale(sv, tc->scale_bf16);
@@ -203,7 +204,7 @@ static void run_prefill_gemm_case(Q1_Driver drv, Q1_DrvMem cmd_mem, const GemmTe
                     col_bytes[i >> 2] |= (uint8_t)(idx << ((i & 3u) * 2u));
                     w_val = ldexpf((float)tc->cb_vals[idx], tc->cb_exp_bias);
                 } else if (tc->w_fmt == Q1_V4_W_4B) {
-                    uint32_t idx = seed & 0xFu;
+                    uint32_t idx = (seed + i / 32u) & 0xFu; /* 区分四个 K32 码字 */
                     col_bytes[i >> 1] |= (uint8_t)(idx << ((i & 1u) * 4u));
                     w_val = ldexpf((float)tc->cb_vals[idx], tc->cb_exp_bias);
                 } else if (tc->w_fmt == Q1_V4_W_I8) {
@@ -552,7 +553,12 @@ static void test_decode_1d_gemm(Q1_Driver drv, Q1_DrvMem cmd_mem) {
 
 /* ---------------- 测试 4a：VPU VPWL (SiLU) ---------------- */
 
-static void test_vpu_pwl_silu(Q1_Driver drv, Q1_DrvMem cmd_mem) {
+static void test_vpu_pwl(Q1_Driver drv, Q1_DrvMem cmd_mem, int check_index) {
+    /* 令 slope=0、intercept=idx，直接读出 floor 与两端 clamp 的结果。 */
+    static const float probes[] = {
+        -16, -8, -7.9375f, -1.03125f, -1, -0.09375f, -0.0625f, -0.03125f,
+        0, 0.03125f, 0.0625f, 1.03125f, 7.875f, 7.9375f, 8, 16
+    };
     const uint32_t N = 16u;
     Q1_DrvMem pwl_mem = NULL, in_mem = NULL, out_mem = NULL;
     CHECK(Q1_DrvMemAlloc(drv, Q1_V4_PWL_ENTRIES * 16u, &pwl_mem) == Q1_OK);
@@ -571,6 +577,7 @@ static void test_vpu_pwl_silu(Q1_Driver drv, Q1_DrvMem cmd_mem) {
         float intercept = y0 - slope * x0;
         if (idx == 0u)   { slope = 0.0f; intercept = 0.0f; }
         if (idx == 255u) { slope = 1.0f; intercept = 0.0f; }
+        if (check_index) { slope = 0.0f; intercept = (float)idx; }
         uint16_t s_bf = q1_f32_to_bf16(slope);
         uint16_t b_bf = q1_f32_to_bf16(intercept);
         uint8_t* entry = pwl_buf + idx * 16u;
@@ -582,7 +589,7 @@ static void test_vpu_pwl_silu(Q1_Driver drv, Q1_DrvMem cmd_mem) {
 
     uint16_t* in_bf = (uint16_t*)Q1_DrvMemPtr(in_mem);
     for (uint32_t i = 0u; i < N; i++) {
-        float x = -5.0f + (float)i * 0.7f;
+        float x = check_index ? probes[i] : -5.0f + (float)i * 0.7f;
         in_bf[i] = q1_f32_to_bf16(x);
     }
     CHECK(Q1_DrvMemSync(pwl_mem, 0u, Q1_V4_PWL_ENTRIES * 16u, Q1_SYNC_TO_DEVICE) == Q1_OK);
@@ -632,15 +639,21 @@ static void test_vpu_pwl_silu(Q1_Driver drv, Q1_DrvMem cmd_mem) {
     const uint16_t* out_bf = (const uint16_t*)Q1_DrvMemPtr(out_mem);
     for (uint32_t i = 0u; i < N; i++) {
         float x = q1_bf16_to_f32(in_bf[i]);
-        float ref = x / (1.0f + expf(-x));
         float got = q1_bf16_to_f32(out_bf[i]);
-        CHECK_CLOSE(got, ref, fabsf(ref) * 0.03f + 0.03f, "VPU VPWL SiLU");
+        if (check_index) {
+            float idx = fminf(255, fmaxf(0, floorf(16 * x) + 128));
+            CHECK_CLOSE(got, idx, 0, "VPWL index");
+        } else {
+            float ref = x / (1.0f + expf(-x));
+            CHECK_CLOSE(got, ref, fabsf(ref) * 0.03f + 0.03f, "VPU VPWL SiLU");
+        }
     }
 
     Q1_DrvMemFree(out_mem);
     Q1_DrvMemFree(in_mem);
     Q1_DrvMemFree(pwl_mem);
-    printf("PASS [4a] VPU VPWL SiLU (N=%u, %" PRIu64 " cycles)\n", N, cycles);
+    printf("PASS [4a] VPU VPWL %s (N=%u, %" PRIu64 " cycles)\n",
+           check_index ? "index" : "SiLU", N, cycles);
 }
 
 /* ---------------- 测试 4b：VPU RMSNorm (VRED_SUM + SRSQRT + AGU_CTRL) ---------------- */
@@ -747,15 +760,16 @@ static void test_vpu_rmsnorm(Q1_Driver drv, Q1_DrvMem cmd_mem) {
 
 static void test_vpu_softmax(Q1_Driver drv, Q1_DrvMem cmd_mem) {
     const uint32_t N = 16u;
+    const uint32_t out_bytes = 16u + N * 2u; /* 首字单独保存归约结果 */
     Q1_DrvMem in_mem = NULL, out_mem = NULL;
     CHECK(Q1_DrvMemAlloc(drv, N * 2u, &in_mem) == Q1_OK);
-    CHECK(Q1_DrvMemAlloc(drv, N * 2u, &out_mem) == Q1_OK);
+    CHECK(Q1_DrvMemAlloc(drv, out_bytes, &out_mem) == Q1_OK);
 
     uint16_t* in_bf = (uint16_t*)Q1_DrvMemPtr(in_mem);
     float xs[16], ref[16];
     float max_x = -1e30f;
     for (uint32_t i = 0u; i < N; i++) {
-        float x = -2.0f + 0.35f * (float)i;
+        float x = -2.0f + 0.35f * (float)((i * 5u) % N); /* 最大值在首拍 lane 3 */
         in_bf[i] = q1_f32_to_bf16(x);
         xs[i] = q1_bf16_to_f32(in_bf[i]);
         if (xs[i] > max_x) max_x = xs[i];
@@ -769,37 +783,9 @@ static void test_vpu_softmax(Q1_Driver drv, Q1_DrvMem cmd_mem) {
         ref[i] /= sum_exp;
     CHECK(Q1_DrvMemSync(in_mem, 0u, N * 2u, Q1_SYNC_TO_DEVICE) == Q1_OK);
 
-    /*
-     * Softmax 微码（N=16, 2 拍；用 VSP2 暂存 exp 值，最后归一化写 VSP1）：
-     *   imm0 = log2(e) = 1.442695, imm1 = 0.693147 (ln2)
-     *   2^f 线性近似 = 1 + f * 1.0 (或在 [0,1) 上 2^f ≈ 1 + f*(0.6931 + 0.3069*f))
-     *   为简洁同时覆盖 VFMA/VEXP2_PREP/VLDEXP/SRECIP：
-     *     c2 = 1.0 - ln2 = 0.306853，直接用 s2 = 1.0 - imm1，在微核内算出！
-     *   0: SALU s1 = imm0              (log2(e))
-     *   1: SALU s2 = imm1              (ln2 = 0.6931)
-     *   2: SALU s3 = 1.0
-     *   3: VLD  v2, AGU0, inc=1        (用第 0 拍初始化 v2 为 max 累加器)
-     *   4: VLD  v0, AGU0, inc=1
-     *   5: VMAX v2 = max(v2, v0)
-     *   6: VRED_MAX s0 = max(v2)       (s0 = max_x)
-     *   7: AGU_CTRL agu0 rewind
-     *   8: SALU s2 = 0                 (v2 清零用作 sum_exp 累加器)
-     *   9: VADD v2 = s2 + s2
-     *  10: SALU s2 = imm1              (s2 = 0.6931)
-     *  --- exp loop (pc=11) ---
-     *  11: VLD  v0, AGU0, inc=1
-     *  12: VSUB v0 = v0 - s0           (x - max)
-     *  13: VMUL v0 = v0 * s1           (t = (x - max) * log2(e))
-     *  14: VEXP2_PREP v0 = frac(t)     (存 floor(t))
-     *  15: VADD v1 = s3 + v0           (临时 1 + 0.3069*f 太绕，用两步：先算 0.3069*f+0.6931，这里用简化精确二次:
-     *                                   直接用 s3=1.0, s2=0.6931: 2^f ≈ 1 + f*s2 + f*f*(1-s2))
-     */
-    /* 先算 s2 = 1 - imm1 = 0.3069 (其实 SALU 只有 ADD/MUL/MOV，所以我们用 imm1 = 0.3069 放在 s2，
-       直接用 2^f ≈ 1 + f*(0.6931 + 0.3069*f) 只需再加载一个常量或直接用线性 1 + f*0.95；
-       更妙：在两段 EXEC 里切 override_imm，或者直接把 s2=0.6931, s3=1.0 用 1 + f*(0.6931 + 0.3069*f) ->
-       注意 VSUB 可以做向量减法！v3 = s3(1.0) - s2(0.6931) = 0.3069！零额外常量！) */
+    /* 2^f ≈ 1 + f*(ln2 + (1-ln2)*f)。Softmax 对平移不敏感，单独导出 max。 */
     const uint16_t prog[] = {
-        /* 0..2: 常量准备 */
+        /* 0..3: 常量准备 */
         q1_v4_uop_r(Q1_V4_UOP_SALU,     1u, Q1_V4_SSRC_IMM0, Q1_V4_SSRC_IMM0, Q1_V4_SALU_MOV_B), /* s1 = log2(e) */
         q1_v4_uop_r(Q1_V4_UOP_SALU,     2u, Q1_V4_SSRC_IMM1, Q1_V4_SSRC_IMM1, Q1_V4_SALU_MOV_B), /* s2 = ln2 */
         q1_v4_uop_r(Q1_V4_UOP_SALU,     3u, Q1_V4_SSRC_ONE,  Q1_V4_SSRC_ONE,  Q1_V4_SALU_MOV_B), /* s3 = 1.0 */
@@ -809,10 +795,12 @@ static void test_vpu_softmax(Q1_Driver drv, Q1_DrvMem cmd_mem) {
         q1_v4_uop_vld(0u, 0u, 0u, 1u),
         q1_v4_uop_r(Q1_V4_UOP_VMAX,     2u, Q1_V4_VSRC_V(2u), Q1_V4_VSRC_V(0u), 0u),
         q1_v4_uop_r(Q1_V4_UOP_VRED_MAX, 0u, Q1_V4_VSRC_V(2u), 0u, 0u),                           /* s0 = max_x */
+        q1_v4_uop_r(Q1_V4_UOP_VMUL, 1u, Q1_V4_VSRC_S(0u), Q1_V4_VSRC_S(3u), 0u),
+        q1_v4_uop_vst(1u, 2u, 0u, 1u),
         q1_v4_uop_agu_ctrl(0u, 0u),                                                              /* rewind AGU0 */
-        /* 9..10: 清零 v2 用作 sum_exp 累加器 */
+        /* 11: 清零 v2 用作 sum_exp 累加器 */
         q1_v4_uop_r(Q1_V4_UOP_VSUB,     2u, Q1_V4_VSRC_S(3u), Q1_V4_VSRC_S(3u), 0u),             /* v2 = 0 */
-        /* 10..20: exp 阶段，写暂存到 AGU1 (VSP2) */
+        /* 12..23: exp 阶段，写暂存到 AGU1 (VSP2) */
         q1_v4_uop_vld(0u, 0u, 0u, 1u),
         q1_v4_uop_r(Q1_V4_UOP_VSUB,     0u, Q1_V4_VSRC_V(0u), Q1_V4_VSRC_S(0u), 0u),             /* x - max */
         q1_v4_uop_r(Q1_V4_UOP_VMUL,     0u, Q1_V4_VSRC_V(0u), Q1_V4_VSRC_S(1u), 0u),             /* t */
@@ -824,15 +812,15 @@ static void test_vpu_softmax(Q1_Driver drv, Q1_DrvMem cmd_mem) {
         q1_v4_uop_r(Q1_V4_UOP_VLDEXP,   1u, Q1_V4_VSRC_V(1u), 0u, 0u),                           /* exp(x-max) */
         q1_v4_uop_r(Q1_V4_UOP_VADD,     2u, Q1_V4_VSRC_V(2u), Q1_V4_VSRC_V(1u), 0u),             /* sum += exp */
         q1_v4_uop_vst(1u, 1u, 0u, 1u),                                                           /* 存到 AGU1 (VSP2) */
-        q1_v4_uop_loop(0u, 10u, 0u),
-        /* 22..29: 归约求倒数并归一化写到 AGU2 (VSP1) */
+        q1_v4_uop_loop(0u, 12u, 0u),
+        /* 24..31: 归约求倒数并归一化写到 AGU2 (VSP1) */
         q1_v4_uop_r(Q1_V4_UOP_VRED_SUM, 0u, Q1_V4_VSRC_V(2u), 0u, 0u),                           /* s0 = sum_exp */
         q1_v4_uop_r(Q1_V4_UOP_SRECIP,   0u, Q1_V4_SSRC_S(0u), 0u, 0u),                           /* s0 = 1/sum_exp */
         q1_v4_uop_agu_ctrl(1u, 0u),                                                              /* rewind AGU1 */
         q1_v4_uop_vld(0u, 1u, 0u, 1u),
         q1_v4_uop_r(Q1_V4_UOP_VMUL,     1u, Q1_V4_VSRC_V(0u), Q1_V4_VSRC_S(0u), 0u),
         q1_v4_uop_vst(1u, 2u, 0u, 1u),
-        q1_v4_uop_loop(0u, 25u, 0u),
+        q1_v4_uop_loop(0u, 27u, 0u),
         q1_v4_uop_halt()
     };
 
@@ -863,14 +851,17 @@ static void test_vpu_softmax(Q1_Driver drv, Q1_DrvMem cmd_mem) {
         Q1_V4_SEM(Q1_V4_Q_VPU, Q1_V4_Q_STORE), &vexec));
     cs_push(&cs, q1_v4_insn_store(
         Q1_V4_SEM(Q1_V4_Q_STORE, Q1_V4_Q_VPU), 0u,
-        1u, 0u, (uint32_t)Q1_DrvMemPhyAddr(out_mem), 0u, 1u, N * 2u));
+        1u, 0u, (uint32_t)Q1_DrvMemPhyAddr(out_mem), 0u, 1u, out_bytes));
     cs_push(&cs, q1_v4_insn_finish());
 
     uint64_t cycles = 0u;
     CHECK(cs_submit(drv, cmd_mem, &cs, &cycles) == Q1_OK);
-    CHECK(Q1_DrvMemSync(out_mem, 0u, N * 2u, Q1_SYNC_FROM_DEVICE) == Q1_OK);
+    CHECK(Q1_DrvMemSync(out_mem, 0u, out_bytes, Q1_SYNC_FROM_DEVICE) == Q1_OK);
 
     const uint16_t* out_bf = (const uint16_t*)Q1_DrvMemPtr(out_mem);
+    for (uint32_t i = 0; i < 8; i++)
+        CHECK_CLOSE(q1_bf16_to_f32(out_bf[i]), max_x, 0, "Softmax VRED_MAX");
+    out_bf += 8;
     float sum_got = 0.0f;
     for (uint32_t i = 0u; i < N; i++) {
         float got = q1_bf16_to_f32(out_bf[i]);
@@ -1074,31 +1065,254 @@ static void test_vpu_quant_to_act_gemm(Q1_Driver drv, Q1_DrvMem cmd_mem) {
     printf("PASS [4d] VPU VQUANT_ST (G64) -> Act -> GEMM loopback (%" PRIu64 " cycles)\n", cycles);
 }
 
-/* ---------------- 测试 5：非法分组报错 (0x1C) 与 DRAIN 自动恢复 ---------------- */
+/* 直接比较 VSP 字节，避免下游点积、归一化和浮点容差掩盖单条微指令的错误。 */
+static void check_vpu_words(Q1_Driver drv, Q1_DrvMem cmd_mem, const char* name,
+                            const uint16_t* input, uint32_t in_words,
+                            const Q1_V4VpuCfg* cfg, const uint16_t* prog, uint32_t len,
+                            const void* expected, uint32_t out_words) {
+    Q1_DrvMem src, dst;
+    uint32_t bytes = out_words * 16u;
+    CHECK(Q1_DrvMemAlloc(drv, in_words * 16u, &src) == Q1_OK);
+    CHECK(Q1_DrvMemAlloc(drv, bytes, &dst) == Q1_OK);
+    memcpy(Q1_DrvMemPtr(src), input, in_words * 16u);
+    memset(Q1_DrvMemPtr(dst), 0xa5, bytes);
+    CHECK(Q1_DrvMemSync(src, 0, in_words * 16u, Q1_SYNC_TO_DEVICE) == Q1_OK);
+    CHECK(Q1_DrvMemSync(dst, 0, bytes, Q1_SYNC_TO_DEVICE) == Q1_OK);
+
+    CmdStream cs;
+    cs_init(&cs);
+    const uint32_t lv = Q1_V4_SEM(Q1_V4_Q_LOAD, Q1_V4_Q_VPU);
+    const uint32_t vs = Q1_V4_SEM(Q1_V4_Q_VPU, Q1_V4_Q_STORE);
+    cs_push(&cs, q1_v4_insn_load(0, 0, Q1_V4_LD_VSP, 0, 0, 0,
+                                 Q1_DrvMemPhyAddr(src), 0, 1, in_words));
+    /* 也预填片上目的区，防止漏写沿用上一次 EXEC 的结果。 */
+    cs_push(&cs, q1_v4_insn_load(0, lv, Q1_V4_LD_VSP, 3, 0, 0,
+                                 Q1_DrvMemPhyAddr(dst), 0, 1, out_words));
+    cs_push_vpu_prog(&cs, 0, 0, 0, prog, len);
+    cs_push(&cs, q1_v4_insn_vpu_cfg(0, 0, cfg));
+    Q1_V4VpuExec ex = { .agu = { [0] = { .target = Q1_V4_AGU_VSP0 },
+                                  [2] = { .target = Q1_V4_AGU_VSP3 } } };
+    cs_push(&cs, q1_v4_insn_vpu_exec(Q1_V4_SEM(Q1_V4_Q_VPU, Q1_V4_Q_LOAD), vs, &ex));
+    cs_push(&cs, q1_v4_insn_store(Q1_V4_SEM(Q1_V4_Q_STORE, Q1_V4_Q_VPU), 0, 3, 0,
+                                  Q1_DrvMemPhyAddr(dst), 0, 1, bytes));
+    cs_push(&cs, q1_v4_insn_finish());
+    CHECK(cs_submit(drv, cmd_mem, &cs, NULL) == Q1_OK);
+    CHECK(Q1_DrvMemSync(dst, 0, bytes, Q1_SYNC_FROM_DEVICE) == Q1_OK);
+    const uint8_t* got = Q1_DrvMemPtr(dst);
+    const uint8_t* ref = expected;
+    for (uint32_t i = 0; i < bytes; i++) {
+        if (got[i] != ref[i]) {
+            fprintf(stderr, "FAIL %s word %u byte %u: got=0x%02x expected=0x%02x\n",
+                    name, i / 16, i % 16, got[i], ref[i]);
+            exit(1);
+        }
+    }
+    Q1_DrvMemFree(dst);
+    Q1_DrvMemFree(src);
+    printf("PASS %s\n", name);
+}
+
+static void test_vpu_vector_ops(Q1_Driver drv, Q1_DrvMem cmd_mem) {
+    const float x[] = { -8, 3, -2, 1, 5, -4, 2, -1 };
+    const float y[] = { 2, -5, -3, 6, 1, 7, -1, -6 };
+    uint16_t input[16], ref[6][8];
+    for (unsigned i = 0; i < 8; i++) {
+        input[i] = q1_f32_to_bf16(x[i]);
+        input[i + 8] = q1_f32_to_bf16(y[i]);
+        ref[0][i] = q1_f32_to_bf16(fminf(x[i], y[i]));
+        ref[1][i] = q1_f32_to_bf16(fabsf(x[i]));
+        ref[2][i] = q1_f32_to_bf16(fmaxf(0, x[i]));
+        ref[3][i] = q1_f32_to_bf16(fmaxf(fabsf(x[i]), y[i]));
+        ref[4][i] = q1_f32_to_bf16(-x[i] + y[i]);
+        ref[5][i] = q1_f32_to_bf16(fabsf(x[i]) + y[i]);
+    }
+    const uint16_t prog[] = {
+        q1_v4_uop_vld(0, 0, 0, 1), q1_v4_uop_vld(1, 0, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VMIN, 2, 0, 1, 0), q1_v4_uop_vst(2, 2, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VABS, 2, 0, 0, 0), q1_v4_uop_vst(2, 2, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VRELU, 2, 0, 0, 0), q1_v4_uop_vst(2, 2, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VMAX, 2, 0, 1, Q1_V4_VFLG_ABS_A), q1_v4_uop_vst(2, 2, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VADD, 2, 0, 1, Q1_V4_VFLG_NEG_A), q1_v4_uop_vst(2, 2, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VADD, 2, 0, 1, Q1_V4_VFLG_ABS_A | Q1_V4_VFLG_NEG_A),
+        q1_v4_uop_vst(2, 2, 0, 1), q1_v4_uop_halt()
+    };
+    Q1_V4VpuCfg cfg = { .inner_step = { 1, 0, 1 } };
+    check_vpu_words(drv, cmd_mem, "[4e] VMIN/VABS/VRELU and ABS_A/NEG_A", input, 2,
+                    &cfg, prog, sizeof prog / sizeof *prog, ref, 6);
+}
+
+static void test_vpu_quant_bytes(Q1_Driver drv, Q1_DrvMem cmd_mem, uint32_t dual) {
+    /* 单行 G128 两次拼包，双行 G64 四次拼包。每行一个头字、两个数据字。 */
+    const float x[] = {
+        -128, -127.5f, -127, -126.5f, -2.5f, -1.5f, -0.5f, -0.25f,
+        0, 0.25f, 0.5f, 1.5f, 2.5f, 126.5f, 127.5f, 128
+    };
+    uint16_t input[64];
+    uint8_t ref[2][48] = { 0 };
+    const float scales[2][2] = { { 0.25f, 0.5f }, { 1, 2 } };
+    for (uint32_t r = 0; r <= dual; r++) {
+        for (uint32_t g = 0; g <= dual; g++) {
+            uint16_t bits = q1_f32_to_bf16(scales[r][g]);
+            ref[r][2*g] = (uint8_t)bits;
+            ref[r][2*g+1] = (uint8_t)(bits >> 8);
+        }
+        for (uint32_t i = 0; i < 32; i++) {
+            float v = i < 16 ? x[(i + 5*r) % 16] : (float)(i + r * 32);
+            input[dual ? (i / 4) * 8 + r * 4 + i % 4 : i] = q1_f32_to_bf16(v);
+            ref[r][16+i] = (uint8_t)(int)fmaxf(-127, fminf(127, roundf(v)));
+        }
+    }
+    Q1_V4VpuCfg cfg = {
+        .dual_row = dual, .g64 = dual, .inner_step = { 1, 0, 1 },
+        .row1_stride = 3, .half_offset = { 0, 0, 3 },
+        .imm0 = q1_f32_to_bf16(scales[0][0]), .imm1 = q1_f32_to_bf16(scales[0][1])
+    };
+    uint16_t prog[24];
+    uint32_t len = 0;
+    prog[len++] = q1_v4_uop_r(Q1_V4_UOP_SALU, 0, Q1_V4_SSRC_ZERO, Q1_V4_SSRC_IMM0, Q1_V4_SALU_MOV_B);
+    if (dual) {
+        prog[len++] = q1_v4_uop_r(Q1_V4_UOP_SALU, 1, Q1_V4_SSRC_ZERO, Q1_V4_SSRC_IMM1, Q1_V4_SALU_MOV_B);
+        prog[len++] = q1_v4_uop_r(Q1_V4_UOP_SALU, 2, Q1_V4_SSRC_ZERO, Q1_V4_SSRC_ONE, Q1_V4_SALU_MOV_B);
+        prog[len++] = q1_v4_uop_r(Q1_V4_UOP_SALU, 3, Q1_V4_SSRC_ONE, Q1_V4_SSRC_ONE, Q1_V4_SALU_ADD);
+        prog[len++] = q1_v4_uop_vquant_st(2, 2, 1, 1, 0);
+    }
+    prog[len++] = q1_v4_uop_vquant_st(0, 2, 1, 0, 1);
+    uint32_t words = dual ? 8 : 4;
+    for (uint32_t i = 0; i < words; i++) {
+        prog[len++] = q1_v4_uop_vld(0, 0, 0, 1);
+        prog[len++] = q1_v4_uop_vquant_st(0, 2, 0, 0, 1);
+    }
+    prog[len++] = q1_v4_uop_halt();
+    check_vpu_words(drv, cmd_mem, dual ? "[4f] dual Q8 G64" : "[4f] single Q8 G128",
+                    input, words, &cfg, prog, len, ref, dual ? 6 : 3);
+}
+
+/* ---------------- 测试 5：错误码 (0x1C) 与 DRAIN 自动恢复 ---------------- */
+
+static void expect_fault(Q1_Driver drv, Q1_DrvMem cmd_mem, CmdStream* cs,
+                         const char* name, uint32_t expected) {
+    Q1_Status st = cs_submit(drv, cmd_mem, cs, NULL);
+    uint32_t err = Q1_DrvLastError(drv);
+    if (st != Q1_EIO || err != expected) {
+        fprintf(stderr, "FAIL %s: status=%d hw_err=0x%x expected=0x%x\n",
+                name, (int)st, err, expected);
+        exit(1);
+    }
+    /* 在同一连接上立即重提，检查引擎可退休且旧错误已清除。 */
+    cs_init(cs);
+    for (uint32_t q = 0; q < 4; q++)
+        cs_push(cs, q1_v4_insn_sync(q, 0, 0));
+    cs_push(cs, q1_v4_insn_finish());
+    CHECK(cs_submit(drv, cmd_mem, cs, NULL) == Q1_OK);
+    CHECK(Q1_DrvLastError(drv) == 0);
+    printf("PASS [5] %s (hw_err=0x%x) + recovery\n", name, err);
+}
+
+static void read_load_progress(Q1_Driver drv, uint64_t* active, uint64_t* waiting) {
+    Q1_PerfCounter counters[16];
+    size_t count;
+    CHECK(Q1_DrvPerfRead(drv, counters, 16, &count) == Q1_OK && count == 13);
+    const Q1_PerfCounter* a = Q1_PerfFindCounter(counters, count, "load_active");
+    const Q1_PerfCounter* w = Q1_PerfFindCounter(counters, count, "load_wait_dma");
+    CHECK(a && w);
+    *active = a->value;
+    *waiting = w->value;
+}
 
 static void test_error_and_recovery(Q1_Driver drv, Q1_DrvMem cmd_mem) {
     CmdStream cs;
+    const uint32_t addr = (uint32_t)Q1_DrvMemPhyAddr(cmd_mem);
+    const uint16_t halt[] = { q1_v4_uop_halt(), q1_v4_uop_halt() };
+    const struct {
+        const char* name;
+        Q1_V4Insn insn;
+        uint32_t error;
+    } cases[] = {
+        { "early FINISH", q1_v4_insn_finish(), Q1_V4_ERR_DECODE },
+        { "unknown opcode", q1_v4_insn_header(0, 0, 0), Q1_V4_ERR_DECODE },
+        { "unaligned LOAD", q1_v4_insn_load(0, 0, Q1_V4_LD_VSP, 0, 0, 0, addr+1, 0, 1, 1),
+          Q1_V4_ERR_LOAD_FAULT },
+        { "Wgt Scale overflow", q1_v4_insn_load(0, 0, Q1_V4_LD_WGT, 0, Q1_V4_WGT_SUB_SCALE,
+                                                63, addr, 0, 1, 2), Q1_V4_ERR_LOAD_FAULT },
+        { "STORE past VSP", q1_v4_insn_store(0, 0, 0, Q1_V4_VSP_DEPTH-1, addr, 0, 1, 17),
+          Q1_V4_ERR_STORE_FAULT },
+        { "empty STORE", q1_v4_insn_store(0, 0, 0, 0, addr, 0, 1, 0), Q1_V4_ERR_STORE_FAULT },
+        { "PROG past IMEM", q1_v4_insn_vpu_prog(0, 0, 127, 2, halt), Q1_V4_ERR_VPU_FAULT },
+        { "conflicting codebook", q1_v4_insn_set_codebook(0, 0, 1, 0, 0, 0x10001, 0, 0),
+          Q1_V4_ERR_COMP_FAULT }
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        cs_init(&cs);
+        cs_push(&cs, cases[i].insn);
+        cs_push(&cs, q1_v4_insn_finish());
+        expect_fault(drv, cmd_mem, &cs, cases[i].name, cases[i].error);
+    }
+
     cs_init(&cs);
+    cs_push(&cs, q1_v4_insn_sync(Q1_V4_Q_LOAD, 0, 0));
+    expect_fault(drv, cmd_mem, &cs, "missing FINISH", Q1_V4_ERR_DECODE);
+    cs_init(&cs);
+    cs_push(&cs, q1_v4_insn_header(Q1_V4_OP_FINISH, 0, 1));
+    expect_fault(drv, cmd_mem, &cs, "masked FINISH", Q1_V4_ERR_DECODE);
 
-    /* W_Q1 不允许 WG_64，预期触发 COMP_FAULT (bit 6) */
-    Q1_V4GemmParams bad;
-    memset(&bad, 0, sizeof bad);
-    bad.fmt   = Q1_V4_W_Q1;
-    bad.w_grp = Q1_V4_WG_64;
-    bad.m = 4u; bad.n = 8u; bad.k = 1u;
-    cs_push(&cs, q1_v4_insn_gemm(0u, 0u, &bad));
+    const struct { const char* name; uint32_t fmt, group; } invalid[] = {
+        { "Q1 G64", Q1_V4_W_Q1, Q1_V4_WG_64 }, { "Q1 G32", Q1_V4_W_Q1, Q1_V4_WG_32 },
+        { "TQ1 G64", Q1_V4_W_TQ1, Q1_V4_WG_64 }, { "TQ1 G32", Q1_V4_W_TQ1, Q1_V4_WG_32 },
+        { "W2 G32", Q1_V4_W_W2, Q1_V4_WG_32 }, { "I8 G32", Q1_V4_W_I8, Q1_V4_WG_32 },
+        { "reserved format", 5, Q1_V4_WG_128 }, { "reserved group", Q1_V4_W_4B, 3 }
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++) {
+        Q1_V4GemmParams bad = { .fmt = invalid[i].fmt, .w_grp = invalid[i].group,
+                                .m = 4, .n = 8, .k = 1, .k_stride = 1, .row_stride = 1 };
+        cs_init(&cs);
+        /* 先装合法码本，避免因缺少码本而误判分组检查通过。 */
+        if (bad.fmt == Q1_V4_W_W2 || bad.fmt == Q1_V4_W_4B)
+            cs_push(&cs, q1_v4_insn_set_codebook(0, 0, 1, 0, 0, 1, 0, 0));
+        cs_push(&cs, q1_v4_insn_gemm(0, 0, &bad));
+        cs_push(&cs, q1_v4_insn_finish());
+        expect_fault(drv, cmd_mem, &cs, invalid[i].name, Q1_V4_ERR_COMP_FAULT);
+    }
+
+    for (int partial = 0; partial <= 1; partial++) {
+        const uint16_t prog[] = {
+            q1_v4_uop_r(Q1_V4_UOP_SALU, 0, Q1_V4_SSRC_ZERO, Q1_V4_SSRC_ONE, Q1_V4_SALU_MOV_B),
+            q1_v4_uop_r(Q1_V4_UOP_VADD, 0, Q1_V4_VSRC_S(0), Q1_V4_VSRC_S(0), 0),
+            partial ? q1_v4_uop_vquant_st(0, 2, 0, 0, 0)
+                    : q1_v4_uop_r(Q1_V4_UOP_VEXP2_PREP, 1, 0, 0, 0),
+            q1_v4_uop_halt()
+        };
+        Q1_V4VpuCfg cfg = { 0 };
+        Q1_V4VpuExec ex = { 0 };
+        cs_init(&cs);
+        cs_push_vpu_prog(&cs, 0, 0, 0, prog, sizeof prog / sizeof *prog);
+        cs_push(&cs, q1_v4_insn_vpu_cfg(0, 0, &cfg));
+        cs_push(&cs, q1_v4_insn_vpu_exec(0, 0, &ex));
+        cs_push(&cs, q1_v4_insn_finish());
+        expect_fault(drv, cmd_mem, &cs, partial ? "HALT with half Q8" : "HALT with pending exponent",
+                     Q1_V4_ERR_VPU_FAULT);
+    }
+
+    cs_init(&cs);
+    for (unsigned i = 0; i < 256; i++)
+        cs_push(&cs, q1_v4_insn_sync(Q1_V4_Q_LOAD, 0, Q1_V4_SEM(Q1_V4_Q_LOAD, Q1_V4_Q_COMP)));
     cs_push(&cs, q1_v4_insn_finish());
+    expect_fault(drv, cmd_mem, &cs, "semaphore overflow", Q1_V4_ERR_SEM_OVERFLOW);
 
-    Q1_Status st = cs_submit(drv, cmd_mem, &cs, NULL);
-    CHECK(st == Q1_EIO);
-    uint32_t err = Q1_DrvLastError(drv);
-    CHECK((err & Q1_V4_ERR_COMP_FAULT) != 0u);
-    printf("PASS [5a] Illegal (W_Q1, WG_64) trapped cleanly (hw_err=0x%x)\n", err);
-
-    /* DRAIN 复位完成后，直接再次提交合法流应立刻恢复成功 */
+    /* 发起长 LOAD 后在独立队列触发故障，排空后复用相同的 VSP Bank 做数据回环。 */
+    uint64_t active, waiting, active_after, waiting_after;
+    read_load_progress(drv, &active, &waiting);
+    cs_init(&cs);
+    cs_push(&cs, q1_v4_insn_load(0, 0, Q1_V4_LD_VSP, 0, 0, 0, addr, 0, 1, 256));
+    for (unsigned i = 0; i < 8; i++)
+        cs_push(&cs, q1_v4_insn_sync(Q1_V4_Q_VPU, 0, 0));
+    cs_push(&cs, q1_v4_insn_vpu_prog(0, 0, 127, 2, halt));
+    cs_push(&cs, q1_v4_insn_finish());
+    expect_fault(drv, cmd_mem, &cs, "VPU fault during LOAD", Q1_V4_ERR_VPU_FAULT);
+    read_load_progress(drv, &active_after, &waiting_after);
+    /* 高延迟 DDR 下可能仍在等待首拍。恢复用的 SYNC 不产生数据拍。 */
+    CHECK(active_after > active || waiting_after > waiting);
+    CHECK(active_after - active < 256);
     test_vsp_load_store_loopback(drv, cmd_mem);
-    CHECK(Q1_DrvLastError(drv) == 0u);
-    printf("PASS [5b] Recovery after fault DRAIN succeeded\n");
 }
 
 /* ---------------- 主入口：校验 DrvInfo + 全部测试 + 13 项 Perf 计数器 ---------------- */
@@ -1124,10 +1338,14 @@ int main(void) {
     test_vsp_load_store_loopback(drv, cmd_mem);
     test_all_gemm_formats(drv, cmd_mem);
     test_decode_1d_gemm(drv, cmd_mem);
-    test_vpu_pwl_silu(drv, cmd_mem);
+    test_vpu_pwl(drv, cmd_mem, 1);
+    test_vpu_pwl(drv, cmd_mem, 0);
     test_vpu_rmsnorm(drv, cmd_mem);
     test_vpu_softmax(drv, cmd_mem);
     test_vpu_quant_to_act_gemm(drv, cmd_mem);
+    test_vpu_vector_ops(drv, cmd_mem);
+    test_vpu_quant_bytes(drv, cmd_mem, 0);
+    test_vpu_quant_bytes(drv, cmd_mem, 1);
     test_error_and_recovery(drv, cmd_mem);
 
     Q1_PerfCounter counters[16];

@@ -5,7 +5,7 @@
 q1_core_dot (Q1-NPU v4 单个 PE：64 路三值点积树与单路并行组合缩放器)
 ----------------------------------------------------------------------------
 模块职责与设计边界：
-- 执行 64 路三值 {-1, 0, +1} × INT8（覆盖量化 [-127,+127] 与裸 [-128,+127]）
+- 执行 64 路三值 {-1, 0, +1} × INT8（裸 INT8 和 Q8 激活均限 [-127,+127]）
   无乘法点积，Stage 1 直接归约为单路 64 元素整数和（彻底移除 split32 双通道）。
 - 多轮定点归约：
   - W_Q1 / W_TQ1 配 Act G128 时两拍整数相加（K128 单次缩放），配 Act G64 时
@@ -13,7 +13,7 @@ q1_core_dot (Q1-NPU v4 单个 PE：64 路三值点积树与单路并行组合缩
   - W_W2 / W_4B 按 radix3（×3 或 ×2）做霍纳递推（W_4B G32 由列译码端半路置零
     分两轮调用，PE 内零额外硬件）；
   - W_I8 先完成高半 3 轮、再完成低半 3 轮，最后按 (high << 4) + lo 合并为
-    22-bit 有符号整数和（覆盖裸 INT8 极端值 ±1,048,576）。
+    22-bit 有符号整数和（覆盖 I8 权重与激活的极端值 ±1,040,384）。
 - 并行缩放与单拍输出：
   - a_scale 与 w_scale 在归约 step==0 即有效并保持稳定，本 PE 与点积树并行
     解包（按 scale_bf16 统一至内部浮点格式，叠加 exp_bias）并预乘单路组合缩放
@@ -61,6 +61,7 @@ module q1_core_dot import q1_pkg::*; (
         return s;
     endfunction
 
+    // 激活不含 -128，8 路与 64 路三值和的绝对值上限分别为 1016 和 8128。
     logic signed [10:0] groups [8];
     logic signed [13:0] sum64;
     for (genvar g = 0; g < 8; g++) begin : g_tree
@@ -84,8 +85,8 @@ module q1_core_dot import q1_pkg::*; (
     dot_step_t s1, s2;
     logic r1, r2, v1, v2;
     scale_t scale1, scale2, scale3;
-    // 码本 64 路最多 13 * 64 * 128 = 106,496（需 18b 有符号）；
-    // I8 合并后最多 128 * 64 * 128 = 1,048,576（需 22b 有符号）。
+    // 码本 64 路最多 13 * 64 * 127 = 105,664。
+    // I8 合并后最多 128 * 64 * 127 = 1,040,384。
     logic signed [17:0] high, partial, next_sum;
     logic signed [21:0] reduced, result_q;
     always_comb begin

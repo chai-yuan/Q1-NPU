@@ -84,7 +84,8 @@ static void prepare(const Format* f, Shape s, Q1_DrvMem act, Q1_DrvMem data,
         for (uint32_t b = 0; b < blocks; b++) {
             uint8_t packed[128] = { 0 };
             for (uint32_t g = 0; g < groups; g++) {
-                float ws = (col + b + g) % 2 ? 1.0f : 0.5f;
+                float ws = groups == 4 ? g32_scale(col, b, g)
+                                       : ((col + b + g) % 2 ? 1.0f : 0.5f);
                 put_wgt_scale(sc, s.nt, b * groups + g, j,
                               f->bf16 ? q1_f32_to_bf16(ws) : q1_f32_to_fp16(ws));
                 for (uint32_t i = g * 128 / groups; i < (g + 1) * 128 / groups; i++) {

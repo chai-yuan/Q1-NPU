@@ -59,9 +59,11 @@ $(SIM): $(SIM_RTL) $(CORE_RTL) remote_sim_main.cpp Makefile
 run: $(SIM)
 	$(SIM) --port 12345 $(EFFECTIVE_SIM_ARGS)
 
-# Run the regression test matching HW (v2: mock TCP client, v3: error & soft-reset DRAIN suite, probe: AXI probe suite).
+# Run the regression test matching HW (v2: mock TCP client, v3: error & soft-reset DRAIN suite, v4: AXI error injection suite, probe: AXI probe suite).
 test: $(SIM)
-ifeq ($(HW),v3)
+ifeq ($(HW),v4)
+	$(PYTHON) tests/test_v4_axi_err.py
+else ifeq ($(HW),v3)
 	$(PYTHON) tests/test_v3_error_drain.py
 else ifeq ($(HW),probe)
 	$(PYTHON) tests/test_probe.py

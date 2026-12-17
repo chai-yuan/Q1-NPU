@@ -1,47 +1,13 @@
-// BNN v2 remote co-simulation: Verilator + DPI-C over a local TCP socket.
+// Q1-NPU remote co-simulation host: Verilator + DPI-C over a local TCP socket.
 //
-// Exposes the Zynq SoC wrapper (bnn_soc_top) to the upper software stack as a
-// real memory-mapped peripheral: the client performs 32-bit AXI4-Lite register
-// reads/writes (s_axi_control_*) and serves 64-bit AXI4 DMA memory traffic
-// (m_axi_gmem_*).
+// Exposes q1_soc_top as a memory-mapped AXI peripheral:
+//   - Client drives 32-bit AXI4-Lite control registers (MMIO_WRITE / MMIO_READ)
+//   - Simulator issues burst-level AXI4 DMA memory RPCs (READ_A / WRITE_A) and
+//     consumes client-returned data and AXI RRESP/BRESP codes (READ_R / WRITE_R).
 //
-// Message framing (little-endian, 16-byte header + payload):
-//   magic  u32  = 0x424E4E53 ("BNNS")
-//   type   u8
-//   flags  u8
-//   seq    u16
-//   addr   u32
-//   length u32   payload bytes following the header
-//
-// Types:
-//   0x02 READ            sim -> client   addr; always reads 8 bytes, no payload
-//   0x03 WRITE           sim -> client   flags = byte strobe, payload = 8 bytes
-//   0x04 QUIT            client -> sim
-//   0x05 READ_BURST      sim -> client   addr; payload = 4-byte byte count
-//   0x10 MMIO_WRITE      client -> sim   addr = reg offset, flags = 4b wstrb, payload = 4B
-//   0x11 MMIO_READ       client -> sim   addr = reg offset, no payload
-//   0x81 READ_RSP        client -> sim   seq/addr echo, payload = 8 bytes
-//   0x83 QUIT_ACK        sim -> client
-//   0x85 READ_BURST_RSP  client -> sim   seq/addr echo, payload = data
-//   0x90 MMIO_WRITE_RSP  sim -> client   seq echo, flags = 2b BRESP
-//   0x91 MMIO_READ_RSP   sim -> client   seq echo, flags = 2b RRESP, payload = 4B
-//
-// While bnn_soc_top is busy executing a command, incoming MMIO requests (such
-// as status-polling reads) are paced by --mmio-poll-cycles (default 128 cycles,
-// or released immediately as soon as the hardware goes idle) so the client can
-// run standard polling loops without flooding the local socket.
-//
-// The DMA read path prefetches a whole burst with READ_BURST at the read
-// command handshake, so the per-word READ path normally hits a local cache.
-//
-// The main loop contains a cycle-probe framework. A probe is sampled once per
-// simulated cycle and accumulates active cycles, rising edges, and run lengths.
-// Add or remove probes in register_probes(); the loop itself stays untouched.
-// --no-probes disables sampling, --probe-interval N prints deltas every N
-// cycles, and the final report is printed when the simulation exits.
+// See hw/sim/remote_sim/PROTOCOL.md for the full wire protocol specification.
 
 #include "Vbnn_sim_top.h"
-#include "Vbnn_sim_top___024root.h"
 #include "verilated.h"
 
 #include <arpa/inet.h>
@@ -50,6 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -60,7 +27,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -68,44 +34,46 @@
 
 namespace {
 
-constexpr std::uint32_t kMagic = 0x424E4E53u;
-constexpr std::uint8_t kTypeRead = 0x02;
-constexpr std::uint8_t kTypeWrite = 0x03;
-constexpr std::uint8_t kTypeQuit = 0x04;
-constexpr std::uint8_t kTypeReadBurst = 0x05;
-constexpr std::uint8_t kTypeMmioWrite = 0x10;
-constexpr std::uint8_t kTypeMmioRead = 0x11;
-constexpr std::uint8_t kTypeReadRsp = 0x81;
-constexpr std::uint8_t kTypeQuitAck = 0x83;
-constexpr std::uint8_t kTypeReadBurstRsp = 0x85;
-constexpr std::uint8_t kTypeMmioWriteRsp = 0x90;
-constexpr std::uint8_t kTypeMmioReadRsp = 0x91;
-constexpr std::size_t kHeaderBytes = 16;
-constexpr std::uint32_t kMaxPayload = 1u << 20;
-constexpr std::uint64_t kCycleLimit = 1'000'000'000ull;
+constexpr std::uint32_t kMagic           = 0x424E4E53u; // "BNNS"
+constexpr std::uint8_t  kTypeReadA       = 0x02;
+constexpr std::uint8_t  kTypeWriteA      = 0x03;
+constexpr std::uint8_t  kTypeQuit        = 0x04;
+constexpr std::uint8_t  kTypeMmioWrite   = 0x10;
+constexpr std::uint8_t  kTypeMmioRead    = 0x11;
+constexpr std::uint8_t  kTypeReadR       = 0x82;
+constexpr std::uint8_t  kTypeWriteR      = 0x83;
+constexpr std::uint8_t  kTypeQuitAck     = 0x84;
+constexpr std::uint8_t  kTypeMmioWriteR  = 0x90;
+constexpr std::uint8_t  kTypeMmioReadR   = 0x91;
 
-void put_u16(std::uint8_t* p, std::uint16_t value) {
-    p[0] = static_cast<std::uint8_t>(value);
-    p[1] = static_cast<std::uint8_t>(value >> 8);
+constexpr std::uint8_t  kFlagHasErrBeat  = 0x04;
+constexpr std::size_t   kHeaderBytes     = 16;
+constexpr std::uint32_t kMaxPayload      = 1u << 20;
+constexpr std::size_t   kReadSlotCount   = 32; // >= 2 * MAX_OUTSTANDING
+constexpr std::uint64_t kCycleLimit      = 1'000'000'000ull;
+
+void put_u16(std::uint8_t* p, std::uint16_t v) {
+    p[0] = static_cast<std::uint8_t>(v);
+    p[1] = static_cast<std::uint8_t>(v >> 8);
 }
 
-void put_u32(std::uint8_t* p, std::uint32_t value) {
-    p[0] = static_cast<std::uint8_t>(value);
-    p[1] = static_cast<std::uint8_t>(value >> 8);
-    p[2] = static_cast<std::uint8_t>(value >> 16);
-    p[3] = static_cast<std::uint8_t>(value >> 24);
+void put_u32(std::uint8_t* p, std::uint32_t v) {
+    p[0] = static_cast<std::uint8_t>(v);
+    p[1] = static_cast<std::uint8_t>(v >> 8);
+    p[2] = static_cast<std::uint8_t>(v >> 16);
+    p[3] = static_cast<std::uint8_t>(v >> 24);
 }
 
 std::uint16_t get_u16(const std::uint8_t* p) {
     return static_cast<std::uint16_t>(p[0]) |
-           static_cast<std::uint16_t>(p[1]) << 8;
+           (static_cast<std::uint16_t>(p[1]) << 8);
 }
 
 std::uint32_t get_u32(const std::uint8_t* p) {
     return static_cast<std::uint32_t>(p[0]) |
-           static_cast<std::uint32_t>(p[1]) << 8 |
-           static_cast<std::uint32_t>(p[2]) << 16 |
-           static_cast<std::uint32_t>(p[3]) << 24;
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
 bool read_exact(int fd, void* data, std::size_t size) {
@@ -147,7 +115,7 @@ struct Message {
     std::vector<std::uint8_t> payload;
 };
 
-bool recv_message(int fd, Message& message) {
+bool recv_message(int fd, Message& msg) {
     std::uint8_t header[kHeaderBytes];
     if (!read_exact(fd, header, sizeof(header)))
         return false;
@@ -156,12 +124,12 @@ bool recv_message(int fd, Message& message) {
     const std::uint32_t length = get_u32(header + 12);
     if (length > kMaxPayload)
         return false;
-    message.type = header[4];
-    message.flags = header[5];
-    message.seq = get_u16(header + 6);
-    message.addr = get_u32(header + 8);
-    message.payload.resize(length);
-    return length == 0 || read_exact(fd, message.payload.data(), length);
+    msg.type = header[4];
+    msg.flags = header[5];
+    msg.seq = get_u16(header + 6);
+    msg.addr = get_u32(header + 8);
+    msg.payload.resize(length);
+    return length == 0 || read_exact(fd, msg.payload.data(), length);
 }
 
 struct PendingMmio {
@@ -190,69 +158,98 @@ public:
 
     PendingMmio pop_mmio() {
         PendingMmio req{};
-        {
-            std::lock_guard<std::mutex> lock(mmio_mutex_);
-            if (mmio_queue_.empty()) {
-                protocol_error_ = true;
-                return req;
-            }
-            req = mmio_queue_.front();
-            mmio_queue_.pop_front();
+        std::lock_guard<std::mutex> lock(mmio_mutex_);
+        if (mmio_queue_.empty()) {
+            protocol_error_ = true;
+            return req;
         }
+        req = mmio_queue_.front();
+        mmio_queue_.pop_front();
         return req;
     }
 
-    std::uint64_t read_memory(std::uint64_t address) {
-        for (auto it = burst_cache_.rbegin(); it != burst_cache_.rend(); ++it) {
-            if (address >= it->addr &&
-                address - it->addr <= it->data.size() &&
-                it->data.size() - (address - it->addr) >= 8) {
-                const std::size_t base = static_cast<std::size_t>(address - it->addr);
-                std::uint64_t value = 0;
-                for (int byte = 0; byte < 8; ++byte)
-                    value |= std::uint64_t{it->data[base + byte]} << (8 * byte);
-                return value;
-            }
-        }
-        const std::vector<std::uint8_t> data =
-            request_read(address, 8, kTypeRead, nullptr);
+    int read_burst(std::uint64_t address, std::uint32_t bytes,
+                   std::uint32_t beat_bytes, std::uint8_t& out_resp,
+                   std::uint32_t& out_err_beat) {
+        if (bytes == 0 || bytes > 4096 || beat_bytes == 0 || (bytes % beat_bytes) != 0)
+            fatal("invalid DMA read burst geometry");
+
+        std::vector<std::uint8_t> req_payload(4);
+        put_u32(req_payload.data(), bytes);
+        Message rsp = rpc_roundtrip(
+            kTypeReadA, static_cast<std::uint8_t>(beat_bytes),
+            static_cast<std::uint32_t>(address), req_payload, kTypeReadR);
+
+        out_resp = static_cast<std::uint8_t>(rsp.flags & 0x3u);
+        const bool has_err_beat = (rsp.flags & kFlagHasErrBeat) != 0;
+        const std::size_t expected_len =
+            static_cast<std::size_t>(bytes) + (has_err_beat ? 1u : 0u);
+        if (rsp.payload.size() != expected_len)
+            fatal("READ_R payload size mismatch");
+
+        out_err_beat = has_err_beat ? static_cast<std::uint32_t>(rsp.payload[bytes]) : 0u;
+        rsp.payload.resize(bytes);
+
+        const int slot = static_cast<int>(next_read_slot_++ & (kReadSlotCount - 1));
+        read_slots_[static_cast<std::size_t>(slot)] = std::move(rsp.payload);
+        return slot;
+    }
+
+    std::uint64_t read_word(int slot, std::uint32_t word_idx) const {
+        const auto& buf = read_slots_[static_cast<std::size_t>(slot) & (kReadSlotCount - 1)];
+        const std::size_t off = static_cast<std::size_t>(word_idx) * 8u;
+        if (off + 8u > buf.size())
+            return 0;
         std::uint64_t value = 0;
-        for (int byte = 0; byte < 8; ++byte)
-            value |= std::uint64_t{data[byte]} << (8 * byte);
+        for (int b = 0; b < 8; ++b)
+            value |= std::uint64_t{buf[off + static_cast<std::size_t>(b)]} << (8 * b);
         return value;
     }
 
-    void read_burst(std::uint64_t address, std::uint64_t bytes) {
-        if (bytes == 0 || bytes > kMaxPayload)
-            fatal("invalid DMA burst prefetch size");
-        std::vector<std::uint8_t> count(4);
-        for (int byte = 0; byte < 4; ++byte)
-            count[byte] = static_cast<std::uint8_t>(bytes >> (8 * byte));
-        PrefetchBurst entry{};
-        entry.addr = address;
-        entry.data = request_read(address, static_cast<std::uint32_t>(bytes),
-                                  kTypeReadBurst, &count);
-        burst_cache_.push_back(std::move(entry));
-        while (burst_cache_.size() > kMaxBurstCacheEntries)
-            burst_cache_.pop_front();
+    void stage_write_word(std::uint32_t word_idx, std::uint64_t data,
+                          std::uint8_t strobe) {
+        const std::size_t byte_off = static_cast<std::size_t>(word_idx) * 8u;
+        if (wr_data_.size() < byte_off + 8u)
+            wr_data_.resize(byte_off + 8u, 0);
+        if (wr_strb_.size() < static_cast<std::size_t>(word_idx) + 1u)
+            wr_strb_.resize(static_cast<std::size_t>(word_idx) + 1u, 0);
+        for (int b = 0; b < 8; ++b)
+            wr_data_[byte_off + static_cast<std::size_t>(b)] =
+                static_cast<std::uint8_t>(data >> (8 * b));
+        wr_strb_[word_idx] = strobe;
     }
 
-    void write_memory(std::uint64_t address, std::uint64_t data, std::uint8_t strobe) {
-        invalidate_burst_cache(address, 8);
-        std::vector<std::uint8_t> payload(8);
-        for (int byte = 0; byte < 8; ++byte)
-            payload[byte] = static_cast<std::uint8_t>(data >> (8 * byte));
-        send(kTypeWrite, strobe, 0, static_cast<std::uint32_t>(address), payload);
+    std::uint8_t commit_write_burst(std::uint64_t address, std::uint32_t bytes,
+                                    std::uint32_t beat_bytes) {
+        const std::size_t strb_bytes = static_cast<std::size_t>(bytes) / 8u;
+        if (bytes == 0 || bytes > 4096 || (bytes % 8u) != 0 ||
+            wr_data_.size() < bytes || wr_strb_.size() < strb_bytes) {
+            fatal("invalid DMA write burst staging state");
+        }
+
+        std::vector<std::uint8_t> req_payload(4u + bytes + strb_bytes);
+        put_u32(req_payload.data(), bytes);
+        std::memcpy(req_payload.data() + 4u, wr_data_.data(), bytes);
+        std::memcpy(req_payload.data() + 4u + bytes, wr_strb_.data(), strb_bytes);
+        wr_data_.clear();
+        wr_strb_.clear();
+
+        Message rsp = rpc_roundtrip(
+            kTypeWriteA, static_cast<std::uint8_t>(beat_bytes),
+            static_cast<std::uint32_t>(address), req_payload, kTypeWriteR);
+        if (!rsp.payload.empty())
+            fatal("WRITE_R must carry an empty payload");
+        return static_cast<std::uint8_t>(rsp.flags & 0x3u);
     }
 
     void send_mmio_rsp(std::uint16_t seq, bool is_write, std::uint32_t rdata,
                        std::uint8_t resp) {
         if (is_write) {
-            send(kTypeMmioWriteRsp, resp & 0x3u, seq, 0, {});
+            send(kTypeMmioWriteR, static_cast<std::uint8_t>(resp & 0x3u), seq, 0, {});
         } else {
             std::vector<std::uint8_t> payload(4);
             put_u32(payload.data(), rdata);
-            send(kTypeMmioReadRsp, resp & 0x3u, seq, 0, payload);
+            send(kTypeMmioReadR, static_cast<std::uint8_t>(resp & 0x3u), seq, 0, payload);
         }
     }
 
@@ -272,34 +269,30 @@ public:
     }
 
 private:
-    void fatal(const char* message) {
+    [[noreturn]] void fatal(const char* message) {
         std::fprintf(stderr, "remote_sim: %s\n", message);
         std::exit(EXIT_FAILURE);
     }
 
-    std::vector<std::uint8_t> request_read(
-        std::uint64_t address, std::uint32_t bytes, std::uint8_t type,
-        const std::vector<std::uint8_t>* request_payload) {
+    Message rpc_roundtrip(std::uint8_t req_type, std::uint8_t req_flags,
+                          std::uint32_t address,
+                          const std::vector<std::uint8_t>& req_payload,
+                          std::uint8_t expected_rsp_type) {
         const std::uint16_t seq = ++next_seq_;
         {
-            std::lock_guard<std::mutex> lock(read_mutex_);
-            read_seq_ = seq;
-            read_length_ = bytes;
-            read_ready_ = false;
-            read_data_.clear();
+            std::lock_guard<std::mutex> lock(rpc_mutex_);
+            rpc_seq_ = seq;
+            rpc_expected_type_ = expected_rsp_type;
+            rpc_ready_ = false;
+            rpc_rsp_ = Message{};
         }
-        send(type, 0, seq, static_cast<std::uint32_t>(address),
-             request_payload != nullptr ? *request_payload
-                                        : std::vector<std::uint8_t>{});
-        std::vector<std::uint8_t> data;
-        {
-            std::unique_lock<std::mutex> lock(read_mutex_);
-            read_cv_.wait(lock, [this] { return read_ready_ || failed(); });
-            if (!read_ready_)
-                fatal("connection lost while waiting for a read response");
-            data = read_data_;
-        }
-        return data;
+        send(req_type, req_flags, seq, address, req_payload);
+
+        std::unique_lock<std::mutex> lock(rpc_mutex_);
+        rpc_cv_.wait(lock, [this] { return rpc_ready_ || failed(); });
+        if (!rpc_ready_)
+            fatal("connection lost or protocol error while waiting for DMA response");
+        return std::move(rpc_rsp_);
     }
 
     void send(std::uint8_t type, std::uint8_t flags, std::uint16_t seq,
@@ -315,75 +308,73 @@ private:
             std::memcpy(packet.data() + kHeaderBytes, payload.data(), payload.size());
 
         std::lock_guard<std::mutex> lock(send_mutex_);
-        if (!send_exact(fd_, packet.data(), packet.size()))
+        if (!send_exact(fd_, packet.data(), packet.size())) {
             disconnected_ = true;
+            rpc_cv_.notify_all();
+        }
     }
 
     void receiver_loop() {
         while (running_.load()) {
-            Message message;
-            if (!recv_message(fd_, message)) {
+            Message msg;
+            if (!recv_message(fd_, msg)) {
                 if (running_.load())
                     disconnected_ = true;
-                read_cv_.notify_all();
+                rpc_cv_.notify_all();
                 break;
             }
-            switch (message.type) {
+            switch (msg.type) {
             case kTypeMmioWrite: {
-                if (message.payload.size() != 4) {
+                if (msg.payload.size() != 4) {
                     protocol_error_ = true;
                     break;
                 }
                 PendingMmio req{};
-                req.seq = message.seq;
-                req.addr = static_cast<std::uint16_t>(message.addr & 0xFFFFu);
-                req.wdata = get_u32(message.payload.data());
-                req.wstrb = static_cast<std::uint8_t>(message.flags & 0xFu);
+                req.seq = msg.seq;
+                req.addr = static_cast<std::uint16_t>(msg.addr & 0xFFFFu);
+                req.wdata = get_u32(msg.payload.data());
+                req.wstrb = static_cast<std::uint8_t>(msg.flags & 0xFu);
                 req.is_write = true;
-                {
-                    std::lock_guard<std::mutex> lock(mmio_mutex_);
-                    mmio_queue_.push_back(req);
-                }
+                std::lock_guard<std::mutex> lock(mmio_mutex_);
+                mmio_queue_.push_back(req);
                 break;
             }
             case kTypeMmioRead: {
-                if (!message.payload.empty()) {
+                if (!msg.payload.empty()) {
                     protocol_error_ = true;
                     break;
                 }
                 PendingMmio req{};
-                req.seq = message.seq;
-                req.addr = static_cast<std::uint16_t>(message.addr & 0xFFFFu);
+                req.seq = msg.seq;
+                req.addr = static_cast<std::uint16_t>(msg.addr & 0xFFFFu);
                 req.is_write = false;
-                {
-                    std::lock_guard<std::mutex> lock(mmio_mutex_);
-                    mmio_queue_.push_back(req);
-                }
+                std::lock_guard<std::mutex> lock(mmio_mutex_);
+                mmio_queue_.push_back(req);
                 break;
             }
-            case kTypeReadRsp:
-            case kTypeReadBurstRsp: {
-                std::lock_guard<std::mutex> lock(read_mutex_);
-                if (message.seq == read_seq_ &&
-                    message.payload.size() == read_length_) {
-                    read_data_ = message.payload;
-                    read_ready_ = true;
+            case kTypeReadR:
+            case kTypeWriteR: {
+                std::lock_guard<std::mutex> lock(rpc_mutex_);
+                if (!rpc_ready_ && msg.type == rpc_expected_type_ &&
+                    msg.seq == rpc_seq_) {
+                    rpc_rsp_ = std::move(msg);
+                    rpc_ready_ = true;
                 } else {
                     protocol_error_ = true;
                 }
-                read_cv_.notify_all();
+                rpc_cv_.notify_all();
                 break;
             }
             case kTypeQuit:
                 quit_ = true;
-                read_cv_.notify_all();
+                rpc_cv_.notify_all();
                 break;
             default:
                 protocol_error_ = true;
                 break;
             }
             if (protocol_error_.load()) {
-                read_cv_.notify_all();
+                rpc_cv_.notify_all();
                 break;
             }
         }
@@ -401,36 +392,30 @@ private:
     std::mutex mmio_mutex_;
     std::deque<PendingMmio> mmio_queue_;
 
-    std::mutex read_mutex_;
-    std::condition_variable read_cv_;
-    std::uint16_t read_seq_ = 0;
-    std::uint32_t read_length_ = 0;
-    std::vector<std::uint8_t> read_data_;
-    bool read_ready_ = false;
+    std::mutex rpc_mutex_;
+    std::condition_variable rpc_cv_;
+    std::uint16_t rpc_seq_ = 0;
+    std::uint8_t rpc_expected_type_ = 0;
+    bool rpc_ready_ = false;
+    Message rpc_rsp_;
 
-    struct PrefetchBurst {
-        std::uint64_t addr = 0;
-        std::vector<std::uint8_t> data;
-    };
-
-    static constexpr std::size_t kMaxBurstCacheEntries = 16;
-
-    void invalidate_burst_cache(std::uint64_t address, std::uint64_t bytes) {
-        const std::uint64_t write_end = address + bytes;
-        for (auto it = burst_cache_.begin(); it != burst_cache_.end();) {
-            const std::uint64_t entry_end = it->addr + it->data.size();
-            const bool overlaps = (address < entry_end) && (it->addr < write_end);
-            if (overlaps)
-                it = burst_cache_.erase(it);
-            else
-                ++it;
-        }
-    }
-
-    std::deque<PrefetchBurst> burst_cache_;
+    std::array<std::vector<std::uint8_t>, kReadSlotCount> read_slots_;
+    std::uint32_t next_read_slot_ = 0;
+    std::vector<std::uint8_t> wr_data_;
+    std::vector<std::uint8_t> wr_strb_;
 };
 
 RemoteServer* g_server = nullptr;
+
+struct MmioBridgeState {
+    bool in_flight = false;
+    PendingMmio current{};
+    bool dut_busy = false;
+    std::uint64_t busy_cycles_since_mmio = 0;
+    std::uint64_t poll_interval = 128;
+};
+
+MmioBridgeState g_mmio;
 
 void tick(Vbnn_sim_top& dut) {
     dut.clock = 0;
@@ -439,212 +424,6 @@ void tick(Vbnn_sim_top& dut) {
     dut.eval();
     dut.clock = 0;
     dut.eval();
-}
-
-// ---------------------------------------------------------------------------
-// Performance probes
-// ---------------------------------------------------------------------------
-// Each probe is a name, a description and a predicate over the current DUT
-// state. The main loop samples every probe once per simulated cycle, after the
-// clock edge, and tracks:
-//   active     cycles where the predicate was true
-//   starts     number of 0 -> 1 transitions
-//   avg-run    active / starts (mean run length)
-//   longest    longest consecutive active run
-//
-// ProbeContext exposes the top-level DUT ports and the Verilator root instance,
-// so probes can also read internal RTL signals (context.dut.rootp->..., using
-// the mangled names listed in build/Vbnn_sim_top___024root.h) when a top-level
-// port is not enough. Predicates may capture mutable state when a probe needs
-// more than level/edge tracking.
-//
-// State probes sample an internal FSM state register once per cycle and build a
-// per-state cycle histogram. They answer "how is this module spending its
-// cycles" faster than adding one level probe per state.
-//
-// To add a probe, append one entry in register_probes(). To remove a probe,
-// delete its entry. Neither change touches the main loop.
-
-struct ProbeContext {
-    const Vbnn_sim_top& dut;
-    std::uint64_t cycle;
-};
-
-struct ProbeStats {
-    std::uint64_t active_cycles = 0;
-    std::uint64_t activations = 0;
-    std::uint64_t longest_run = 0;
-    std::uint64_t current_run = 0;
-    std::uint64_t reported_active = 0;
-    std::uint64_t reported_activations = 0;
-    bool active = false;
-};
-
-struct Probe {
-    const char* name;
-    const char* description;
-    std::function<bool(const ProbeContext&)> predicate;
-    ProbeStats stats;
-};
-
-struct StateProbe {
-    const char* name;
-    std::function<int(const ProbeContext&)> state_of;
-    const char* const* state_names;
-    int state_count;
-    std::vector<std::uint64_t> cycles;
-    std::vector<std::uint64_t> reported_cycles;
-};
-
-class ProbeSet {
-public:
-    void add(const char* name, const char* description,
-             std::function<bool(const ProbeContext&)> predicate) {
-        probes_.push_back(Probe{name, description, std::move(predicate), ProbeStats{}});
-    }
-
-    template <std::size_t N>
-    void add_state(const char* name, std::function<int(const ProbeContext&)> state_of,
-                   const char* const (&state_names)[N]) {
-        state_probes_.push_back(StateProbe{name, std::move(state_of), state_names,
-                                           static_cast<int>(N),
-                                           std::vector<std::uint64_t>(N, 0),
-                                           std::vector<std::uint64_t>(N, 0)});
-    }
-
-    void sample(const ProbeContext& context) {
-        for (Probe& probe : probes_) {
-            const bool active = probe.predicate(context);
-            ProbeStats& stats = probe.stats;
-            if (active) {
-                ++stats.active_cycles;
-                ++stats.current_run;
-                if (!stats.active)
-                    ++stats.activations;
-                if (stats.current_run > stats.longest_run)
-                    stats.longest_run = stats.current_run;
-            } else {
-                stats.current_run = 0;
-            }
-            stats.active = active;
-        }
-        for (StateProbe& probe : state_probes_) {
-            const int state = probe.state_of(context);
-            if (state < 0)
-                continue;
-            const int index = state < probe.state_count ? state : probe.state_count - 1;
-            ++probe.cycles[index];
-        }
-    }
-
-    // Periodic delta: level probes in "name=+active/+starts" form, state probes
-    // in "name{STATE=+cycles,...}" form.
-    void print_delta(std::uint64_t cycles) {
-        std::printf("[probe] %llu cycles:", static_cast<unsigned long long>(cycles));
-        for (Probe& probe : probes_) {
-            ProbeStats& stats = probe.stats;
-            const std::uint64_t active = stats.active_cycles - stats.reported_active;
-            const std::uint64_t starts =
-                stats.activations - stats.reported_activations;
-            std::printf(" %s=+%llu/+%llu", probe.name,
-                        static_cast<unsigned long long>(active),
-                        static_cast<unsigned long long>(starts));
-            stats.reported_active = stats.active_cycles;
-            stats.reported_activations = stats.activations;
-        }
-        std::printf("\n");
-        if (state_probes_.empty())
-            return;
-        std::printf("[state] %llu cycles:", static_cast<unsigned long long>(cycles));
-        for (StateProbe& probe : state_probes_) {
-            std::printf(" %s{", probe.name);
-            bool first = true;
-            for (int i = 0; i < probe.state_count; ++i) {
-                const std::uint64_t delta = probe.cycles[i] - probe.reported_cycles[i];
-                probe.reported_cycles[i] = probe.cycles[i];
-                if (delta == 0)
-                    continue;
-                std::printf("%s%s=+%llu", first ? "" : ",", probe.state_names[i],
-                            static_cast<unsigned long long>(delta));
-                first = false;
-            }
-            std::printf("}");
-        }
-        std::printf("\n");
-    }
-
-    void print_summary(std::uint64_t cycles) const {
-        if (!probes_.empty()) {
-            std::printf("remote_sim: performance probes (%llu cycles)\n",
-                        static_cast<unsigned long long>(cycles));
-            std::printf("  %-18s %12s %9s %9s %10s %10s  %s\n", "probe", "active",
-                        "active%", "starts", "avg-run", "longest", "description");
-            for (const Probe& probe : probes_) {
-                const ProbeStats& stats = probe.stats;
-                const double share = cycles == 0
-                                         ? 0.0
-                                         : 100.0 * static_cast<double>(stats.active_cycles) /
-                                               static_cast<double>(cycles);
-                const std::uint64_t average =
-                    stats.activations == 0 ? 0 : stats.active_cycles / stats.activations;
-                std::printf("  %-18s %12llu %8.2f%% %9llu %10llu %10llu  %s\n",
-                            probe.name,
-                            static_cast<unsigned long long>(stats.active_cycles), share,
-                            static_cast<unsigned long long>(stats.activations),
-                            static_cast<unsigned long long>(average),
-                            static_cast<unsigned long long>(stats.longest_run),
-                            probe.description);
-            }
-        }
-        if (!state_probes_.empty()) {
-            std::printf("remote_sim: FSM state cycles (%llu cycles)\n",
-                        static_cast<unsigned long long>(cycles));
-            for (const StateProbe& probe : state_probes_) {
-                std::printf("  %-22s", probe.name);
-                bool any = false;
-                for (int i = 0; i < probe.state_count; ++i) {
-                    if (probe.cycles[i] == 0)
-                        continue;
-                    const double share = cycles == 0
-                                             ? 0.0
-                                             : 100.0 * static_cast<double>(probe.cycles[i]) /
-                                                   static_cast<double>(cycles);
-                    std::printf(" %s=%llu(%.1f%%)", probe.state_names[i],
-                                static_cast<unsigned long long>(probe.cycles[i]), share);
-                    any = true;
-                }
-                if (!any)
-                    std::printf(" (never active)");
-                std::printf("\n");
-            }
-        }
-    }
-
-private:
-    std::vector<Probe> probes_;
-    std::vector<StateProbe> state_probes_;
-};
-
-// ---- probe table: top-level port probes (version-agnostic for v2 / v3) ----
-void register_probes(ProbeSet& probes) {
-    probes.add("busy", "core or DMA busy",
-               [](const ProbeContext& context) { return context.dut.busy_out != 0; });
-    probes.add("cmd_active", "MMIO transaction in flight",
-               [](const ProbeContext& context) {
-                   return context.dut.command_active != 0;
-               });
-    probes.add("cmd_done", "command completion pulse",
-               [](const ProbeContext& context) {
-                   return context.dut.cmd_done_out != 0;
-               });
-    probes.add("cmd_error", "command/AXI error indicator",
-               [](const ProbeContext& context) {
-                   return context.dut.cmd_error_out != 0;
-               });
-    probes.add("idle", "no MMIO and no DMA/core work",
-               [](const ProbeContext& context) {
-                   return context.dut.busy_out == 0 && context.dut.command_active == 0;
-               });
 }
 
 int listen_on_loopback(std::uint16_t port) {
@@ -683,18 +462,6 @@ std::uint16_t parse_port(const char* text) {
     return static_cast<std::uint16_t>(value);
 }
 
-void print_usage(const char* program) {
-    std::fprintf(
-        stderr,
-        "usage: %s [--port N] [--mmio-poll-cycles N] [--no-probes] [--probe-interval N]\n"
-        "  --port N             TCP port to listen on (default 12345)\n"
-        "  --mmio-poll-cycles N busy cycles between serviced MMIO polls (default 128)\n"
-        "  --no-probes          disable cycle probes and the final report\n"
-        "  --probe-interval N   print probe deltas every N cycles\n"
-        "  +ddr_profile=NAME    DDR model preset (ideal|ddr4_zu3eg) and +ddr_* overrides\n",
-        program);
-}
-
 std::uint64_t parse_positive(const char* text, const char* option) {
     char* end = nullptr;
     const unsigned long long value = std::strtoull(text, &end, 10);
@@ -706,15 +473,15 @@ std::uint64_t parse_positive(const char* text, const char* option) {
     return static_cast<std::uint64_t>(value);
 }
 
-struct MmioBridgeState {
-    bool in_flight = false;
-    PendingMmio current{};
-    bool dut_busy = false;
-    std::uint64_t busy_cycles_since_mmio = 0;
-    std::uint64_t poll_interval = 128;
-};
-
-MmioBridgeState g_mmio;
+void print_usage(const char* program) {
+    std::fprintf(
+        stderr,
+        "usage: %s [--port N] [--mmio-poll-cycles N] [+ddr_profile=...]\n"
+        "  --port N             TCP port to listen on (default 12345)\n"
+        "  --mmio-poll-cycles N busy cycles between serviced MMIO polls (default 128)\n"
+        "  +ddr_profile=NAME    DDR model preset (ideal|ddr4_zu3eg) and +ddr_* overrides\n",
+        program);
+}
 
 } // namespace
 
@@ -748,59 +515,64 @@ extern "C" void mmio_resp_put(int is_write, unsigned int rdata, unsigned int res
                             static_cast<std::uint8_t>(resp));
 }
 
-extern "C" unsigned long long data_read(unsigned long long address) {
+extern "C" int data_read_burst(unsigned long long address, unsigned int bytes,
+                               unsigned int beat_bytes, unsigned char* resp,
+                               unsigned int* err_beat) {
+    if (g_server == nullptr) {
+        *resp = 0;
+        *err_beat = 0;
+        return 0;
+    }
+    std::uint8_t r = 0;
+    std::uint32_t eb = 0;
+    const int slot = g_server->read_burst(address, bytes, beat_bytes, r, eb);
+    *resp = r;
+    *err_beat = eb;
+    return slot;
+}
+
+extern "C" unsigned long long data_read_word(int slot, unsigned int word_idx) {
+    return g_server != nullptr ? g_server->read_word(slot, word_idx) : 0ull;
+}
+
+extern "C" void data_write_word(unsigned int word_idx, unsigned long long data,
+                                unsigned char strobe) {
+    if (g_server != nullptr)
+        g_server->stage_write_word(word_idx, data, static_cast<std::uint8_t>(strobe));
+}
+
+extern "C" unsigned char data_write_commit(unsigned long long address,
+                                           unsigned int bytes,
+                                           unsigned int beat_bytes) {
     if (g_server == nullptr)
         return 0;
-    return g_server->read_memory(address);
-}
-
-extern "C" void data_read_burst(unsigned long long address,
-                                unsigned long long bytes) {
-    if (g_server != nullptr)
-        g_server->read_burst(address, bytes);
-}
-
-extern "C" void data_write(unsigned long long address, unsigned long long data,
-                           unsigned char strobe) {
-    if (g_server != nullptr)
-        g_server->write_memory(address, data, static_cast<std::uint8_t>(strobe));
+    return g_server->commit_write_burst(address, bytes, beat_bytes);
 }
 
 int main(int argc, char** argv) {
     std::uint16_t port = 12345;
-    bool probes_enabled = true;
-    std::uint64_t probe_interval = 0;
     std::uint64_t mmio_poll_cycles = 128;
     for (int i = 1; i < argc; ++i) {
-        const std::string argument = argv[i];
-        if (argument == "-h" || argument == "--help") {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
-        } else if (argument == "--port") {
+        } else if (arg == "--port") {
             if (++i >= argc) {
                 std::fprintf(stderr, "remote_sim: --port requires a value\n");
                 return 2;
             }
             port = parse_port(argv[i]);
-        } else if (argument == "--mmio-poll-cycles") {
+        } else if (arg == "--mmio-poll-cycles") {
             if (++i >= argc) {
-                std::fprintf(stderr,
-                             "remote_sim: --mmio-poll-cycles requires a value\n");
+                std::fprintf(stderr, "remote_sim: --mmio-poll-cycles requires a value\n");
                 return 2;
             }
             mmio_poll_cycles = parse_positive(argv[i], "--mmio-poll-cycles");
-        } else if (argument == "--no-probes") {
-            probes_enabled = false;
-        } else if (argument == "--probe-interval") {
-            if (++i >= argc) {
-                std::fprintf(stderr, "remote_sim: --probe-interval requires a value\n");
-                return 2;
-            }
-            probe_interval = parse_positive(argv[i], "--probe-interval");
-        } else if (!argument.empty() && argument[0] == '+') {
-            // Forward Verilator plusargs (e.g. +rd_latency=30) to VerilatedContext.
+        } else if (!arg.empty() && arg[0] == '+') {
+            // Forward Verilator plusargs (e.g. +ddr_profile=ddr4_zu3eg).
         } else {
-            std::fprintf(stderr, "remote_sim: unknown argument '%s'\n", argument.c_str());
+            std::fprintf(stderr, "remote_sim: unknown argument '%s'\n", arg.c_str());
             print_usage(argv[0]);
             return 2;
         }
@@ -816,7 +588,7 @@ int main(int argc, char** argv) {
 
     sockaddr_in peer{};
     socklen_t peer_length = sizeof(peer);
-    int fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    const int fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_length);
     ::close(listen_fd);
     if (fd < 0) {
         std::perror("remote_sim: accept");
@@ -843,31 +615,19 @@ int main(int argc, char** argv) {
     dut.reset = 0;
     dut.eval();
 
-    ProbeSet probes;
-    if (probes_enabled)
-        register_probes(probes);
-
     std::uint64_t cycles = 0;
-    std::uint64_t next_probe_report = probe_interval;
-    std::uint64_t host_wait_ns = 0;
     const auto wall_start = std::chrono::steady_clock::now();
     while (!context.gotFinish() && cycles < kCycleLimit) {
         if (server.failed())
             break;
 
-        // Do not advance simulation time while the SoC has no work and no MMIO
-        // request is pending. This keeps cycle counts independent of host/TCP jitter.
-        const auto wait_start = std::chrono::steady_clock::now();
+        // Pause simulated time when the SoC and MMIO bridge are completely idle.
         while (!dut.busy_out && !dut.command_active && !g_mmio.in_flight &&
                !server.has_mmio() && !server.quit_requested()) {
             if (server.failed())
                 break;
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
-        host_wait_ns += static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - wait_start)
-                .count());
         if (server.failed())
             break;
 
@@ -883,14 +643,6 @@ int main(int argc, char** argv) {
                          : 0;
         tick(dut);
         ++cycles;
-
-        if (probes_enabled) {
-            probes.sample(ProbeContext{dut, cycles});
-            if (probe_interval != 0 && cycles >= next_probe_report) {
-                probes.print_delta(cycles);
-                next_probe_report += probe_interval;
-            }
-        }
     }
     const auto wall_end = std::chrono::steady_clock::now();
 
@@ -900,28 +652,16 @@ int main(int argc, char** argv) {
     g_server = nullptr;
     dut.final();
 
-    int status = 1;
     if (context.gotFinish()) {
-        std::printf("remote_sim: finished after %llu cycles\n",
-                    static_cast<unsigned long long>(cycles));
-        status = 0;
-    } else if (server.failed()) {
+        const double wall_s = std::chrono::duration<double>(wall_end - wall_start).count();
+        std::printf("remote_sim: finished after %llu cycles (%.3f s, %.0f cycles/s)\n",
+                    static_cast<unsigned long long>(cycles), wall_s,
+                    wall_s > 0.0 ? static_cast<double>(cycles) / wall_s : 0.0);
+        return 0;
+    }
+    if (server.failed())
         std::fprintf(stderr, "remote_sim: connection or protocol failure\n");
-    } else {
+    else
         std::fprintf(stderr, "remote_sim: cycle limit reached\n");
-    }
-
-    if (probes_enabled) {
-        probes.print_summary(cycles);
-        const double wall_seconds =
-            std::chrono::duration<double>(wall_end - wall_start).count();
-        const double wait_seconds = static_cast<double>(host_wait_ns) * 1e-9;
-        std::printf("remote_sim: %.3f s wall, %.0f cycles/s, %.3f s host wait (%.1f%%)\n",
-                    wall_seconds,
-                    wall_seconds > 0.0 ? static_cast<double>(cycles) / wall_seconds : 0.0,
-                    wait_seconds,
-                    wall_seconds > 0.0 ? 100.0 * wait_seconds / wall_seconds : 0.0);
-    }
-
-    return status;
+    return 1;
 }

@@ -37,21 +37,27 @@
 #define REMOTE_MIN_MEM       (8ull << 20)
 #define REMOTE_MAX_MEM       (3ull << 30)
 
-/* TCP RPC 协议常量（对应 hw/sim/remote_sim） */
+/* TCP RPC 协议常量（对应 hw/sim/remote_sim/PROTOCOL.md） */
 #define REMOTE_MAGIC         0x424E4E53u
-#define TYPE_READ            0x02u
-#define TYPE_WRITE           0x03u
+#define TYPE_READ_A          0x02u
+#define TYPE_WRITE_A         0x03u
 #define TYPE_QUIT            0x04u
-#define TYPE_READ_BURST      0x05u
 #define TYPE_MMIO_WRITE      0x10u
 #define TYPE_MMIO_READ       0x11u
-#define TYPE_READ_RSP        0x81u
-#define TYPE_QUIT_ACK        0x83u
-#define TYPE_READ_BURST_RSP  0x85u
+#define TYPE_READ_R          0x82u
+#define TYPE_WRITE_R         0x83u
+#define TYPE_QUIT_ACK        0x84u
 #define TYPE_MMIO_WRITE_RSP  0x90u
 #define TYPE_MMIO_READ_RSP   0x91u
+
+#define AXI_RESP_OKAY        0x00u
+#define AXI_RESP_SLVERR      0x02u
+#define AXI_RESP_DECERR      0x03u
+#define FLAG_HAS_ERR_BEAT    0x04u
+
 #define HEADER_BYTES         16u
-#define MAX_MSG_PAYLOAD      8u
+#define MAX_BURST_BYTES      4096u
+#define MAX_MSG_PAYLOAD      (4u + MAX_BURST_BYTES + MAX_BURST_BYTES / 8u)
 
 typedef struct FreeBlock {
     size_t offset;
@@ -167,32 +173,114 @@ static int recv_msg(int fd, RpcMsg* msg) {
     return msg->length == 0 || recv_exact(fd, msg->payload, msg->length);
 }
 
+static void fill_err_pattern(uint8_t* dst, size_t n) {
+    static const uint8_t kPat[4] = { 0xEFu, 0xBEu, 0xADu, 0xDEu };
+    for (size_t i = 0; i < n; i++)
+        dst[i] = kPat[i & 3u];
+}
+
+/*
+ * 校验 DMA 突发区间 [addr, addr + bytes) 的合法性：
+ *   - 越出物理映射范围 [REMOTE_ADDR_START, ctx->memory_size) -> DECERR (3)
+ *   - 落入或跨入未分配/已释放的空闲区 (ctx->free_list)        -> SLVERR (2)
+ * 若突发起始合法但后半段跨入非法区，自动计算首个出错拍 err_beat。
+ */
+static void check_dma_range(Q1_TransportCtx ctx, uint64_t addr, uint32_t bytes,
+                            uint32_t beat_bytes, uint8_t* out_resp,
+                            uint32_t* out_err_beat) {
+    *out_resp = AXI_RESP_OKAY;
+    *out_err_beat = 0u;
+
+    if (addr < REMOTE_ADDR_START || addr >= ctx->memory_size) {
+        *out_resp = AXI_RESP_DECERR;
+        return;
+    }
+
+    uint64_t end = addr + (uint64_t)bytes;
+    uint64_t bad_rel = (uint64_t)bytes;
+    uint8_t resp = AXI_RESP_OKAY;
+
+    for (const FreeBlock* blk = ctx->free_list; blk != NULL; blk = blk->next) {
+        uint64_t b_start = (uint64_t)blk->offset;
+        uint64_t b_end   = b_start + (uint64_t)blk->size;
+        if (b_end <= addr)
+            continue;
+        if (b_start >= end)
+            break;
+        uint64_t overlap = (addr > b_start) ? addr : b_start;
+        bad_rel = overlap - addr;
+        resp = AXI_RESP_SLVERR;
+        break;
+    }
+
+    if (resp == AXI_RESP_OKAY && bytes > ctx->memory_size - addr) {
+        bad_rel = ctx->memory_size - addr;
+        resp = AXI_RESP_DECERR;
+    }
+
+    if (resp != AXI_RESP_OKAY) {
+        *out_resp = resp;
+        *out_err_beat = (beat_bytes > 0u) ? (uint32_t)(bad_rel / beat_bytes) : 0u;
+    }
+}
+
 static int serve_axi_mem(Q1_TransportCtx ctx, const RpcMsg* msg) {
-    if (msg->type == TYPE_READ) {
-        if (msg->addr > ctx->memory_size || ctx->memory_size - msg->addr < 8u)
-            return 0;
-        return send_msg(ctx->fd, TYPE_READ_RSP, 0, msg->seq, msg->addr,
-                        ctx->dev_memory + msg->addr, 8u);
-    }
-    if (msg->type == TYPE_WRITE) {
-        if (msg->length != 8u || msg->addr > ctx->memory_size ||
-            ctx->memory_size - msg->addr < 8u)
-            return 0;
-        for (int b = 0; b < 8; b++) {
-            if (msg->flags & (1u << b))
-                ctx->dev_memory[msg->addr + (uint32_t)b] = msg->payload[b];
-        }
-        return 1;
-    }
-    if (msg->type == TYPE_READ_BURST) {
+    if (msg->type == TYPE_READ_A) {
         if (msg->length != 4u)
             return 0;
         uint32_t bytes = get_u32(msg->payload);
-        if (bytes == 0 || msg->addr > ctx->memory_size ||
-            ctx->memory_size - msg->addr < bytes)
+        uint32_t beat_bytes = msg->flags;
+        if (bytes == 0u || bytes > MAX_BURST_BYTES ||
+            beat_bytes == 0u || (bytes % beat_bytes) != 0u) {
             return 0;
-        return send_msg(ctx->fd, TYPE_READ_BURST_RSP, 0, msg->seq, msg->addr,
-                        ctx->dev_memory + msg->addr, bytes);
+        }
+
+        uint8_t resp = AXI_RESP_OKAY;
+        uint32_t err_beat = 0u;
+        check_dma_range(ctx, (uint64_t)msg->addr, bytes, beat_bytes, &resp, &err_beat);
+        if (resp == AXI_RESP_OKAY) {
+            return send_msg(ctx->fd, TYPE_READ_R, AXI_RESP_OKAY, msg->seq, msg->addr,
+                            ctx->dev_memory + msg->addr, bytes);
+        }
+
+        uint8_t out[MAX_BURST_BYTES + 1u];
+        uint32_t good_bytes = err_beat * beat_bytes;
+        if (good_bytes > 0u)
+            memcpy(out, ctx->dev_memory + msg->addr, good_bytes);
+        fill_err_pattern(out + good_bytes, bytes - good_bytes);
+
+        uint8_t rsp_flags = resp;
+        uint32_t rsp_len = bytes;
+        if (err_beat > 0u) {
+            rsp_flags |= FLAG_HAS_ERR_BEAT;
+            out[bytes] = (uint8_t)err_beat;
+            rsp_len = bytes + 1u;
+        }
+        return send_msg(ctx->fd, TYPE_READ_R, rsp_flags, msg->seq, msg->addr, out, rsp_len);
+    }
+    if (msg->type == TYPE_WRITE_A) {
+        if (msg->length < 4u)
+            return 0;
+        uint32_t bytes = get_u32(msg->payload);
+        uint32_t beat_bytes = msg->flags;
+        uint32_t strb_bytes = bytes / 8u;
+        if (bytes == 0u || bytes > MAX_BURST_BYTES || (bytes % 8u) != 0u ||
+            msg->length != 4u + bytes + strb_bytes) {
+            return 0;
+        }
+
+        uint8_t resp = AXI_RESP_OKAY;
+        uint32_t err_beat = 0u;
+        check_dma_range(ctx, (uint64_t)msg->addr, bytes, beat_bytes, &resp, &err_beat);
+        if (resp == AXI_RESP_OKAY) {
+            const uint8_t* data = msg->payload + 4u;
+            const uint8_t* strb = msg->payload + 4u + bytes;
+            for (uint32_t i = 0; i < bytes; i++) {
+                if ((strb[i >> 3] >> (i & 7u)) & 1u)
+                    ctx->dev_memory[msg->addr + i] = data[i];
+            }
+        }
+        return send_msg(ctx->fd, TYPE_WRITE_R, resp, msg->seq, msg->addr, NULL, 0u);
     }
     return 0;
 }

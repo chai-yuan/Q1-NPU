@@ -57,18 +57,24 @@ std::size_t g_initial_memory_size = 0;
 std::uint32_t g_v3_insn_addr = 0;
 std::filesystem::path g_instructions_path;
 
+constexpr std::size_t kReadSlotCount = 32;
+constexpr std::uint8_t kAxiRespOkay = 0;
+constexpr std::uint8_t kAxiRespDecErr = 3;
+
+std::array<std::vector<std::uint8_t>, kReadSlotCount> g_read_slots;
+std::uint32_t g_next_read_slot = 0;
+std::vector<std::uint8_t> g_wr_data;
+std::vector<std::uint8_t> g_wr_strb;
+
 [[noreturn]] void dpi_fatal(const std::string& message) {
     std::fprintf(stderr, "simple_test_main: %s\n", message.c_str());
     std::exit(EXIT_FAILURE);
 }
 
-[[noreturn]] void dpi_range_fatal(const char* operation, std::uint64_t address) {
-    char message[160];
-    std::snprintf(message, sizeof(message),
-                  "%s out of range at 0x%llx (memory capacity %zu bytes)",
-                  operation, static_cast<unsigned long long>(address),
-                  g_memory.size());
-    dpi_fatal(message);
+void fill_poison(std::uint8_t* dst, std::size_t n) {
+    static constexpr std::uint8_t kPat[4] = {0xEF, 0xBE, 0xAD, 0xDE};
+    for (std::size_t i = 0; i < n; ++i)
+        dst[i] = kPat[i & 3u];
 }
 
 std::string hex_value(std::uint64_t value) {
@@ -469,43 +475,90 @@ extern "C" void mmio_resp_put(int is_write, unsigned int rdata, unsigned int res
     g_driver.on_response(is_write != 0, rdata, resp);
 }
 
-extern "C" unsigned long long data_read(unsigned long long address) {
-    if ((address & 7ull) != 0)
-        dpi_fatal("data_read() address is not 8-byte aligned");
-    if (address < g_data_base)
-        dpi_range_fatal("data_read() below data_base", address);
-    const std::uint64_t offset = address - g_data_base;
-    if (!range_ok(offset, 8))
-        dpi_range_fatal("data_read()", offset);
+extern "C" int data_read_burst(unsigned long long address, unsigned int bytes,
+                               unsigned int beat_bytes, unsigned char* resp,
+                               unsigned int* err_beat) {
+    const int slot = static_cast<int>(g_next_read_slot++ & (kReadSlotCount - 1));
+    auto& buf = g_read_slots[static_cast<std::size_t>(slot)];
+    buf.resize(bytes);
 
+    if (address < g_data_base || beat_bytes == 0) {
+        fill_poison(buf.data(), bytes);
+        *resp = kAxiRespDecErr;
+        *err_beat = 0;
+        return slot;
+    }
+    const std::uint64_t offset = address - g_data_base;
+    if (range_ok(offset, bytes)) {
+        std::copy_n(g_memory.begin() + static_cast<std::ptrdiff_t>(offset),
+                    bytes, buf.begin());
+        *resp = kAxiRespOkay;
+        *err_beat = 0;
+        return slot;
+    }
+
+    const std::uint64_t valid_bytes =
+        offset < g_memory.size() ? std::min<std::uint64_t>(bytes, g_memory.size() - offset) : 0;
+    const std::uint64_t first_bad_beat = valid_bytes / beat_bytes;
+    const std::size_t good_prefix = static_cast<std::size_t>(first_bad_beat * beat_bytes);
+    if (good_prefix > 0) {
+        std::copy_n(g_memory.begin() + static_cast<std::ptrdiff_t>(offset),
+                    good_prefix, buf.begin());
+    }
+    fill_poison(buf.data() + good_prefix, bytes - good_prefix);
+    *resp = kAxiRespDecErr;
+    *err_beat = static_cast<unsigned int>(first_bad_beat);
+    return slot;
+}
+
+extern "C" unsigned long long data_read_word(int slot, unsigned int word_idx) {
+    const auto& buf = g_read_slots[static_cast<std::size_t>(slot) & (kReadSlotCount - 1)];
+    const std::size_t off = static_cast<std::size_t>(word_idx) * 8u;
+    if (off + 8u > buf.size())
+        return 0;
     std::uint64_t value = 0;
     for (int b = 0; b < 8; ++b)
-        value |= std::uint64_t{g_memory[offset + b]} << (8 * b);
+        value |= std::uint64_t{buf[off + static_cast<std::size_t>(b)]} << (8 * b);
     return value;
 }
 
-extern "C" void data_read_burst(unsigned long long address,
-                                unsigned long long bytes) {
-    if (address < g_data_base || !range_ok(address - g_data_base, bytes))
-        dpi_range_fatal("data_read_burst()", address);
+extern "C" void data_write_word(unsigned int word_idx, unsigned long long data,
+                                unsigned char strobe) {
+    const std::size_t byte_off = static_cast<std::size_t>(word_idx) * 8u;
+    if (g_wr_data.size() < byte_off + 8u)
+        g_wr_data.resize(byte_off + 8u, 0);
+    if (g_wr_strb.size() < static_cast<std::size_t>(word_idx) + 1u)
+        g_wr_strb.resize(static_cast<std::size_t>(word_idx) + 1u, 0);
+    for (int b = 0; b < 8; ++b)
+        g_wr_data[byte_off + static_cast<std::size_t>(b)] =
+            static_cast<std::uint8_t>(data >> (8 * b));
+    g_wr_strb[word_idx] = strobe;
 }
 
-extern "C" void data_write(unsigned long long address, unsigned long long data,
-                           unsigned char strobe) {
-    if ((address & 7ull) != 0)
-        dpi_fatal("data_write() address is not 8-byte aligned");
-    if (address < g_data_base)
-        dpi_range_fatal("data_write() below data_base", address);
+extern "C" unsigned char data_write_commit(unsigned long long address,
+                                           unsigned int bytes,
+                                           unsigned int beat_bytes) {
+    (void)beat_bytes;
+    const std::size_t strb_bytes = static_cast<std::size_t>(bytes) / 8u;
+    if (bytes == 0 || (bytes % 8u) != 0 ||
+        g_wr_data.size() < bytes || g_wr_strb.size() < strb_bytes) {
+        dpi_fatal("data_write_commit() invalid burst staging state");
+    }
+    if (address < g_data_base || !range_ok(address - g_data_base, bytes)) {
+        g_wr_data.clear();
+        g_wr_strb.clear();
+        return kAxiRespDecErr;
+    }
     const std::uint64_t offset = address - g_data_base;
-    if (!range_ok(offset, 8))
-        dpi_range_fatal("data_write()", offset);
-
-    for (int b = 0; b < 8; ++b) {
-        if (strobe & (1u << b))
-            g_memory[offset + b] = static_cast<std::uint8_t>(data >> (8 * b));
+    for (std::size_t i = 0; i < bytes; ++i) {
+        if ((g_wr_strb[i >> 3] >> (i & 7u)) & 1u)
+            g_memory[static_cast<std::size_t>(offset) + i] = g_wr_data[i];
     }
     g_highest_write_end = std::max(
-        g_highest_write_end, static_cast<std::uint64_t>(offset + 8));
+        g_highest_write_end, static_cast<std::uint64_t>(offset + bytes));
+    g_wr_data.clear();
+    g_wr_strb.clear();
+    return kAxiRespOkay;
 }
 
 struct Options {

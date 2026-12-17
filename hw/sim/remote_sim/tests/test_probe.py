@@ -21,17 +21,19 @@ from pathlib import Path
 MAGIC = 0x424E4E53
 HEADER = struct.Struct("<IBBHII")
 
-TYPE_READ = 0x02
-TYPE_WRITE = 0x03
+TYPE_READ_A = 0x02
+TYPE_WRITE_A = 0x03
 TYPE_QUIT = 0x04
-TYPE_READ_BURST = 0x05
 TYPE_MMIO_WRITE = 0x10
 TYPE_MMIO_READ = 0x11
-TYPE_READ_RSP = 0x81
-TYPE_QUIT_ACK = 0x83
-TYPE_READ_BURST_RSP = 0x85
+TYPE_READ_R = 0x82
+TYPE_WRITE_R = 0x83
+TYPE_QUIT_ACK = 0x84
 TYPE_MMIO_WRITE_RSP = 0x90
 TYPE_MMIO_READ_RSP = 0x91
+
+AXI_RESP_OKAY = 0x00
+AXI_RESP_DECERR = 0x03
 
 REG_CTRL_STATUS = 0x00
 REG_CYCLE_CNT = 0x04
@@ -122,7 +124,7 @@ class ProbeSession:
         self.seq = 1
         self.port = self._pick_port()
         self.stdout_text = ""
-        cmd = [str(sim_bin), "--port", str(self.port), "--no-probes"]
+        cmd = [str(sim_bin), "--port", str(self.port)]
         if extra_args:
             cmd.extend(extra_args)
         self.proc = subprocess.Popen(
@@ -150,24 +152,29 @@ class ProbeSession:
 
     def _handle_dma(self, msg: dict) -> bool:
         mtype = msg["type"]
-        if mtype == TYPE_READ:
-            addr = msg["addr"]
-            data = bytes(self.mem[addr : addr + 8])
-            send_msg(self.sock, TYPE_READ_RSP, seq=msg["seq"], addr=addr, payload=data)
-            return True
-        if mtype == TYPE_READ_BURST:
+        if mtype == TYPE_READ_A:
             addr = msg["addr"]
             nbytes = struct.unpack("<I", msg["payload"])[0]
+            if addr + nbytes > len(self.mem):
+                poison = (b"\xEF\xBE\xAD\xDE" * ((nbytes + 3) // 4))[:nbytes]
+                send_msg(self.sock, TYPE_READ_R, seq=msg["seq"], addr=addr, flags=AXI_RESP_DECERR, payload=poison)
+                return True
             data = bytes(self.mem[addr : addr + nbytes])
-            send_msg(self.sock, TYPE_READ_BURST_RSP, seq=msg["seq"], addr=addr, payload=data)
+            send_msg(self.sock, TYPE_READ_R, seq=msg["seq"], addr=addr, flags=AXI_RESP_OKAY, payload=data)
             return True
-        if mtype == TYPE_WRITE:
+        if mtype == TYPE_WRITE_A:
             addr = msg["addr"]
-            strb = msg["flags"]
             payload = msg["payload"]
-            for i in range(len(payload)):
-                if strb & (1 << i):
-                    self.mem[addr + i] = payload[i]
+            nbytes = struct.unpack_from("<I", payload, 0)[0]
+            data = payload[4 : 4 + nbytes]
+            strb = payload[4 + nbytes :]
+            if addr + nbytes > len(self.mem):
+                send_msg(self.sock, TYPE_WRITE_R, seq=msg["seq"], addr=addr, flags=AXI_RESP_DECERR)
+                return True
+            for i in range(nbytes):
+                if (strb[i >> 3] >> (i & 7)) & 1:
+                    self.mem[addr + i] = data[i]
+            send_msg(self.sock, TYPE_WRITE_R, seq=msg["seq"], addr=addr, flags=AXI_RESP_OKAY)
             return True
         return False
 

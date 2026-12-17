@@ -26,17 +26,19 @@ import time
 MAGIC = 0x424E4E53
 HEADER = struct.Struct("<IBBHII")
 
-TYPE_READ = 0x02
-TYPE_WRITE = 0x03
+TYPE_READ_A = 0x02
+TYPE_WRITE_A = 0x03
 TYPE_QUIT = 0x04
-TYPE_READ_BURST = 0x05
 TYPE_MMIO_WRITE = 0x10
 TYPE_MMIO_READ = 0x11
-TYPE_READ_RSP = 0x81
-TYPE_QUIT_ACK = 0x83
-TYPE_READ_BURST_RSP = 0x85
+TYPE_READ_R = 0x82
+TYPE_WRITE_R = 0x83
+TYPE_QUIT_ACK = 0x84
 TYPE_MMIO_WRITE_RSP = 0x90
 TYPE_MMIO_READ_RSP = 0x91
+
+AXI_RESP_OKAY = 0x00
+AXI_RESP_DECERR = 0x03
 
 # bnn_soc_ctrl MMIO register map
 REG_CTRL_STATUS = 0x00
@@ -153,57 +155,54 @@ def connect(port, timeout=10.0):
             time.sleep(0.05)
 
 
-def apply_write(memory, message, data_base, highest):
-    address = message["addr"]
-    if address < data_base:
-        raise ProtocolError(f"write below data_base at 0x{address:x}")
-    offset = address - data_base
-    payload = message["payload"]
-    if offset + len(payload) > len(memory):
-        raise ProtocolError(f"write beyond memory at 0x{address:x}")
-    for index, value in enumerate(payload):
-        if message["flags"] & (1 << index):
-            memory[offset + index] = value
-    return max(highest, offset + len(payload))
-
-
 def serve_memory_message(sock, memory, data_base, message, highest):
-    if message["type"] == TYPE_READ:
-        address = message["addr"]
-        if address < data_base:
-            raise ProtocolError(f"read below data_base at 0x{address:x}")
-        offset = address - data_base
-        length = 8
-        if offset + length > len(memory):
-            raise ProtocolError(f"read beyond memory at 0x{address:x}")
-        send_message(
-            sock,
-            TYPE_READ_RSP,
-            seq=message["seq"],
-            addr=address,
-            payload=bytes(memory[offset : offset + length]),
-        )
-        return highest
-    if message["type"] == TYPE_READ_BURST:
+    if message["type"] == TYPE_READ_A:
         if len(message["payload"]) != 4:
-            raise ProtocolError("burst read request without a byte count")
+            raise ProtocolError("READ_A without a 4-byte length")
         address = message["addr"]
-        if address < data_base:
-            raise ProtocolError(f"burst read below data_base at 0x{address:x}")
-        offset = address - data_base
         length = struct.unpack("<I", message["payload"])[0]
-        if length == 0 or offset + length > len(memory):
-            raise ProtocolError(f"burst read beyond memory at 0x{address:x}")
+        if address < data_base or length == 0 or (address - data_base) + length > len(memory):
+            send_message(
+                sock,
+                TYPE_READ_R,
+                seq=message["seq"],
+                addr=address,
+                flags=AXI_RESP_DECERR,
+                payload=(b"\xEF\xBE\xAD\xDE" * ((length + 3) // 4))[:length],
+            )
+            return highest
+        offset = address - data_base
         send_message(
             sock,
-            TYPE_READ_BURST_RSP,
+            TYPE_READ_R,
             seq=message["seq"],
             addr=address,
+            flags=AXI_RESP_OKAY,
             payload=bytes(memory[offset : offset + length]),
         )
         return highest
-    if message["type"] == TYPE_WRITE:
-        return apply_write(memory, message, data_base, highest)
+    if message["type"] == TYPE_WRITE_A:
+        payload = message["payload"]
+        if len(payload) < 4:
+            raise ProtocolError("WRITE_A missing byte count")
+        length = struct.unpack_from("<I", payload, 0)[0]
+        strb_len = length // 8
+        if length == 0 or (length % 8) != 0 or len(payload) != 4 + length + strb_len:
+            raise ProtocolError("WRITE_A malformed payload")
+        address = message["addr"]
+        if address < data_base or (address - data_base) + length > len(memory):
+            send_message(
+                sock, TYPE_WRITE_R, seq=message["seq"], addr=address, flags=AXI_RESP_DECERR
+            )
+            return highest
+        offset = address - data_base
+        data = payload[4 : 4 + length]
+        strb = payload[4 + length :]
+        for index, value in enumerate(data):
+            if (strb[index >> 3] >> (index & 7)) & 1:
+                memory[offset + index] = value
+        send_message(sock, TYPE_WRITE_R, seq=message["seq"], addr=address, flags=AXI_RESP_OKAY)
+        return max(highest, offset + length)
     raise ProtocolError(f"unexpected message type 0x{message['type']:02x}")
 
 

@@ -68,7 +68,7 @@ make -C hw/sim/simple_test HW=v2 test   # 构建、运行并校验 v2 固定用�
 
 ## 远程协同仿真 (`sim/remote_sim/`)
 
-`sim/remote_sim/` 以 SoC 接入顶层（`q1_soc_top`）为被测核心提供全真 SoC 模式的 TCP 协同仿真：上层软件栈像在 Zynq ARM 上操作真实内存映射外设一样，通过 `MMIO_WRITE / MMIO_READ` 读写 `s_axi_control` 寄存器并响应仿真器 `m_axi_gmem` 64-bit AXI4 主接口的内存事务。
+`sim/remote_sim/` 以 SoC 接入顶层（`q1_soc_top`）为被测核心提供全真 SoC 模式的 TCP 协同仿真：上层软件栈像在 Zynq ARM 上操作真实内存映射外设一样，通过 `MMIO_WRITE / MMIO_READ` 读写 `s_axi_control` 寄存器，并通过突发级 `READ_A/READ_R` 与 `WRITE_A/WRITE_R` 响应 `m_axi_gmem` 64/128-bit AXI4 主接口的内存事务与 `RRESP/BRESP` 响应编码。绕开驱动编写直连测试时请参见 [`sim/remote_sim/PROTOCOL.md`](sim/remote_sim/PROTOCOL.md)。
 
 ```sh
 make -C hw/sim/remote_sim HW=v3         # 构建 build/Vbnn_sim_top

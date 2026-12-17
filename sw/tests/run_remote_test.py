@@ -36,7 +36,7 @@ def main() -> int:
 
     extra_sim_args = shlex.split(os.environ.get("Q1_SIM_ARGS", ""))
     sim = subprocess.Popen(
-        [sim_bin, "--port", str(port), "--no-probes", *extra_sim_args],
+        [sim_bin, "--port", str(port), *extra_sim_args],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

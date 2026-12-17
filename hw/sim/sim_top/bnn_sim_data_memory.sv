@@ -97,13 +97,27 @@ module bnn_sim_data_memory #(
     output wire                                  rd_busy,
     output wire                                  wr_busy
 );
-    import "DPI-C" function longint unsigned data_read(
-        input longint unsigned address);
-    import "DPI-C" function void data_read_burst(
-        input longint unsigned address, input longint unsigned bytes);
-    import "DPI-C" function void data_write(
-        input longint unsigned address, input longint unsigned data,
-        input byte unsigned strobe);
+    import "DPI-C" function int data_read_burst(
+        input  longint unsigned address,
+        input  int unsigned     bytes,
+        input  int unsigned     beat_bytes,
+        output byte unsigned    resp,
+        output int unsigned     err_beat
+    );
+    import "DPI-C" function longint unsigned data_read_word(
+        input int          slot,
+        input int unsigned word_idx
+    );
+    import "DPI-C" function void data_write_word(
+        input int unsigned     word_idx,
+        input longint unsigned data,
+        input byte unsigned    strobe
+    );
+    import "DPI-C" function byte unsigned data_write_commit(
+        input longint unsigned address,
+        input int unsigned     bytes,
+        input int unsigned     beat_bytes
+    );
 
     localparam int unsigned BEAT_BYTES = C_M_AXI_DATA_WIDTH / 8;
     localparam int unsigned WORDS64    = C_M_AXI_DATA_WIDTH / 64;
@@ -225,11 +239,13 @@ module bnn_sim_data_memory #(
     logic [15:0] bw_credit;
 
     // ------------------------------------------------------------------------
-    // 读通道：Outstanding AR 队列 + R 流式输出
+    // 读通道：Outstanding AR 队列 + R 流式输出（支持逐拍 RRESP 错误注入）
     // ------------------------------------------------------------------------
-    logic [63:0]                 ar_q_addr        [0:Q_CAP-1];
+    int                          ar_q_slot        [0:Q_CAP-1];
     logic [8:0]                  ar_q_beats       [0:Q_CAP-1];
     logic [C_M_AXI_ID_WIDTH-1:0] ar_q_id          [0:Q_CAP-1];
+    logic [1:0]                  ar_q_resp        [0:Q_CAP-1];
+    logic [8:0]                  ar_q_err_beat    [0:Q_CAP-1];
     logic [63:0]                 ar_q_ready_cycle [0:Q_CAP-1];
     logic [63:0]                 ar_q_issue_cycle [0:Q_CAP-1];
     logic [Q_PTR_W-1:0]          ar_q_wptr;
@@ -239,17 +255,21 @@ module bnn_sim_data_memory #(
     typedef enum logic {RD_IDLE = 1'b0, RD_STREAM = 1'b1} rd_state_t;
 
     rd_state_t                     rd_state;
-    logic [63:0]                   rd_address;
+    int                            rd_slot_reg;
+    logic [8:0]                    rd_beat_idx;
     logic [8:0]                    rd_remaining;
+    logic [1:0]                    rd_resp_cfg_reg;
+    logic [8:0]                    rd_err_beat_reg;
     logic [C_M_AXI_ID_WIDTH-1:0]   rd_id_reg;
     logic [63:0]                   rd_cur_ar_cycle;
     logic                          rd_first_pending;
     logic                          r_valid_reg;
     logic [C_M_AXI_DATA_WIDTH-1:0] r_data_reg;
+    logic [1:0]                    r_resp_reg;
     logic                          r_last_reg;
 
     // ------------------------------------------------------------------------
-    // 写通道：多笔 Outstanding AW 队列 + W 接收 + B 响应延迟队列
+    // 写通道：多笔 Outstanding AW 队列 + W 突发缓冲 + B 响应延迟队列
     // ------------------------------------------------------------------------
     logic [63:0]                 aw_q_addr     [0:Q_CAP-1];
     logic [8:0]                  aw_q_beats    [0:Q_CAP-1];
@@ -260,12 +280,15 @@ module bnn_sim_data_memory #(
     logic [Q_CNT_W-1:0]          aw_q_cnt;
 
     logic                        wr_active;
-    logic [63:0]                 wr_address;
+    logic [63:0]                 wr_base_addr;
+    logic [8:0]                  wr_total_beats;
+    logic [8:0]                  wr_beat_idx;
     logic [8:0]                  wr_remaining;
     logic [C_M_AXI_ID_WIDTH-1:0] wr_id_reg;
     logic                        wr_row_miss_reg;
 
     logic [C_M_AXI_ID_WIDTH-1:0] b_q_id          [0:Q_CAP-1];
+    logic [1:0]                  b_q_resp        [0:Q_CAP-1];
     logic [63:0]                 b_q_ready_cycle [0:Q_CAP-1];
     logic [63:0]                 b_q_wlast_cycle [0:Q_CAP-1];
     logic [Q_PTR_W-1:0]          b_q_wptr;
@@ -274,6 +297,7 @@ module bnn_sim_data_memory #(
 
     logic                        b_valid_reg;
     logic [C_M_AXI_ID_WIDTH-1:0] b_id_reg;
+    logic [1:0]                  b_resp_reg;
     logic [63:0]                 b_cur_wlast_cycle;
 
     // ------------------------------------------------------------------------
@@ -322,7 +346,7 @@ module bnn_sim_data_memory #(
     assign m_axi_gmem_ARREADY = !reset && (32'(rd_inflight) < rd_max_out_cfg);
     assign m_axi_gmem_RVALID  = !reset && r_valid_reg;
     assign m_axi_gmem_RDATA   = reset ? '0 : r_data_reg;
-    assign m_axi_gmem_RRESP   = 2'b00;
+    assign m_axi_gmem_RRESP   = reset ? 2'b00 : r_resp_reg;
     assign m_axi_gmem_RLAST   = !reset && r_last_reg;
     assign m_axi_gmem_RID     = rd_id_reg;
     assign m_axi_gmem_RUSER   = '0;
@@ -331,7 +355,7 @@ module bnn_sim_data_memory #(
     assign m_axi_gmem_AWREADY = !reset && (32'(wr_inflight) < wr_max_out_cfg);
     assign m_axi_gmem_WREADY  = !reset && wr_active && wr_bus_grant;
     assign m_axi_gmem_BVALID  = !reset && b_valid_reg;
-    assign m_axi_gmem_BRESP   = 2'b00;
+    assign m_axi_gmem_BRESP   = reset ? 2'b00 : b_resp_reg;
     assign m_axi_gmem_BID     = b_id_reg;
     assign m_axi_gmem_BUSER   = '0;
     assign wr_busy            = !reset && (wr_active || !aw_q_empty || !b_q_empty || b_valid_reg);
@@ -443,11 +467,18 @@ module bnn_sim_data_memory #(
     wire wr_bw_blocked      = shared_bus_en && (bus_mode == BUS_WR)
                               && wr_active && m_axi_gmem_WVALID && wr_turn_ok && !bw_ok;
 
-    task automatic present_axi_read(input logic [63:0] address, input logic last);
+    task automatic present_axi_read(
+        input int         slot,
+        input logic [8:0] beat_idx,
+        input logic [1:0] burst_resp,
+        input logic [8:0] err_beat,
+        input logic       last
+    );
         logic [C_M_AXI_DATA_WIDTH-1:0] packed_data;
         for (int w = 0; w < WORDS64; w++)
-            packed_data[64*w +: 64] = 64'(data_read(address + 64'(8*w)));
+            packed_data[64*w +: 64] = 64'(data_read_word(slot, 32'(beat_idx) * WORDS64 + 32'(w)));
         r_data_reg  <= packed_data;
+        r_resp_reg  <= (burst_resp != 2'b00 && beat_idx >= err_beat) ? burst_resp : 2'b00;
         r_last_reg  <= last;
         r_valid_reg <= 1'b1;
     endtask
@@ -473,20 +504,26 @@ module bnn_sim_data_memory #(
             ar_q_rptr         <= '0;
             ar_q_cnt          <= '0;
             rd_state          <= RD_IDLE;
-            rd_address        <= 64'd0;
+            rd_slot_reg       <= 0;
+            rd_beat_idx       <= 9'd0;
             rd_remaining      <= 9'd0;
+            rd_resp_cfg_reg   <= 2'b00;
+            rd_err_beat_reg   <= 9'd0;
             rd_id_reg         <= '0;
             rd_cur_ar_cycle   <= 64'd0;
             rd_first_pending  <= 1'b0;
             r_valid_reg       <= 1'b0;
             r_data_reg        <= '0;
+            r_resp_reg        <= 2'b00;
             r_last_reg        <= 1'b0;
 
             aw_q_wptr         <= '0;
             aw_q_rptr         <= '0;
             aw_q_cnt          <= '0;
             wr_active         <= 1'b0;
-            wr_address        <= 64'd0;
+            wr_base_addr      <= 64'd0;
+            wr_total_beats    <= 9'd0;
+            wr_beat_idx       <= 9'd0;
             wr_remaining      <= 9'd0;
             wr_id_reg         <= '0;
             wr_row_miss_reg   <= 1'b0;
@@ -496,6 +533,7 @@ module bnn_sim_data_memory #(
             b_q_cnt           <= '0;
             b_valid_reg       <= 1'b0;
             b_id_reg          <= '0;
+            b_resp_reg        <= 2'b00;
             b_cur_wlast_cycle <= 64'd0;
 
             stat_ar_bursts       <= 64'd0;
@@ -516,6 +554,16 @@ module bnn_sim_data_memory #(
             stat_wr_b_lat_max    <= 64'd0;
             stat_wr_b_lat_sum    <= 64'd0;
         end else begin
+            int         ar_slot_now;
+            logic [1:0] ar_resp_now;
+            logic [8:0] ar_err_beat_now;
+            logic [1:0] w_commit_resp;
+
+            ar_slot_now     = 0;
+            ar_resp_now     = 2'b00;
+            ar_err_beat_now = 9'd0;
+            w_commit_resp   = 2'b00;
+
             sim_cycle <= sim_cycle + 64'd1;
 
             if (rd_busy || wr_busy) begin
@@ -551,12 +599,15 @@ module bnn_sim_data_memory #(
             end
 
             // ----------------------------------------------------------------
-            // 2. 读通道：AR 入队与合法性检查
+            // 2. 读通道：AR 入队、合法性检查与突发读 DPI 获取
             // ----------------------------------------------------------------
             if (ar_fire) begin
-                logic [63:0] req_beats;
-                logic [63:0] req_bytes;
-                logic [63:0] ready_cyc;
+                logic [63:0]  req_beats;
+                logic [63:0]  req_bytes;
+                logic [63:0]  ready_cyc;
+                byte unsigned ar_resp_byte;
+                int unsigned  ar_err_beat_u32;
+
                 req_beats = 64'(m_axi_gmem_ARLEN) + 64'd1;
                 req_bytes = req_beats * 64'(BEAT_BYTES);
                 if (m_axi_gmem_ARBURST != 2'b01)
@@ -569,15 +620,27 @@ module bnn_sim_data_memory #(
                     $fatal(1, "AXI read burst crosses 4KiB boundary");
 
                 stat_ar_bursts <= stat_ar_bursts + 64'd1;
-                data_read_burst(64'(m_axi_gmem_ARADDR), req_bytes);
+                ar_resp_byte    = 8'd0;
+                ar_err_beat_u32 = 32'd0;
+                ar_slot_now     = data_read_burst(
+                    64'(m_axi_gmem_ARADDR),
+                    32'(req_bytes),
+                    BEAT_BYTES,
+                    ar_resp_byte,
+                    ar_err_beat_u32
+                );
+                ar_resp_now     = ar_resp_byte[1:0];
+                ar_err_beat_now = (ar_err_beat_u32 > 32'd256) ? 9'd256 : 9'(ar_err_beat_u32);
 
                 if (!rd_can_bypass) begin
                     ready_cyc = (ar_total_lat <= 32'd1)
                                 ? sim_cycle
                                 : (sim_cycle + 64'(ar_total_lat - 32'd1));
-                    ar_q_addr[ar_q_wptr]        <= 64'(m_axi_gmem_ARADDR);
+                    ar_q_slot[ar_q_wptr]        <= ar_slot_now;
                     ar_q_beats[ar_q_wptr]       <= 9'(req_beats);
                     ar_q_id[ar_q_wptr]          <= m_axi_gmem_ARID;
+                    ar_q_resp[ar_q_wptr]        <= ar_resp_now;
+                    ar_q_err_beat[ar_q_wptr]    <= ar_err_beat_now;
                     ar_q_ready_cycle[ar_q_wptr] <= ready_cyc;
                     ar_q_issue_cycle[ar_q_wptr] <= sim_cycle;
                     ar_q_wptr                   <= ar_q_wptr + Q_PTR_W'(1);
@@ -609,50 +672,62 @@ module bnn_sim_data_memory #(
             end
 
             // ----------------------------------------------------------------
-            // 3. 读通道：R 数据流式发出（支持带宽节流停顿后无缝续传）
+            // 3. 读通道：R 数据流式发出（支持带宽节流停顿后无缝续传与逐拍 RRESP）
             // ----------------------------------------------------------------
             if (rd_can_bypass) begin
-                rd_address       <= 64'(m_axi_gmem_ARADDR);
+                rd_slot_reg      <= ar_slot_now;
+                rd_beat_idx      <= 9'd0;
                 rd_remaining     <= 9'(64'(m_axi_gmem_ARLEN) + 64'd1);
+                rd_resp_cfg_reg  <= ar_resp_now;
+                rd_err_beat_reg  <= ar_err_beat_now;
                 rd_id_reg        <= m_axi_gmem_ARID;
                 rd_cur_ar_cycle  <= sim_cycle;
                 rd_first_pending <= 1'b1;
-                present_axi_read(64'(m_axi_gmem_ARADDR), m_axi_gmem_ARLEN == 8'd0);
+                present_axi_read(ar_slot_now, 9'd0, ar_resp_now, ar_err_beat_now,
+                                 m_axi_gmem_ARLEN == 8'd0);
                 rd_state         <= RD_STREAM;
             end else if (start_next_burst) begin
-                rd_address       <= ar_q_addr[ar_q_rptr];
+                rd_slot_reg      <= ar_q_slot[ar_q_rptr];
+                rd_beat_idx      <= 9'd0;
                 rd_remaining     <= ar_q_beats[ar_q_rptr];
+                rd_resp_cfg_reg  <= ar_q_resp[ar_q_rptr];
+                rd_err_beat_reg  <= ar_q_err_beat[ar_q_rptr];
                 rd_id_reg        <= ar_q_id[ar_q_rptr];
                 rd_cur_ar_cycle  <= ar_q_issue_cycle[ar_q_rptr];
                 rd_first_pending <= 1'b1;
-                present_axi_read(ar_q_addr[ar_q_rptr], ar_q_beats[ar_q_rptr] == 9'd1);
+                present_axi_read(ar_q_slot[ar_q_rptr], 9'd0, ar_q_resp[ar_q_rptr],
+                                 ar_q_err_beat[ar_q_rptr], ar_q_beats[ar_q_rptr] == 9'd1);
                 rd_state         <= RD_STREAM;
             end else if ((rd_state == RD_STREAM) && !r_valid_reg) begin
                 if (rd_bus_grant) begin
-                    present_axi_read(rd_address, rd_remaining == 9'd1);
+                    present_axi_read(rd_slot_reg, rd_beat_idx, rd_resp_cfg_reg,
+                                     rd_err_beat_reg, rd_remaining == 9'd1);
                 end
             end else if ((rd_state == RD_STREAM) && r_fire) begin
                 if (rd_remaining == 9'd1) begin
                     r_valid_reg  <= 1'b0;
+                    r_resp_reg   <= 2'b00;
                     r_last_reg   <= 1'b0;
                     rd_remaining <= 9'd0;
                     rd_state     <= RD_IDLE;
                 end else begin
-                    logic [63:0] next_rd_addr;
-                    next_rd_addr  = rd_address + 64'(BEAT_BYTES);
-                    rd_address   <= next_rd_addr;
+                    logic [8:0] next_beat;
+                    next_beat     = rd_beat_idx + 9'd1;
+                    rd_beat_idx  <= next_beat;
                     rd_remaining <= rd_remaining - 9'd1;
                     if (rd_bus_grant) begin
-                        present_axi_read(next_rd_addr, rd_remaining == 9'd2);
+                        present_axi_read(rd_slot_reg, next_beat, rd_resp_cfg_reg,
+                                         rd_err_beat_reg, rd_remaining == 9'd2);
                     end else begin
                         r_valid_reg <= 1'b0;
+                        r_resp_reg  <= 2'b00;
                         r_last_reg  <= 1'b0;
                     end
                 end
             end
 
             // ----------------------------------------------------------------
-            // 4. 写通道：AW 入队、W 接收与多笔 Outstanding 衔接
+            // 4. 写通道：AW 入队、W 突发接收、WLAST 突发提交与多笔 Outstanding 衔接
             // ----------------------------------------------------------------
             if (aw_fire) begin
                 logic [63:0] req_beats;
@@ -692,31 +767,45 @@ module bnn_sim_data_memory #(
                 if (m_axi_gmem_WLAST != (wr_remaining == 9'd1))
                     $fatal(1, "AXI WLAST disagrees with commanded AWLEN");
                 for (int w = 0; w < WORDS64; w++)
-                    data_write(wr_address + 64'(8*w),
-                               m_axi_gmem_WDATA[64*w +: 64],
-                               8'(m_axi_gmem_WSTRB[8*w +: 8]));
+                    data_write_word(32'(wr_beat_idx) * WORDS64 + 32'(w),
+                                    m_axi_gmem_WDATA[64*w +: 64],
+                                    8'(m_axi_gmem_WSTRB[8*w +: 8]));
                 stat_wr_beats <= stat_wr_beats + 64'd1;
+                if (wr_remaining == 9'd1) begin
+                    byte unsigned bresp_byte;
+                    bresp_byte = data_write_commit(
+                        wr_base_addr,
+                        32'(wr_total_beats) * BEAT_BYTES,
+                        BEAT_BYTES
+                    );
+                    w_commit_resp = bresp_byte[1:0];
+                end
             end
 
             if (aw_q_pop) begin
                 wr_active       <= 1'b1;
-                wr_address      <= aw_q_addr[aw_q_rptr];
+                wr_base_addr    <= aw_q_addr[aw_q_rptr];
+                wr_total_beats  <= aw_q_beats[aw_q_rptr];
+                wr_beat_idx     <= 9'd0;
                 wr_remaining    <= aw_q_beats[aw_q_rptr];
                 wr_id_reg       <= aw_q_id[aw_q_rptr];
                 wr_row_miss_reg <= aw_q_row_miss[aw_q_rptr];
             end else if (aw_can_bypass) begin
                 wr_active       <= 1'b1;
-                wr_address      <= 64'(m_axi_gmem_AWADDR);
+                wr_base_addr    <= 64'(m_axi_gmem_AWADDR);
+                wr_total_beats  <= 9'(64'(m_axi_gmem_AWLEN) + 64'd1);
+                wr_beat_idx     <= 9'd0;
                 wr_remaining    <= 9'(64'(m_axi_gmem_AWLEN) + 64'd1);
                 wr_id_reg       <= m_axi_gmem_AWID;
                 wr_row_miss_reg <= aw_row_miss;
             end else if (w_fire) begin
                 if (wr_remaining == 9'd1) begin
                     wr_active       <= 1'b0;
+                    wr_beat_idx     <= 9'd0;
                     wr_remaining    <= 9'd0;
                     wr_row_miss_reg <= 1'b0;
                 end else begin
-                    wr_address   <= wr_address + 64'(BEAT_BYTES);
+                    wr_beat_idx  <= wr_beat_idx + 9'd1;
                     wr_remaining <= wr_remaining - 9'd1;
                 end
             end
@@ -739,6 +828,7 @@ module bnn_sim_data_memory #(
                               ? sim_cycle
                               : (sim_cycle + 64'(wr_total_b_lat - 32'd1));
                 b_q_id[b_q_wptr]          <= wr_id_reg;
+                b_q_resp[b_q_wptr]        <= w_commit_resp;
                 b_q_ready_cycle[b_q_wptr] <= b_ready_cyc;
                 b_q_wlast_cycle[b_q_wptr] <= sim_cycle;
                 b_q_wptr                  <= b_q_wptr + Q_PTR_W'(1);
@@ -757,13 +847,16 @@ module bnn_sim_data_memory #(
             if (b_can_bypass) begin
                 b_valid_reg       <= 1'b1;
                 b_id_reg          <= wr_id_reg;
+                b_resp_reg        <= w_commit_resp;
                 b_cur_wlast_cycle <= sim_cycle;
             end else if (b_q_pop) begin
                 b_valid_reg       <= 1'b1;
                 b_id_reg          <= b_q_id[b_q_rptr];
+                b_resp_reg        <= b_q_resp[b_q_rptr];
                 b_cur_wlast_cycle <= b_q_wlast_cycle[b_q_rptr];
             end else if (b_fire) begin
                 b_valid_reg <= 1'b0;
+                b_resp_reg  <= 2'b00;
             end
 
             // ----------------------------------------------------------------

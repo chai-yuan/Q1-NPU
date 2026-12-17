@@ -78,7 +78,8 @@ module q1_core_top import q1_pkg::*; (
     wire engine_status_t [3:0] engines;
     wire wgt_wr_t wgt_wr;
     wire wgt_rd_t wgt_rd;
-    wire wgt_row_t wgt_data;
+    wire wgt_data_t wgt_data;
+    wire wgt_scale_t wgt_scale;
     wire act_wr_t act_load, act_vpu;
     wire act_rd_t act_rd;
     wire beat_t act_data, vsp_data, store_data;
@@ -100,14 +101,14 @@ module q1_core_top import q1_pkg::*; (
         .load_req, .load_rsp, .wgt_wr, .act_wr(act_load), .vsp_wr(vsp_load), .pwl_wr);
     q1_compute_engine u_compute (.clock, .reset, .abort, .cmd_valid(cmd_valid[Q_COMP]),
         .cmd_ready(cmd_ready[Q_COMP]), .cmd(cmd[Q_COMP]), .status(engines[Q_COMP]),
-        .wgt_rd, .wgt_data, .act_rd, .act_data, .act_meta, .comp_port, .comp_data);
+        .wgt_rd, .wgt_data, .wgt_scale, .act_rd, .act_data, .act_meta, .comp_port, .comp_data);
     q1_vpu_engine u_vpu (.clock, .reset, .abort, .cmd_valid(cmd_valid[Q_VPU]),
         .cmd_ready(cmd_ready[Q_VPU]), .cmd(cmd[Q_VPU]), .status(engines[Q_VPU]),
         .pwl_wr, .acc_rd, .acc_data, .vsp_rd, .vsp_data, .vsp_wr(vsp_vpu), .act_wr(act_vpu));
     q1_store_engine u_store (.clock, .reset, .abort, .cmd_valid(cmd_valid[Q_STORE]),
         .cmd_ready(cmd_ready[Q_STORE]), .cmd(cmd[Q_STORE]), .status(engines[Q_STORE]),
         .vsp_rd(store_rd), .vsp_data(store_data), .store_req, .store_rsp);
-    q1_wgt_mem u_wgt (.clock, .wgt_wr, .wgt_rd, .wgt_data);
+    q1_wgt_mem u_wgt (.clock, .wgt_wr, .wgt_rd, .wgt_data, .wgt_scale);
     q1_act_mem u_act (.clock, .load_wr(act_load), .vpu_wr(act_vpu), .act_rd, .act_data, .act_meta);
     q1_acc_mem u_acc (.clock, .comp_port, .comp_data, .vpu_rd(acc_rd), .vpu_data(acc_data));
     q1_vsp_mem u_vsp (.clock, .load_wr(vsp_load), .vpu_rd(vsp_rd), .vpu_data(vsp_data),

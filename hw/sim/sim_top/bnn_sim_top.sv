@@ -113,14 +113,65 @@ module bnn_sim_top #(
     wire done;
     wire irq;
 
-    // 仿真观测状态（通过 q1_soc_top 统一内部状态线，兼容 v2 与 v3）
-    wire soc_busy   = u_soc.soc_busy;
-    wire busy       = !reset && (soc_busy || rd_busy || wr_busy);
+    // 通过观测 AXI4-Lite 控制口 (0x00) 跟踪忙碌/完成/错误状态，
+    // 移除对 q1_soc_top 内部信号的层次化引用，统一兼容 v2 / v3 / v4。
+    logic [C_S_AXI_CONTROL_ADDR_WIDTH-1:0] snoop_awaddr;
+    logic [C_S_AXI_CONTROL_ADDR_WIDTH-1:0] snoop_araddr;
+    logic [31:0] snoop_wdata;
+    logic [3:0]  snoop_wstrb;
+    logic        snoop_busy;
+    logic        snoop_done;
+    logic        snoop_error;
+
+    always_ff @(posedge clock) begin
+        if (reset) begin
+            snoop_awaddr <= '0;
+            snoop_araddr <= '0;
+            snoop_wdata  <= 32'd0;
+            snoop_wstrb  <= 4'd0;
+            snoop_busy   <= 1'b0;
+            snoop_done   <= 1'b0;
+            snoop_error  <= 1'b0;
+        end else begin
+            if (s_axi_control_AWVALID && s_axi_control_AWREADY)
+                snoop_awaddr <= s_axi_control_AWADDR;
+            if (s_axi_control_WVALID && s_axi_control_WREADY) begin
+                snoop_wdata <= s_axi_control_WDATA;
+                snoop_wstrb <= s_axi_control_WSTRB;
+            end
+            if (s_axi_control_BVALID && s_axi_control_BREADY) begin
+                if (snoop_awaddr == '0 && snoop_wstrb[0]) begin
+                    if (snoop_wdata[4]) begin
+                        snoop_busy  <= 1'b0;
+                        snoop_done  <= 1'b0;
+                        snoop_error <= 1'b0;
+                    end else if (snoop_wdata[0]) begin
+                        snoop_busy  <= 1'b1;
+                        snoop_done  <= 1'b0;
+                    end else begin
+                        if (snoop_wdata[1]) snoop_done  <= 1'b0;
+                        if (snoop_wdata[3]) snoop_error <= 1'b0;
+                    end
+                end
+            end
+            if (s_axi_control_ARVALID && s_axi_control_ARREADY)
+                snoop_araddr <= s_axi_control_ARADDR;
+            if (s_axi_control_RVALID && s_axi_control_RREADY) begin
+                if (snoop_araddr == '0) begin
+                    snoop_busy  <= s_axi_control_RDATA[2];
+                    snoop_done  <= s_axi_control_RDATA[1];
+                    snoop_error <= s_axi_control_RDATA[3];
+                end
+            end
+        end
+    end
+
+    wire busy = !reset && (snoop_busy || rd_busy || wr_busy);
 
     assign busy_out      = busy;
-    assign cmd_done_out  = !reset && u_soc.soc_done;
-    assign cmd_error_out = !reset && u_soc.soc_error;
-    assign error_out     = !reset && u_soc.soc_error;
+    assign cmd_done_out  = !reset && snoop_done;
+    assign cmd_error_out = !reset && snoop_error;
+    assign error_out     = !reset && snoop_error;
     assign irq_out       = irq;
 
     bnn_sim_cmd_stream #(

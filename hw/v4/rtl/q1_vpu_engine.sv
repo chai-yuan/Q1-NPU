@@ -128,7 +128,7 @@ module q1_vpu_engine import q1_pkg::*; (
         return scalars[id[1:0] ^ (cfg.dual_row && lane >= 4 ? 2'd2 : 0)];
     endfunction
     wire vec_t a, b, c, result, wb_data;
-    wire bf16_t [3:0] scales;
+    wire bf16_t [1:0] scales;
     for (genvar i = 0; i < 8; i++) begin : g_lane
         wire ufp24_t x = operand(ra,i);
         assign a[i] = scalar ? scalar_operand(ra) :
@@ -136,9 +136,8 @@ module q1_vpu_engine import q1_pkg::*; (
         assign b[i] = scalar ? scalar_operand(rb) : operand(rb,i);
         assign c[i] = vectors[rd][i];
     end
-    for (genvar i = 0; i < 4; i++) begin : g_scale
-        assign scales[i] = cfg.g32 ? scalars[i][23:8] : i == 0 ? scalars[rd][23:8] : 0;
-    end
+    assign scales[0] = cfg.g64 ? scalars[{rd[1],1'b0}][23:8] : scalars[rd][23:8];
+    assign scales[1] = cfg.g64 ? scalars[{rd[1],1'b1}][23:8] : 16'd0;
 
     wire alu_ready, alu_valid, alu_idle, mem_ready, wb_valid, mem_idle;
     wire [1:0] wb_reg;

@@ -22,7 +22,7 @@ q1_vpu_lsu (Q1-NPU v4 向量访存、双行解交错与 BF16/Q8 量化打包单�
     VST_Q8 每 4 拍凑齐两行各 16×INT8，随后连续两拍分别写入 req.addr（行 0）
     与 req.addr + row1_stride（行 1），零额外微指令保持满速 8 路吞吐；
   - VST_SCALE 独立提交单行头部（Act Scale 字或 VSP 16 B 预留头字）：G128 用
-    scales[0]，G32 同时提交 scales[3:0]；数据与 scale 可分时提交。
+    scales[0]，G64 同时提交 scales[1:0]；数据与 scale 可分时提交。
 - 排空与中止：不得跨 HALT 遗留未拼完半字或双行打包残态；idle 表示无在途读返回、
   待写回或未拼完缓存；abort 当拍立即撤销全部读写使能并丢弃残留缓存。
 ============================================================================
@@ -37,7 +37,7 @@ module q1_vpu_lsu import q1_pkg::*; (
     output wire                req_ready,
     input  wire vmem_req_t     req,
     input  wire vec_t          store_data,
-    input  wire bf16_t   [3:0] scales,
+    input  wire bf16_t   [1:0] scales,
     output wire                wb_valid,
     output wire [1:0]          wb_reg,
     output wire vec_t          wb_data,
@@ -106,7 +106,7 @@ module q1_vpu_lsu import q1_pkg::*; (
     end
     wire write = run && (pending || (accept && !load && complete));
     wire vmem_req_t dst = pending ? second : req;
-    wire beat_t data = pending ? high_row : req.op == VST_SCALE ? {64'd0,scales} :
+    wire beat_t data = pending ? high_row : req.op == VST_SCALE ? {96'd0,scales} :
                        packing ? row0 : words_bf;
     assign vsp_wr = '{en:write && dst.target == VM_VSP, bank:dst.bank,
                       addr:vsp_addr_t'(dst.addr), data:data};

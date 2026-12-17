@@ -6,7 +6,7 @@ q1_act_mem (Q1-NPU v4 双区激活数据与缩放因子片上 1RW 存储体)
 ----------------------------------------------------------------------------
 模块职责与设计边界：
 - 物理规格：2 区乒乓结构，每区包含独立 1RW 的激活数据体（1024 × 128b，
-  每区 16 KiB）与激活缩放表（128 × 65b，存 {dequant_en, 4×BF16 scale}）；
+  每区 16 KiB）与激活缩放表（128 × 33b，存 {dequant_en, 2×BF16 scale}）；
   同一 Block128 的 8 个连续数据字共用 data_addr[9:3] 对应的 scale_addr。
 - 访问契约：
   - 每区同一时刻仅归属一个所有者（由信号量调度保证，无反压）：q1_load_engine
@@ -39,7 +39,7 @@ module q1_act_mem import q1_pkg::*; (
         q1_prim_sram_1rw #(.WIDTH(128), .DEPTH(1024)) u_data (
             .clock, .en(dw || (act_rd.bank == b && act_rd.data_en)), .we(dw),
             .addr(dw ? wr.data_addr : act_rd.data_addr), .wdata(wr.data), .rdata(data[b]));
-        q1_prim_sram_1rw #(.WIDTH(65), .DEPTH(128)) u_scale (
+        q1_prim_sram_1rw #(.WIDTH(33), .DEPTH(128)) u_scale (
             .clock, .en(sw || (act_rd.bank == b && act_rd.scale_en)), .we(sw),
             .addr(sw ? wr.scale_addr : act_rd.scale_addr), .wdata(wr.meta), .rdata(meta[b]));
     end

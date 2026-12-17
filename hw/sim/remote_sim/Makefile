@@ -4,6 +4,11 @@ PYTHON      ?= python3
 JOBS        ?= 2
 HW          ?= v2
 RTL_DIR     ?= ../../$(HW)/rtl
+ifeq ($(HW),v4)
+AXI_DATA_WIDTH ?= 128
+else
+AXI_DATA_WIDTH ?= 64
+endif
 DDR_PROFILE ?=
 SIM_ARGS    ?=
 
@@ -22,8 +27,15 @@ CASE      := ../simple_test/tests/case
 REFERENCE := $(CASE)/memory_out.img
 
 PKG_RTL    := $(wildcard $(RTL_DIR)/q1_pkg.sv $(RTL_DIR)/q1_fp_math.sv $(RTL_DIR)/bnn_fp_math.sv)
-CORE_RTL   := $(PKG_RTL) $(filter-out $(PKG_RTL),$(sort $(wildcard $(RTL_DIR)/*.sv)))
+PLAT_RTL   := $(sort $(wildcard $(RTL_DIR)/plat/*.sv))
+CORE_RTL   := $(PKG_RTL) $(PLAT_RTL) $(filter-out $(PKG_RTL),$(sort $(wildcard $(RTL_DIR)/*.sv)))
 SIM_RTL    := $(sort $(wildcard ../sim_top/*.sv))
+HW_CFG_KEY := $(HW)_axi$(AXI_DATA_WIDTH)
+HW_CFG_STAMP := $(BUILD)/.hw_cfg
+PREV_HW_CFG := $(shell cat $(HW_CFG_STAMP) 2>/dev/null)
+ifneq ($(PREV_HW_CFG),$(HW_CFG_KEY))
+.PHONY: $(SIM)
+endif
 
 .PHONY: all build run test clean help
 .DEFAULT_GOAL := all
@@ -32,8 +44,14 @@ all: build
 build: $(SIM)
 
 $(SIM): $(SIM_RTL) $(CORE_RTL) remote_sim_main.cpp Makefile
-	$(VERILATOR) --cc --exe --build --assert -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -j $(JOBS) \
+	@if [ ! -f $(HW_CFG_STAMP) ] || [ "$$(cat $(HW_CFG_STAMP))" != "$(HW_CFG_KEY)" ]; then \
+		rm -rf $(BUILD); \
+		mkdir -p $(BUILD); \
+		printf '%s\n' "$(HW_CFG_KEY)" > $(HW_CFG_STAMP); \
+	fi
+	$(VERILATOR) --cc --exe --build --assert -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL -Wno-PINCONNECTEMPTY -Wno-SYMRSVDWORD -j $(JOBS) \
 		-DTARGET_SIM \
+		-GC_M_AXI_GMEM_DATA_WIDTH=$(AXI_DATA_WIDTH) \
 		--Mdir $(BUILD) --top-module bnn_sim_top \
 		-CFLAGS "-std=c++17 -pthread" \
 		$(SIM_RTL) $(CORE_RTL) remote_sim_main.cpp

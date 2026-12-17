@@ -1,6 +1,6 @@
 # Q1-NPU v4 RTL
 
-从 [Core 顶层](rtl/q1_core_top.sv) 和 [公共类型](rtl/q1_pkg.sv) 查看接口。24 个模块已接入 [SoC 顶层](rtl/q1_soc_top.sv)。[编码说明](ENCODING.md) 记录了当前实现采用的宏指令、微码、张量布局和 MMIO。
+从 [Core 顶层](rtl/q1_core_top.sv) 和 [公共类型](rtl/q1_pkg.sv) 查看接口。24 个模块已接入 [SoC 顶层](rtl/q1_soc_top.sv)。[编码说明](ENCODING.md) 记录宏指令、微码、张量布局和 MMIO，[量化格式规范](QUANT_FORMATS.md) 汇总全部权重/激活量化格式、合法分组矩阵、存储排布与码本配置。
 
 ## 总体数据流
 
@@ -30,7 +30,8 @@
 | --- | --- |
 | 主指令 | [宏指令](ENCODING.md#宏指令)使用 10 位公共头。`SYNC` 用 `[11:10]` 选队列，`FINISH` 是全局尾栅栏。载荷按 `q1_pkg` 的打包类型解释 |
 | 前端 | 四队列各 16 项，配置指令同队列保序。`min_free` 包括宽立即数所需的空间 |
-| Compute | 4×4 阵列，64 路三值点积，W8 采用六轮。发射前预约 Acc，按序返回 |
+| Compute | 4×4 阵列，64 路单路三值点积（无 `split32`），原生支持 `G128/G64` 与 `W_4B G32` 半路掩码兼容，W8 采用六轮。发射前预约 Acc，单拍返回 |
+| Wgt SRAM | 2 区乒乓，每区 8 KiB Data (`4×128×128b`) + 1 KiB Scale (`64×128b`)，全 2 的幂位宽、零齿轮箱 |
 | VPU | 单发射、8 路、128×16b IMEM。PWL 由 Load 装填。Q8 数据与头部可分时写 |
 | VSP | 4 Bank，每 Bank 暂用 512 字，深度集中在 `q1_pkg.sv`。Store 只读取 VSP |
 | DMA | Core 每拍 16 B，地址与行起点按 16 B 对齐。命令长度按实际拍数编码。外部 AXI4 数据位宽默认 128 位，设置 `C_M_AXI_GMEM_DATA_WIDTH=64` 可切换到 64 位 |

@@ -28,6 +28,7 @@ extern "C" {
 #define Q1_HW_ID_ANY 0x00000000u /* 任意硬件 / 纯软件兼容 */
 #define Q1_HW_ID_V2  0x424E4E32u /* "BNN2" —— hw/v2 64-bit 原子指令架构 */
 #define Q1_HW_ID_V3  0x51315633u /* "Q1V3" —— hw/v3 128-bit 解耦指令流架构 */
+#define Q1_HW_ID_V4  0x51315634u /* "Q1V4" —— hw/v4 128-bit 四队列 + VPU 架构 */
 
 /* 设备物理/DMA 地址类型（兼容 32-bit Zynq SoC 与未来 64-bit 总线空间）。 */
 typedef uint64_t q1_phy_addr_t;
@@ -153,6 +154,9 @@ Q1_Status Q1_DrvPerfRead(Q1_Driver drv,
 
 /* 清零驱动 64-bit 累加器及全部硬件性能计数器寄存器。 */
 Q1_Status Q1_DrvPerfReset(Q1_Driver drv);
+
+/* 返回最近一次 Q1_DrvSubmit 硬件报错时锁存的 REG_ERR_CODE (0x1C) 位掩码（无错返回 0）。 */
+uint32_t Q1_DrvLastError(Q1_Driver drv);
 
 const char* Q1_StatusString(Q1_Status status);
 

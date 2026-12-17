@@ -14,12 +14,13 @@ q1_pkg (Q1-NPU v4 全核公共数据类型、指令结构与模块间接口线�
      均持平至复位，取指等外部读通过 1-bit fetch_wait_dma 上报）；
   3. Core <-> DMA 128-bit 顺序流式接口：dma_cmd_t / rd_req_t / rd_rsp_t /
      wr_req_t / wr_rsp_t / dma_status_t；
-  4. 片上 1RW 存储接口：wgt_wr_t / wgt_rd_t / wgt_row_t、act_scale_t /
-     act_wr_t / act_rd_t、acc_port_t / acc_rd_t、VSP_DEPTH (512) 与
-     vsp_rd_t / vsp_wr_t、pwl_wr_t；
-  5. Compute 内部接口：weight_e（单一 W_I8 覆盖 W8 与 KV-Cache A8）、
-     codebook_t、dot_step_t（携带 OP_GEMM 指定的 scale_bf16）、act_slice_t /
-     trits_t / weight_slice_t / acc_tag_t；
+  4. 片上 1RW 存储接口：wgt_wr_t / wgt_rd_t / wgt_data_t / wgt_scale_t、
+     act_scale_t / act_wr_t / act_rd_t、acc_port_t / acc_rd_t、VSP_DEPTH (512)
+     与 vsp_rd_t / vsp_wr_t、pwl_wr_t；
+  5. Compute 内部接口：weight_e（合并 4-bit 为单一 W_4B，单一 W_I8 覆盖 W8 与
+     KV-Cache A8）、wgrp_e（G128 / G64 / G32）、codebook_t、dot_step_t（携带
+     lane_mask 半路掩码与 scale_bf16）、act_slice_t / trits_t /
+     weight_slice_t / acc_tag_t；
   6. VPU 内部接口：uop_t (16b)、vmem_e / vmem_op_e / vmem_req_t（VM_ACC 使用
      9-bit 宏对号 {acc_addr[7:0], pair_sel}，单路 VSP 读无 src 字段）。
 ============================================================================
@@ -118,23 +119,29 @@ package q1_pkg;
     } dma_status_t;
 
     // 片上 1RW 存储。en 在上升沿采样，地址按本口的物理字计。
+    typedef beat_t [3:0]      wgt_data_t;   // 4 列 × 128b 权重码字
+    typedef logic [3:0][15:0] wgt_scale_t;  // 4 列 × 16b 权重缩放因子
     typedef struct packed {
-        logic         en;
-        logic         bank;
-        logic [1:0]   col;
-        logic [6:0]   addr;
-        logic [143:0] data;
+        logic       bank;
+        logic       data_en;
+        logic [1:0] col;
+        logic [6:0] data_addr;
+        beat_t      data;
+        logic       scale_en;
+        logic [5:0] scale_addr; // 64 × 128b（每字含相邻两组 4 列 scale）
+        beat_t      scale_data;
     } wgt_wr_t;
     typedef struct packed {
-        logic       en;
         logic       bank;
-        logic [6:0] addr;
+        logic       data_en;
+        logic [6:0] data_addr;
+        logic       scale_en;
+        logic [6:0] scale_addr; // 0..127 按 64b 组寻址，内部 [6:1] 选字、[0] 选半字
     } wgt_rd_t;
-    typedef logic [3:0][143:0] wgt_row_t;
 
     typedef struct packed {
         logic        dequant_en;
-        bf16_t [3:0] scale;     // G128 使用槽 0，G32 按 K 的顺序
+        bf16_t [1:0] scale;     // G128 使用槽 0，G64 按 K 顺序使用槽 0/1
     } act_scale_t;
     typedef struct packed {
         logic       bank;
@@ -188,8 +195,11 @@ package q1_pkg;
 
     // Compute 内部。格式枚举只描述译码路径，不指定 GEMM 的外部位域。
     typedef enum logic [2:0] {
-        W_Q1, W_TQ1, W_W2, W_Q4, W_FP4, W_I8 // W_I8 覆盖 W8 权重与 KV-Cache A8
+        W_Q1 = 3'd0, W_TQ1 = 3'd1, W_W2 = 3'd2, W_4B = 3'd3, W_I8 = 3'd4
     } weight_e;
+    typedef enum logic [1:0] {
+        WG_128 = 2'd0, WG_64 = 2'd1, WG_32 = 2'd2
+    } wgrp_e;
     typedef struct packed {
         logic [2:0][31:0] lut; // 每轮两张 16 项位表，正负互斥
         logic [1:0]       passes;
@@ -200,14 +210,14 @@ package q1_pkg;
         weight_e    fmt;
         logic [2:0] step;       // 本次归约内的执行序号，从 0 递增
         logic       last;
-        logic       split32;    // 产出两个独立缩放的 G32 部分和
+        logic [1:0] lane_mask;  // bit0 使能低 32 路，bit1 使能高 32 路（W_4B G32 半路兼容）
         logic       scale_bf16; // 权重 scale 格式：0=FP16，1=BF16/E8M0（由 OP_GEMM 提供）
     } dot_step_t;
     typedef logic [63:0][7:0] act_slice_t;
     typedef logic [63:0][1:0] trits_t; // 00=0，01=+1，10=-1
     typedef struct packed {
-        logic [511:0] codes;    // 本列当前 64 个元素，按格式紧排，低位起
-        logic [1:0][15:0] scale;
+        logic [511:0] codes;    // 本列当前 K64 窗口码字，按格式紧排，低位起
+        logic [15:0]  scale;    // 本列单路权重 scale（无 split32）
     } weight_slice_t;
     typedef struct packed {
         logic       bank;
@@ -215,7 +225,6 @@ package q1_pkg;
         logic [3:0] mask;       // 物理宏使能
         logic       decode_1d;  // 将阵列第 0 行送到 mask 指定的单宏
         logic       accum;      // 0 覆盖，1 读加写
-        logic       split32;
     } acc_tag_t;
 
     // VPU 内部。微操作保持 16 位，子字段见 ENCODING.md 的「16 位微指令」。
@@ -246,14 +255,15 @@ package q1_pkg;
     } transfer_t;
 
     typedef struct packed {
-        logic [33:0] reserved;
+        logic [26:0] reserved;
+        logic [6:0] wgt_scale_base;
         logic [6:0] wgt_base, act_base;
         logic [7:0] row_stride, k_stride, k;
         logic [15:0] n;
         logic [7:0] m;
-        logic [1:0] pad;
+        wgrp_e      w_grp;
         logic [9:0] acc_base;
-        logic scale_bf16, accum, decode_1d, g32;
+        logic scale_bf16, accum, decode_1d, act_g64;
         weight_e fmt;
         logic acc_bank, wgt_bank, act_bank;
     } gemm_t;
@@ -278,7 +288,7 @@ package q1_pkg;
         logic [2:0][7:0] half_offset;
         logic [2:0][3:0] inner_step;
         logic [2:0][9:0] outer_stride;
-        logic act_bank, g32, dual_row;
+        logic act_bank, g64, dual_row;
     } vcfg_t;
     typedef enum logic [4:0] {
         VADD, VSUB, VMUL, VFMA, VMAX, VMIN, VABS, VRELU,

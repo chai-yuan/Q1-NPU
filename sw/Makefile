@@ -57,6 +57,10 @@ TEST_SRCS := tests/test_q1_stack.c $(DRIVER_SRCS) $(ACCEL_CORE_SRCS) $(UTIL_FP_S
 TEST_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_SRCS:.c=.o))
 TEST_BIN  := $(BUILD_DIR)/tests/test_q1_stack
 
+TEST_V4_SRCS := tests/test_v4_smoke.c $(DRIVER_SRCS) $(UTIL_FP_SRCS)
+TEST_V4_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_V4_SRCS:.c=.o))
+TEST_V4_BIN  := $(BUILD_DIR)/tests/test_v4_smoke
+
 QWEN3_GENERIC_SRCS := \
 	model/qwen3/generic/q1-qwen3-generic.c \
 	$(QWEN3_COMMON_SRCS) \
@@ -80,10 +84,10 @@ MAE_GENERIC_OBJS := $(addprefix $(OBJ_DIR)/,$(MAE_GENERIC_SRCS:.c=.o))
 MAE_GENERIC_SO   := $(MODEL_DIR)/q1_mae_generic.so
 
 MODELS := $(QWEN3_GENERIC_SO) $(QWEN3_Q1V3_SO) $(MAE_GENERIC_SO)
-ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(QWEN3_GENERIC_OBJS) $(QWEN3_Q1V3_OBJS) $(MAE_GENERIC_OBJS))
+ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(TEST_V4_OBJS) $(QWEN3_GENERIC_OBJS) $(QWEN3_Q1V3_OBJS) $(MAE_GENERIC_OBJS))
 DEPS := $(ALL_OBJS:.o=.d)
 
-.PHONY: all models q1-infer test test-remote test-remote-v3 clean
+.PHONY: all models q1-infer test test-remote test-remote-v3 test-remote-v4 clean
 
 all: q1-infer models
 
@@ -112,6 +116,10 @@ $(TEST_BIN): $(TEST_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(TEST_OBJS) $(LDLIBS)
 
+$(TEST_V4_BIN): $(TEST_V4_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(TEST_V4_OBJS) $(LDLIBS)
+
 test: $(TEST_BIN)
 	Q1_BACKEND=soft ./$(TEST_BIN)
 
@@ -124,6 +132,10 @@ test-remote: $(TEST_BIN)
 test-remote-v3: $(TEST_BIN)
 	$(MAKE) -C ../hw/sim/remote_sim HW=v3 build
 	Q1_SIM_ARGS="$(SIM_ARGS)" python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_BIN)
+
+test-remote-v4: $(TEST_V4_BIN)
+	$(MAKE) -C ../hw/sim/remote_sim HW=v4 build
+	Q1_SIM_ARGS="$(SIM_ARGS)" python3 tests/run_remote_test.py ../hw/sim/remote_sim/build/Vbnn_sim_top ./$(TEST_V4_BIN)
 
 clean:
 	$(RM) q1-infer

@@ -12,18 +12,30 @@
 
 #include <stdlib.h>
 
-/* 通用 AXI4-Lite 控制寄存器偏移（v2 / v3 兼容基线） */
+/* 通用 AXI4-Lite 控制寄存器偏移（v2 / v3 / v4 兼容基线） */
 #define REG_CTRL_STATUS   0x00u
 #define REG_CYCLE_CNT     0x04u
-#define REG_CMD_LO        0x08u /* v2: 64-bit 指令低 32 位；v3: INSN_ADDR */
-#define REG_CMD_HI        0x0Cu /* v2: 64-bit 指令高 32 位；v3: INSN_COUNT */
+#define REG_CMD_LO        0x08u /* v2: 64-bit 指令低 32 位；v3/v4: INSN_ADDR */
+#define REG_CMD_HI        0x0Cu /* v2: 64-bit 指令高 32 位；v3/v4: INSN_COUNT */
 #define REG_DATA_BASE_LO  0x10u
 #define REG_DATA_BASE_HI  0x14u
-#define REG_INSN_RET_CNT  0x18u /* v2: CMD_DONE_CNT；v3: INSN_RET_CNT */
+#define REG_INSN_RET_CNT  0x18u /* v2: CMD_DONE_CNT；v3/v4: INSN_RET_CNT */
+#define REG_ERR_CODE      0x1Cu /* v3/v4: 详细硬件错误码位掩码 */
 #define REG_CORE_ID       0x20u
 #define REG_V3_COMP_ACT   0x24u /* v3: PERF_COMP_ACTIVE */
 #define REG_V3_LOAD_BUSY  0x28u /* v3: PERF_LOAD_BUSY */
 #define REG_V3_COMP_STALL 0x2Cu /* v3: PERF_COMP_STALL */
+#define REG_V4_LOAD_ACT   0x24u
+#define REG_V4_COMP_ACT   0x28u
+#define REG_V4_VPU_ACT    0x2Cu
+#define REG_V4_STORE_ACT  0x30u
+#define REG_V4_LOAD_WSEM  0x34u
+#define REG_V4_COMP_WSEM  0x38u
+#define REG_V4_VPU_WSEM   0x3Cu
+#define REG_V4_STORE_WSEM 0x40u
+#define REG_V4_LOAD_WDMA  0x44u
+#define REG_V4_STORE_WDMA 0x48u
+#define REG_V4_FETCH_WDMA 0x4Cu
 
 #define CTRL_LAUNCH       (1u << 0)
 #define CTRL_DONE         (1u << 1)
@@ -53,6 +65,22 @@ static const DrvCounterDesc g_v3_counters[] = {
     { REG_V3_COMP_STALL, "comp_stall",   Q1_COUNTER_CYCLES }
 };
 
+static const DrvCounterDesc g_v4_counters[] = {
+    { REG_CYCLE_CNT,     "cycles",         Q1_COUNTER_CYCLES },
+    { REG_INSN_RET_CNT,  "insn_retired",   Q1_COUNTER_COUNT  },
+    { REG_V4_LOAD_ACT,   "load_active",    Q1_COUNTER_CYCLES },
+    { REG_V4_COMP_ACT,   "comp_active",    Q1_COUNTER_CYCLES },
+    { REG_V4_VPU_ACT,    "vpu_active",     Q1_COUNTER_CYCLES },
+    { REG_V4_STORE_ACT,  "store_active",   Q1_COUNTER_CYCLES },
+    { REG_V4_LOAD_WSEM,  "load_wait_sem",  Q1_COUNTER_CYCLES },
+    { REG_V4_COMP_WSEM,  "comp_wait_sem",  Q1_COUNTER_CYCLES },
+    { REG_V4_VPU_WSEM,   "vpu_wait_sem",   Q1_COUNTER_CYCLES },
+    { REG_V4_STORE_WSEM, "store_wait_sem", Q1_COUNTER_CYCLES },
+    { REG_V4_LOAD_WDMA,  "load_wait_dma",  Q1_COUNTER_CYCLES },
+    { REG_V4_STORE_WDMA, "store_wait_dma", Q1_COUNTER_CYCLES },
+    { REG_V4_FETCH_WDMA, "fetch_wait_dma", Q1_COUNTER_CYCLES }
+};
+
 struct q1_driver {
     const Q1_TransportOps* tx;
     Q1_TransportCtx tx_ctx;
@@ -63,6 +91,7 @@ struct q1_driver {
     size_t counter_count;
     uint64_t* perf_accum;
     uint32_t submits_since_flush;
+    uint32_t last_hw_error;
 };
 
 struct q1_drv_mem {
@@ -141,13 +170,36 @@ Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
         info.tile_k     = 128u;
         counter_descs   = g_v3_counters;
         counter_count   = sizeof(g_v3_counters) / sizeof(g_v3_counters[0]);
+    } else if (core_id == Q1_HW_ID_V4) {
+        info.insn_bytes = 16u;
+        if (info.dma_align < 16u)
+            info.dma_align = 16u;
+        info.tile_m     = 32u;
+        info.tile_n     = 128u;
+        info.tile_k     = 128u;
+        counter_descs   = g_v4_counters;
+        counter_count   = sizeof(g_v4_counters) / sizeof(g_v4_counters[0]);
     } else {
         tx->close(tx_ctx);
         return Q1_ENOTSUP;
     }
 
-    if (!tx->mmio_write32(tx_ctx, REG_CTRL_STATUS, CTRL_SOFT_RESET) ||
-        !tx->mmio_write32(tx_ctx, REG_DATA_BASE_LO, 0u) ||
+    if (!tx->mmio_write32(tx_ctx, REG_CTRL_STATUS, CTRL_SOFT_RESET)) {
+        tx->close(tx_ctx);
+        return Q1_EIO;
+    }
+    if (core_id == Q1_HW_ID_V3 || core_id == Q1_HW_ID_V4) {
+        for (;;) {
+            uint32_t st = 0u;
+            if (!tx->mmio_read32(tx_ctx, REG_CTRL_STATUS, &st)) {
+                tx->close(tx_ctx);
+                return Q1_EIO;
+            }
+            if (!(st & CTRL_BUSY))
+                break;
+        }
+    }
+    if (!tx->mmio_write32(tx_ctx, REG_DATA_BASE_LO, 0u) ||
         !tx->mmio_write32(tx_ctx, REG_DATA_BASE_HI, 0u)) {
         tx->close(tx_ctx);
         return Q1_EIO;
@@ -277,8 +329,8 @@ static Q1_Status submit_v2(Q1_Driver drv, Q1_DrvMem insn_mem,
     return Q1_OK;
 }
 
-static Q1_Status submit_v3(Q1_Driver drv, Q1_DrvMem insn_mem,
-                           size_t byte_offset, uint32_t insn_count) {
+static Q1_Status submit_dma_fetch(Q1_Driver drv, Q1_DrvMem insn_mem,
+                                  size_t byte_offset, uint32_t insn_count) {
     q1_phy_addr_t insn_addr = drv->tx->mem_phy_addr(insn_mem->tx_mem) + byte_offset;
     if ((insn_addr & 15u) != 0 || insn_addr > UINT32_MAX)
         return Q1_EINVAL;
@@ -297,6 +349,9 @@ static Q1_Status submit_v3(Q1_Driver drv, Q1_DrvMem insn_mem,
                 if (!drv->tx->mmio_read32(drv->tx_ctx, REG_CTRL_STATUS, &st))
                     return Q1_EIO;
             }
+            uint32_t err = 0u;
+            if (drv->tx->mmio_read32(drv->tx_ctx, REG_ERR_CODE, &err))
+                drv->last_hw_error = err;
             (void)drv->tx->mmio_write32(drv->tx_ctx, REG_CTRL_STATUS, CTRL_ERROR | CTRL_DONE);
             return Q1_EIO;
         }
@@ -337,11 +392,12 @@ Q1_Status Q1_DrvSubmit(Q1_Driver drv,
             cycles_before = drv->perf_accum[0];
     }
 
+    drv->last_hw_error = 0u;
     Q1_Status st;
     if (drv->info.hw_id == Q1_HW_ID_V2)
         st = submit_v2(drv, insn_mem, byte_offset, insn_count);
-    else if (drv->info.hw_id == Q1_HW_ID_V3)
-        st = submit_v3(drv, insn_mem, byte_offset, insn_count);
+    else if (drv->info.hw_id == Q1_HW_ID_V3 || drv->info.hw_id == Q1_HW_ID_V4)
+        st = submit_dma_fetch(drv, insn_mem, byte_offset, insn_count);
     else
         return Q1_ENOTSUP;
 
@@ -402,6 +458,10 @@ Q1_Status Q1_DrvPerfReset(Q1_Driver drv) {
         memset(drv->perf_accum, 0, drv->counter_count * sizeof(uint64_t));
     drv->submits_since_flush = 0u;
     return drv_perf_clear_hw(drv);
+}
+
+uint32_t Q1_DrvLastError(Q1_Driver drv) {
+    return drv ? drv->last_hw_error : 0u;
 }
 
 static const Q1_DrvOps g_drv_ops = {

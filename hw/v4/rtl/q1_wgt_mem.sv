@@ -11,8 +11,9 @@ q1_wgt_mem (Q1-NPU v4 双区权重数据与缩放分离片上 1RW 存储体)
   - Scale SRAM：1 × (64 × 128b) = 1 KiB/区，逻辑上为 128 × 64b（每字存相邻
     两组 4 列 × 16b scale，读口按 scale_addr[0] 选低/高 64b）。
 - 访问契约：
-  - q1_load_engine 经 wgt_wr 单拍写 Data（按列 0..3 条带化写 16 B 码字）或
-    单拍写 Scale（每次写 16 B = 2 组 4 列 scale），零齿轮箱、零填充；
+  - q1_load_engine 经 wgt_wr 单拍写 Data（按列 0..3 条带化写 16 B 码字，支持
+    TQ1 紧凑解包偶发双列同写，利用 4 颗独立列宏实现零新增端口）或单拍写 Scale
+    （每次写 16 B = 2 组 4 列 scale）；
   - q1_compute_engine 经 wgt_rd 同拍独立读取目标区全部 4 列码字与 4 列 scale；
   - 读延迟固定 1 拍（不加额外出口采样寄存），输出按上拍 wgt_rd.bank 与
     scale_addr[0] 选区/选半字；同区读写互斥由指令流信号量保证，无反压。
@@ -41,11 +42,13 @@ module q1_wgt_mem import q1_pkg::*; (
             .addr(sw ? wgt_wr.scale_addr : wgt_rd.scale_addr[6:1]),
             .wdata(wgt_wr.scale_data), .rdata(scale_rows[b]));
         for (genvar c = 0; c < 4; c++) begin : g_col
-            wire dw = wgt_wr.data_en && wgt_wr.bank == b && wgt_wr.col == c;
+            wire dw0 = wgt_wr.data_en  && wgt_wr.bank == b && wgt_wr.col  == c;
+            wire dw1 = wgt_wr.data_en1 && wgt_wr.bank == b && wgt_wr.col1 == c;
+            wire dw  = dw0 || dw1;
             q1_prim_sram_1rw #(.WIDTH(128), .DEPTH(128)) u_data (
                 .clock, .en(dw || (wgt_rd.data_en && wgt_rd.bank == b)), .we(dw),
-                .addr(dw ? wgt_wr.data_addr : wgt_rd.data_addr),
-                .wdata(wgt_wr.data), .rdata(data_rows[b][c]));
+                .addr(dw0 ? wgt_wr.data_addr : dw1 ? wgt_wr.data_addr1 : wgt_rd.data_addr),
+                .wdata(dw0 ? wgt_wr.data : wgt_wr.data1), .rdata(data_rows[b][c]));
         end
     end
 endmodule

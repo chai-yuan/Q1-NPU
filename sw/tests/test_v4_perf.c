@@ -60,10 +60,14 @@ static void prepare(const Format* f, Shape s, Q1_DrvMem act, Q1_DrvMem data,
                     Q1_DrvMem scale, float* ref) {
     const uint32_t blocks = s.k / 128, n = s.nt * s.tiles;
     const uint32_t bits = fmt_words128(f->fmt), groups = grp_scales128(f->group);
+    const int tq1_packed = f->fmt == Q1_V4_W_TQ1;
+    const uint32_t d_words = blocks * s.nt * bits;
+    const uint32_t d_beats = tq1_packed ? q1_v4_tq1_packed_beats(d_words) : d_words;
     uint32_t seed = 42;
     float* a = malloc(s.m * s.k * sizeof(float));
     float* w = malloc(s.k * sizeof(float));
     CHECK(a && w);
+    memset(Q1_DrvMemPtr(data), 0, Q1_DrvMemSize(data));
     for (uint32_t r = 0; r < s.m; r++) {
         for (uint32_t b = 0; b < blocks; b++) {
             int8_t qs[128];
@@ -79,10 +83,11 @@ static void prepare(const Format* f, Shape s, Q1_DrvMem act, Q1_DrvMem data,
     }
     for (uint32_t col = 0; col < n; col++) {
         uint32_t tile = col / s.nt, j = col % s.nt;
-        uint8_t* d = (uint8_t*)Q1_DrvMemPtr(data) + tile * blocks * s.nt * bits * 16;
+        uint8_t* d = (uint8_t*)Q1_DrvMemPtr(data) + tile * d_beats * 16;
         uint8_t* sc = (uint8_t*)Q1_DrvMemPtr(scale) + tile * blocks * s.nt * groups * 2;
         for (uint32_t b = 0; b < blocks; b++) {
             uint8_t packed[128] = { 0 };
+            uint8_t trits[128] = { 0 };
             for (uint32_t g = 0; g < groups; g++) {
                 float ws = groups == 4 ? g32_scale(col, b, g)
                                        : ((col + b + g) % 2 ? 1.0f : 0.5f);
@@ -97,6 +102,7 @@ static void prepare(const Format* f, Shape s, Q1_DrvMem act, Q1_DrvMem data,
                         value = code ? 1 : -1;
                     } else if (f->fmt == Q1_V4_W_TQ1) {
                         value = code == 1 ? 1 : code == 2 ? -1 : 0;
+                        trits[i] = (uint8_t)(code == 3 ? 0 : code);
                     } else {
                         /* 每个 K128 都让 W8/A8 高三轮参与运算，含有符号边界。 */
                         value = i == 0 ? -128 : i == 1 ? 127 : (int)(code % 15) - 7;
@@ -106,8 +112,16 @@ static void prepare(const Format* f, Shape s, Q1_DrvMem act, Q1_DrvMem data,
                     w[b * 128 + i] = value * ws * (f->bias == -1 ? 0.5f : 1.0f);
                 }
             }
-            for (uint32_t p = 0; p < bits; p++)
-                put_wgt_data_word(d, s.nt, b * bits + p, j, packed + p * 16);
+            if (tq1_packed) {
+                for (uint32_t p = 0; p < 2; p++) {
+                    uint8_t word13[13];
+                    q1_v4_pack_tq1_k64(trits + p * 64, word13);
+                    put_wgt_tq1_packed_word(d, s.nt, b * 2 + p, j, word13);
+                }
+            } else {
+                for (uint32_t p = 0; p < bits; p++)
+                    put_wgt_data_word(d, s.nt, b * bits + p, j, packed + p * 16);
+            }
         }
         for (uint32_t r = 0; r < s.m; r++) {
             float dot = 0;
@@ -207,6 +221,8 @@ static int run_case(Q1_Driver drv, Q1_DrvMem cmd, const Format* f, Shape s, uint
     const uint32_t quads = ((s.m + 3) / 4) * (s.nt / 4);
     const uint32_t a = s.m * blocks * (f->act == Q1_V4_ACT_FMT_INT8 ? 8 : 9);
     const uint32_t d = s.nt * blocks * fmt_words128(f->fmt);
+    const int tq1_packed = f->fmt == Q1_V4_W_TQ1;
+    const uint32_t d_beats = tq1_packed ? q1_v4_tq1_packed_beats(d) : d;
     const uint32_t sc = s.nt * blocks * grp_scales128(f->group) / 8;
     const uint32_t y = s.m * s.nt / 8;
     CHECK(s.m && s.nt && s.k && s.tiles);
@@ -216,7 +232,7 @@ static int run_case(Q1_Driver drv, Q1_DrvMem cmd, const Format* f, Shape s, uint
     CHECK(quads <= Q1_V4_ACC_WORDS);
 
     Q1_DrvMem act = alloc_buf(drv, a * 16);
-    Q1_DrvMem data = alloc_buf(drv, d * s.tiles * 16);
+    Q1_DrvMem data = alloc_buf(drv, d_beats * s.tiles * 16);
     Q1_DrvMem scale = alloc_buf(drv, sc * s.tiles * 16);
     Q1_DrvMem out = alloc_buf(drv, y * s.tiles * 16);
     float* ref = malloc(s.m * n * sizeof(float));
@@ -252,7 +268,8 @@ static int run_case(Q1_Driver drv, Q1_DrvMem cmd, const Format* f, Shape s, uint
         ex.agu[0].target = Q1_V4_AGU_ACC0 + bank;
         ex.agu[2].target = Q1_V4_AGU_VSP0 + bank;
         cs_push(&cs, q1_v4_insn_load(reuse ? lc : 0, 0, Q1_V4_LD_WGT, bank,
-                    Q1_V4_WGT_SUB_DATA, 0, Q1_DrvMemPhyAddr(data) + t * d * 16, 0, 1, d));
+                    tq1_packed ? Q1_V4_WGT_SUB_TQ1_PACKED : Q1_V4_WGT_SUB_DATA, 0,
+                    Q1_DrvMemPhyAddr(data) + t * d_beats * 16, 0, 1, d));
         cs_push(&cs, q1_v4_insn_load(0, lc, Q1_V4_LD_WGT, bank,
                     Q1_V4_WGT_SUB_SCALE, 0, Q1_DrvMemPhyAddr(scale) + t * sc * 16, 0, 1, sc));
         cs_push(&cs, q1_v4_insn_gemm(cl | (reuse ? cv : 0), cv | (release ? cl : 0), &gp));
@@ -266,7 +283,7 @@ static int run_case(Q1_Driver drv, Q1_DrvMem cmd, const Format* f, Shape s, uint
     const uint32_t issue = quads * blocks * slices * f->passes;
     const int half = f->passes == 1 && gp.act_g64;
     Q1_PerfCounter perf[COUNTERS], core[COUNTERS];
-    uint64_t cycles = measure(drv, cmd, &cs, perf, a + s.tiles * (d + sc),
+    uint64_t cycles = measure(drv, cmd, &cs, perf, a + s.tiles * (d_beats + sc),
                               s.tiles * issue, s.tiles * v, s.tiles * y);
     verify(s, out, ref, 0, 1);
 
@@ -285,7 +302,7 @@ static int run_case(Q1_Driver drv, Q1_DrvMem cmd, const Format* f, Shape s, uint
     verify(s, out, ref, n - s.nt, REPEATS + 1);
 
     /* 无争用四段流水的周期下界。首次覆盖免读 Acc，每块 Act 内部至少读 M*K/16 拍。 */
-    const uint32_t ratio = 128 / axi, l = ratio * (d + sc), st = ratio * y;
+    const uint32_t ratio = 128 / axi, l = ratio * (d_beats + sc), st = ratio * y;
     const uint32_t c = max_u32(s.m * blocks * 8, half ? 2 * issue - quads : issue);
     const uint32_t interval = max_u32(max_u32(l, c), max_u32(v, st));
     const uint32_t lower = ratio * a + l + c + v + st + (s.tiles - 1) * interval;

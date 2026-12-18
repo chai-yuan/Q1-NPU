@@ -77,8 +77,40 @@ typedef struct {
 #define Q1_V4_LD_PWL            3u
 
 /* OP_LOAD Wgt 子格式 [15:14] */
-#define Q1_V4_WGT_SUB_DATA      0u
-#define Q1_V4_WGT_SUB_SCALE     1u
+#define Q1_V4_WGT_SUB_DATA       0u
+#define Q1_V4_WGT_SUB_SCALE      1u
+#define Q1_V4_WGT_SUB_TQ1_PACKED 2u
+
+/*
+ * 将 64 个三值编码（0=0, 1=+1, 2=-1，其余视为 0）按自然小端 Base-3 紧密打包为 13 B：
+ *   - out[0..11] 各存 5 个连续元素：d0 + 3*d1 + 9*d2 + 27*d3 + 81*d4 (0..242)
+ *   - out[12]    存末 4 个元素：    d0 + 3*d1 + 9*d2 + 27*d3         (0..80)
+ */
+static inline void q1_v4_pack_tq1_k64(const uint8_t trits[64], uint8_t out[13]) {
+    for (unsigned b = 0u; b < 12u; b++) {
+        unsigned v = 0u, p = 1u;
+        for (unsigned j = 0u; j < 5u; j++) {
+            unsigned d = trits[b * 5u + j];
+            if (d > 2u) d = 0u;
+            v += d * p;
+            p *= 3u;
+        }
+        out[b] = (uint8_t)v;
+    }
+    unsigned v = 0u, p = 1u;
+    for (unsigned j = 0u; j < 4u; j++) {
+        unsigned d = trits[60u + j];
+        if (d > 2u) d = 0u;
+        v += d * p;
+        p *= 3u;
+    }
+    out[12] = (uint8_t)v;
+}
+
+/* 计算 count 个紧凑 TQ1 输出字（13 B/字）所需的 16 B DMA 拍数。 */
+static inline uint32_t q1_v4_tq1_packed_beats(uint32_t words) {
+    return (words * 13u + 15u) >> 4;
+}
 
 /* OP_LOAD Act 格式 [15:14]。三种格式只允许 [-127,127]，W_I8 权重可用 -128。 */
 #define Q1_V4_ACT_FMT_INT8      0u

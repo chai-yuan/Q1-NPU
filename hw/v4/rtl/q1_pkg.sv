@@ -127,6 +127,10 @@ package q1_pkg;
         logic [1:0] col;
         logic [6:0] data_addr;
         beat_t      data;
+        logic       data_en1;   // 第二列并行写使能（TQ1 紧凑解包偶发双写，col1 恒不等于 col）
+        logic [1:0] col1;
+        logic [6:0] data_addr1;
+        beat_t      data1;
         logic       scale_en;
         logic [5:0] scale_addr; // 64 × 128b（每字含相邻两组 4 列 scale）
         beat_t      scale_data;

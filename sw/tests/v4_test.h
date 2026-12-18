@@ -100,6 +100,19 @@ static void put_wgt_data_word(uint8_t* base, uint32_t n_cols, uint32_t k_word,
 }
 
 /*
+ * 将单列单 K64 的紧凑 TQ1（13 B）按同序条带化布局写入 DDR 缓冲区：
+ *   w_data 逻辑视图：[k_word = 0 .. K*2 - 1][n_quad = 0 .. N/4 - 1][col = 0..3][13 B]
+ */
+static void put_wgt_tq1_packed_word(uint8_t* base, uint32_t n_cols, uint32_t k_word,
+                                    uint32_t col_idx, const uint8_t word13[13]) {
+    uint32_t nc     = n_cols / 4u;
+    uint32_t n_quad = col_idx / 4u;
+    uint32_t lane   = col_idx % 4u;
+    size_t word_idx = ((size_t)k_word * nc + n_quad) * 4u + lane;
+    memcpy(base + word_idx * 13u, word13, 13u);
+}
+
+/*
  * 将单列单 K 组的 16-bit scale 写入 DDR Scale 缓冲区：
  *   w_scale 逻辑视图：[k_grp = 0 .. K*scales128 - 1][n_quad = 0 .. N/4 - 1][4 cols × 2 B]
  */

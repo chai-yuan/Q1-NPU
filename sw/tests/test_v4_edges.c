@@ -213,6 +213,131 @@ static void test_dma_sync(Q1_Driver drv, Q1_DrvMem cmd) {
     puts("PASS 4 KiB DMA crossing, tail WSTRB, SYNC on 12 directed edges");
 }
 
+/*
+ * 紧凑 TQ1 (LD_WGT fmt=2, 13B/K64) 边界测试：
+ *   - mode 0 (Prefill/Decode): N=4, K=3 -> count=24 非 16 倍数，放 Bank1 顶端，尾填充置 0xFF；
+ *   - mode 1 (2D stride): rows=3, count=8, stride=128 > row_bytes=112，逐行不合并且行间填 0xFF；
+ *   - mode 2 (越界 Base-3 码): 字节 0..11 填 243..255、字节 12 填 81..255，验证全部安全归零。
+ */
+static void test_tq1_packed_edges(Q1_Driver drv, Q1_DrvMem cmd, int mode, int decode) {
+    enum { K = 3, N = 4, ROW_STEP = 7, K_STEP = 2 };
+    const unsigned m = decode ? 1 : 3;
+    const unsigned span = (m - 1) * ROW_STEP + (K - 1) * K_STEP + 1;
+    const unsigned data_words = K * 2 * N; /* 24 */
+    const unsigned scale_words = (K + 1) / 2;
+    const unsigned row_words = mode == 1 ? (2 * N) : data_words;
+    const unsigned rows = mode == 1 ? K : 1;
+    const unsigned row_beats = q1_v4_tq1_packed_beats(row_words);
+    const unsigned stride = mode == 1 ? (row_beats * 16 + 16) : 0;
+    const unsigned row_pitch = stride ? stride : (row_beats * 16);
+
+    Q1_DrvMem a = alloc_zero(drv, span * 128);
+    Q1_DrvMem w = alloc_zero(drv, rows * row_pitch);
+    Q1_DrvMem s = alloc_zero(drv, scale_words * 16);
+    Q1_DrvMem y = alloc_zero(drv, 32);
+    memset(Q1_DrvMemPtr(w), 0xff, rows * row_pitch);
+    memset(Q1_DrvMemPtr(y), 0xa5, 32);
+
+    float ref[3][N] = { 0 };
+    for (unsigned k = 0; k < K; k++) {
+        for (unsigned r = 0; r < m; r++) {
+            int8_t qs[128];
+            for (unsigned i = 0; i < 128; i++)
+                qs[i] = activation(r, k, i);
+            put_act_block(Q1_DrvMemPtr(a), Q1_V4_ACT_FMT_INT8, ROW_STEP, r, k * K_STEP, 0, 0, qs);
+        }
+        uint8_t* w_dst = (uint8_t*)Q1_DrvMemPtr(w) + (mode == 1 ? k * row_pitch : 0);
+        for (unsigned c = 0; c < N; c++) {
+            const float scales[] = { 1, 0x1p-24f, 0x1p-15f };
+            float scale = c == 3 ? g32_scale(c, k, 0) : scales[c];
+            put_wgt_scale(Q1_DrvMemPtr(s), N, k, c, q1_f32_to_fp16(scale));
+            uint8_t trits[128] = { 0 };
+            int dot[3] = { 0 };
+            for (unsigned i = 0; i < 128; i++) {
+                unsigned code;
+                int value = weight(Q1_V4_W_TQ1, c, k, i, &code);
+                trits[i] = (uint8_t)(code == 3 ? 0 : code);
+                if (mode != 2) {
+                    for (unsigned r = 0; r < m; r++)
+                        dot[r] += activation(r, k, i) * value;
+                }
+            }
+            for (unsigned r = 0; r < m; r++)
+                ref[r][c] += dot[r] * scale;
+            for (unsigned j = 0; j < 2; j++) {
+                uint8_t word13[13];
+                if (mode == 2) {
+                    for (unsigned b = 0; b < 12; b++)
+                        word13[b] = (uint8_t)(243u + ((k * 17u + c * 5u + j * 3u + b) % 13u));
+                    word13[12] = (uint8_t)(81u + ((k * 19u + c * 7u + j) % 175u));
+                } else {
+                    q1_v4_pack_tq1_k64(trits + j * 64, word13);
+                }
+                put_wgt_tq1_packed_word(w_dst, N, (mode == 1 ? 0 : k * 2) + j, c, word13);
+            }
+        }
+    }
+
+    Q1_V4GemmParams gp = {
+        .act_bank = 1, .wgt_bank = 1, .acc_bank = 1, .fmt = Q1_V4_W_TQ1, .w_grp = Q1_V4_WG_128,
+        .decode_1d = decode, .acc_base = decode ? 1023 : 255,
+        .m = m, .n = N, .k = K, .k_stride = K_STEP, .row_stride = ROW_STEP,
+        .act_base = 128 - span, .wgt_base = 128 - data_words / 4,
+        .wgt_scale_base = 128 - 2 * scale_words
+    };
+    CmdStream cs;
+    cs_init(&cs);
+    cs_push(&cs, q1_v4_insn_load(0, 0, Q1_V4_LD_ACT, 1, Q1_V4_ACT_FMT_INT8,
+                                 gp.act_base, upload(a), 0, 1, span));
+    cs_push(&cs, q1_v4_insn_load(0, 0, Q1_V4_LD_WGT, 1, Q1_V4_WGT_SUB_TQ1_PACKED,
+                                 4 * gp.wgt_base, upload(w), stride, rows, row_words));
+    cs_push(&cs, q1_v4_insn_load(0, Q1_V4_SEM(Q1_V4_Q_LOAD, Q1_V4_Q_COMP),
+                                 Q1_V4_LD_WGT, 1, Q1_V4_WGT_SUB_SCALE,
+                                 gp.wgt_scale_base / 2, upload(s), 0, 1, scale_words));
+    cs_push(&cs, q1_v4_insn_gemm(Q1_V4_SEM(Q1_V4_Q_COMP, Q1_V4_Q_LOAD),
+                                 Q1_V4_SEM(Q1_V4_Q_COMP, Q1_V4_Q_VPU), &gp));
+    const uint16_t prog[] = {
+        q1_v4_uop_vld(0, 0, 0, 1), q1_v4_uop_vst(0, 2, 0, 1),
+        q1_v4_uop_loop(0, 124, 0), q1_v4_uop_halt()
+    };
+    cs_push_vpu_prog(&cs, 0, 0, 124, prog, 4);
+    Q1_V4VpuCfg cfg = { .inner_step = { 1, 0, 1 } };
+    Q1_V4VpuExec ex = { .pc = 124, .inner_m1 = decode ? 0 : 1 };
+    ex.agu[0].target = Q1_V4_AGU_ACC1;
+    ex.agu[0].base = decode ? 511 : 510;
+    ex.agu[2].target = Q1_V4_AGU_VSP2;
+    ex.agu[2].base = decode ? 511 : 510;
+    cs_push(&cs, q1_v4_insn_vpu_cfg(0, 0, &cfg));
+    cs_push(&cs, q1_v4_insn_vpu_exec(Q1_V4_SEM(Q1_V4_Q_VPU, Q1_V4_Q_COMP),
+                                     Q1_V4_SEM(Q1_V4_Q_VPU, Q1_V4_Q_STORE), &ex));
+    unsigned bytes = decode ? 16 : 24;
+    cs_push(&cs, q1_v4_insn_store(Q1_V4_SEM(Q1_V4_Q_STORE, Q1_V4_Q_VPU), 0,
+                                  2, ex.agu[2].base, upload(y), 0, 1, bytes));
+    cs_push(&cs, q1_v4_insn_finish());
+    CHECK(cs_submit(drv, cmd, &cs, NULL) == Q1_OK);
+    CHECK(Q1_DrvMemSync(y, 0, 32, Q1_SYNC_FROM_DEVICE) == Q1_OK);
+    const uint16_t* out = Q1_DrvMemPtr(y);
+    for (unsigned r = 0; r < m; r++) {
+        for (unsigned c = 0; c < N; c++) {
+            uint32_t raw;
+            memcpy(&raw, &ref[r][c], sizeof raw);
+            uint16_t got = out[(decode ? 4 : r * N) + c];
+            if (got != raw >> 16) {
+                fprintf(stderr, "TQ1 packed mode=%d M=%u [%u,%u] got=%g ref=%g\n",
+                        mode, m, r, c, q1_bf16_to_f32(got), ref[r][c]);
+                exit(1);
+            }
+        }
+    }
+    for (unsigned i = bytes; i < 32; i++)
+        CHECK(((uint8_t*)out)[i] == 0xa5);
+    Q1_DrvMemFree(y);
+    Q1_DrvMemFree(s);
+    Q1_DrvMemFree(w);
+    Q1_DrvMemFree(a);
+    printf("PASS TQ1 packed edge mode=%d M=%u N=4 K=384\n", mode, m);
+}
+
 int main(void) {
     test_act_range();
     Q1_Driver drv;
@@ -228,6 +353,10 @@ int main(void) {
         for (unsigned group = 0; group <= max_group[fmt]; group++)
             for (int decode = 0; decode <= 1; decode++)
                 test_gemm(drv, cmd, fmt, group, decode);
+    test_tq1_packed_edges(drv, cmd, 0, 0);
+    test_tq1_packed_edges(drv, cmd, 0, 1);
+    test_tq1_packed_edges(drv, cmd, 1, 0);
+    test_tq1_packed_edges(drv, cmd, 2, 0);
     Q1_DrvMemFree(cmd);
     CHECK(Q1_DrvClose(drv) == Q1_OK);
     return 0;

@@ -19,3 +19,6 @@
 	path = references/nvdla
 	url = https://github.com/nvdla/hw.git
 	branch = master
+[submodule "references/stable-diffusion.cpp"]
+	path = references/stable-diffusion.cpp
+	url = https://github.com/leejet/stable-diffusion.cpp.git

@@ -9,6 +9,8 @@ sw/build/
 *.out
 *.bin
 *.gguf
+*.safetensors
+*.sft
 *.f32
 *.u8
 

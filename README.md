@@ -26,13 +26,14 @@
 
 ## 参考项目
 
-本仓库在 [`references/`](references/) 下以 Git Submodule 形式收录了若干优秀开源加速器项目供学习与对照：
+本仓库在 [`references/`](references/) 下以 Git Submodule 形式收录了若干优秀开源加速器与推理参考项目供学习与对照：
 
 - **[Apache TVM VTA](https://github.com/apache/tvm-vta)**（[`references/tvm-vta`](references/tvm-vta)）：**本项目架构设计受启发最大的参考对象**，Q1-NPU v3 的 Load / Compute / Store 解耦指令队列、任务依赖同步机制与软件驱动分层均深受 VTA 启发。
 - **[Gemmini](https://github.com/ucb-bar/gemmini)**（[`references/gemmini`](references/gemmini)）：参考其加速器微架构组织与端到端系统集成思路。
 - **[RedMulE](https://github.com/pulp-platform/redmule)**（[`references/redmule`](references/redmule)）：参考其紧凑矩阵引擎与低精度硬件设计。
 - **[TriXium](https://github.com/enjoy-digital/trixium)**（[`references/trixium`](references/trixium)）：面向 FPGA 的开源三值 LLM 加速器，与本项目目标高度相近，用于对照系统架构与带宽利用策略。
 - **[NVIDIA NVDLA](https://github.com/nvdla/hw)**（[`references/nvdla`](references/nvdla)）提供 1,024 路 INT8 MAC 的[配置](references/nvdla/spec/defs/nv_medium_1024_full.spec)，用于研究卷积缓存、数据复用和后处理流水线。面积与模型对照见[总表](hw/sta/compare/README.md)。
+- **[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)**（[`references/stable-diffusion.cpp`](references/stable-diffusion.cpp)）：基于 GGML 的纯 C/C++ 扩散模型推理与量化转换工具，用作 FLUX.2-klein 等图像生成/编辑模型在 `Q4_0` / `MXFP4` 下的独立参考实现与外部真值标杆。
 
 ---
 

@@ -98,6 +98,7 @@ typedef struct {
     uint32_t    cb_passes;
     int32_t     cb_exp_bias;
     int         split_accum_k; /* K=2 时拆为两次 OP_GEMM 测 accum=0 -> accum=1 */
+    int         tq1_packed;    /* W_TQ1 使用 LD_WGT fmt=2 (13B/K64) 紧凑加载 */
 } GemmTestCase;
 
 static float decode_w_scale(uint16_t raw, uint32_t scale_bf16) {
@@ -118,10 +119,11 @@ static void run_prefill_gemm_case(Q1_Driver drv, Q1_DrvMem cmd_mem, const GemmTe
     const uint32_t w128      = fmt_words128(tc->w_fmt);
     const uint32_t s128      = grp_scales128(tc->w_grp);
     const uint32_t w_beats   = K * w128 * nc * 4u;
+    const uint32_t w_load_beats = tc->tq1_packed ? q1_v4_tq1_packed_beats(w_beats) : w_beats;
     const uint32_t ws_beats  = K * s128 * (nc / 2u); /* N 为 8 的倍数 => 每组 nc/2 个 16B 拍 */
     const size_t act_blk_sz  = (tc->act_fmt == Q1_V4_ACT_FMT_INT8) ? 128u : 144u;
     const size_t act_bytes   = (size_t)M * K * act_blk_sz;
-    const size_t wdata_bytes = (size_t)w_beats * 16u;
+    const size_t wdata_bytes = (size_t)w_load_beats * 16u;
     const size_t wsc_bytes   = (size_t)ws_beats * 16u;
     const size_t out_stride  = (size_t)N * 2u; /* N 为 8 的倍数 => 16B 对齐 */
     const size_t out_bytes   = (size_t)M * out_stride;
@@ -184,7 +186,9 @@ static void run_prefill_gemm_case(Q1_Driver drv, Q1_DrvMem cmd_mem, const GemmTe
             }
 
             uint8_t col_bytes[128];
+            uint8_t tq1_trits[128];
             memset(col_bytes, 0, sizeof col_bytes);
+            memset(tq1_trits, 0, sizeof tq1_trits);
             for (uint32_t i = 0u; i < 128u; i++) {
                 uint32_t g = i / grp_len;
                 float w_val = 0.0f;
@@ -198,6 +202,7 @@ static void run_prefill_gemm_case(Q1_Driver drv, Q1_DrvMem cmd_mem, const GemmTe
                 } else if (tc->w_fmt == Q1_V4_W_TQ1) {
                     uint32_t t = seed % 3u; /* 0->0, 1->+1(01), 2->-1(10) */
                     col_bytes[i >> 2] |= (uint8_t)(t << ((i & 3u) * 2u));
+                    tq1_trits[i] = (uint8_t)t;
                     w_val = (t == 1u) ? 1.0f : (t == 2u) ? -1.0f : 0.0f;
                 } else if (tc->w_fmt == Q1_V4_W_W2) {
                     uint32_t idx = seed & 3u;
@@ -219,8 +224,16 @@ static void run_prefill_gemm_case(Q1_Driver drv, Q1_DrvMem cmd_mem, const GemmTe
                 ref_w[(size_t)n * K_dim + kb * 128u + i] = w_val * ws_vals[g];
             }
 
-            for (uint32_t w = 0u; w < w128; w++)
-                put_wgt_data_word(wdata_buf, N, kb * w128 + w, n, col_bytes + w * 16u);
+            if (tc->tq1_packed) {
+                for (uint32_t w = 0u; w < 2u; w++) {
+                    uint8_t word13[13];
+                    q1_v4_pack_tq1_k64(tq1_trits + w * 64u, word13);
+                    put_wgt_tq1_packed_word(wdata_buf, N, kb * 2u + w, n, word13);
+                }
+            } else {
+                for (uint32_t w = 0u; w < w128; w++)
+                    put_wgt_data_word(wdata_buf, N, kb * w128 + w, n, col_bytes + w * 16u);
+            }
         }
     }
 
@@ -237,7 +250,8 @@ static void run_prefill_gemm_case(Q1_Driver drv, Q1_DrvMem cmd_mem, const GemmTe
         0u, 0u, Q1_V4_LD_ACT, 0u, tc->act_fmt, 0u,
         (uint32_t)Q1_DrvMemPhyAddr(act_mem), 0u, M, K));
     cs_push(&cs, q1_v4_insn_load(
-        0u, 0u, Q1_V4_LD_WGT, 0u, Q1_V4_WGT_SUB_DATA, 0u,
+        0u, 0u, Q1_V4_LD_WGT, 0u,
+        tc->tq1_packed ? Q1_V4_WGT_SUB_TQ1_PACKED : Q1_V4_WGT_SUB_DATA, 0u,
         (uint32_t)Q1_DrvMemPhyAddr(wdata_mem), 0u, 1u, w_beats));
     cs_push(&cs, q1_v4_insn_load(
         0u, Q1_V4_SEM(Q1_V4_Q_LOAD, Q1_V4_Q_COMP),
@@ -371,13 +385,22 @@ static void test_all_gemm_formats(Q1_Driver drv, Q1_DrvMem cmd_mem) {
     };
     run_prefill_gemm_case(drv, cmd_mem, &tc_q1_ag64);
 
-    /* 2c: W_TQ1 G128 + bare INT8 */
+    /* 2c: W_TQ1 G128 + bare INT8 (fmt=0 兼容通路) */
     GemmTestCase tc_tq1 = {
-        .name = "W_TQ1 G128 x bare INT8",
+        .name = "W_TQ1 G128 x bare INT8 (fmt=0)",
         .w_fmt = Q1_V4_W_TQ1, .w_grp = Q1_V4_WG_128, .scale_bf16 = 0u,
         .act_fmt = Q1_V4_ACT_FMT_INT8, .m = 4u, .n = 8u, .k_blocks = 1u
     };
     run_prefill_gemm_case(drv, cmd_mem, &tc_tq1);
+
+    /* 2c2: W_TQ1 G128 + Q8_G128 (fmt=2 紧凑 13B/K64 流式解包 + 双列写, N=16 K=256) */
+    GemmTestCase tc_tq1_packed = {
+        .name = "W_TQ1 G128 packed x Q8_G128 (fmt=2)",
+        .w_fmt = Q1_V4_W_TQ1, .w_grp = Q1_V4_WG_128, .scale_bf16 = 0u,
+        .act_fmt = Q1_V4_ACT_FMT_Q8_G128, .m = 4u, .n = 16u, .k_blocks = 2u,
+        .tq1_packed = 1
+    };
+    run_prefill_gemm_case(drv, cmd_mem, &tc_tq1_packed);
 
     /* 2d: W_W2 G64 + Q8_G64, 对称码本 {-3, -1, +1, +3} */
     GemmTestCase tc_w2 = {
@@ -1234,6 +1257,10 @@ static void test_error_and_recovery(Q1_Driver drv, Q1_DrvMem cmd_mem) {
           Q1_V4_ERR_LOAD_FAULT },
         { "Wgt Scale overflow", q1_v4_insn_load(0, 0, Q1_V4_LD_WGT, 0, Q1_V4_WGT_SUB_SCALE,
                                                 63, addr, 0, 1, 2), Q1_V4_ERR_LOAD_FAULT },
+        { "Wgt TQ1 overflow", q1_v4_insn_load(0, 0, Q1_V4_LD_WGT, 0, Q1_V4_WGT_SUB_TQ1_PACKED,
+                                              511, addr, 0, 1, 2), Q1_V4_ERR_LOAD_FAULT },
+        { "Wgt reserved fmt", q1_v4_insn_load(0, 0, Q1_V4_LD_WGT, 0, 3u,
+                                              0, addr, 0, 1, 1), Q1_V4_ERR_LOAD_FAULT },
         { "STORE past VSP", q1_v4_insn_store(0, 0, 0, Q1_V4_VSP_DEPTH-1, addr, 0, 1, 17),
           Q1_V4_ERR_STORE_FAULT },
         { "empty STORE", q1_v4_insn_store(0, 0, 0, 0, addr, 0, 1, 0), Q1_V4_ERR_STORE_FAULT },

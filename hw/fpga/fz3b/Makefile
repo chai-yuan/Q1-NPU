@@ -28,6 +28,9 @@ include $(COMMON_DIR)/common.mk
 PART            ?= xczu3eg-sfvc784-1-i
 PL_FREQ_MHZ     ?= 100
 GMEM_ADDR_WIDTH ?= $(if $(filter v2,$(HW)),32,40)
+GMEM_DATA_WIDTH ?= $(if $(filter v2 v3 probe,$(HW)),64,128)
+HP_PORT         ?= $(if $(filter 128,$(GMEM_DATA_WIDTH)),hp1,hp0)
+HP_DATA_WIDTH   ?= $(if $(and $(filter hp0,$(HP_PORT)),$(filter 64,$(GMEM_DATA_WIDTH))),64,128)
 
 RUN             ?= $(HW)-$(PL_FREQ_MHZ)m-$(shell date +%Y%m%d-%H%M%S)
 PROJ_DIR        := build/proj-$(HW)
@@ -57,6 +60,9 @@ define RUN_FZ3B
 	STAGE="$(1)" \
 	PL_FREQ_MHZ="$(PL_FREQ_MHZ)" \
 	GMEM_ADDR_WIDTH="$(GMEM_ADDR_WIDTH)" \
+	GMEM_DATA_WIDTH="$(GMEM_DATA_WIDTH)" \
+	HP_PORT="$(HP_PORT)" \
+	HP_DATA_WIDTH="$(HP_DATA_WIDTH)" \
 	FLATTEN="$(FLATTEN)" \
 	JOBS="$(JOBS)" \
 	WRITE_DCP="$(WRITE_DCP)" \
@@ -75,7 +81,10 @@ define RUN_FZ3B
 		--part "$(PART)" \
 		--pl-freq-mhz "$(PL_FREQ_MHZ)" \
 		--stage "$(1)" \
-		--gmem-addr-width "$(GMEM_ADDR_WIDTH)"
+		--gmem-addr-width "$(GMEM_ADDR_WIDTH)" \
+		--gmem-data-width "$(GMEM_DATA_WIDTH)" \
+		--hp-port "$(HP_PORT)" \
+		--hp-data-width "$(HP_DATA_WIDTH)"
 	@if [ "$(RUN)" != "latest" ]; then ln -sfn "$(RUN)" reports/latest; fi
 	@echo "report : $(REPORT_DIR)/report.md"
 	@if [ "$(1)" = "bit" ]; then echo "bitbin : $(REPORT_DIR)/fz3b_$(HW).bit.bin"; fi
@@ -116,7 +125,10 @@ summarize:
 		--part "$(PART)" \
 		--pl-freq-mhz "$(PL_FREQ_MHZ)" \
 		--stage "bit" \
-		--gmem-addr-width "$(GMEM_ADDR_WIDTH)"
+		--gmem-addr-width "$(GMEM_ADDR_WIDTH)" \
+		--gmem-data-width "$(GMEM_DATA_WIDTH)" \
+		--hp-port "$(HP_PORT)" \
+		--hp-data-width "$(HP_DATA_WIDTH)"
 
 print-config:
 	@printf '%s\n' \
@@ -126,6 +138,9 @@ print-config:
 		'PART=$(PART)' \
 		'PL_FREQ_MHZ=$(PL_FREQ_MHZ)' \
 		'GMEM_ADDR_WIDTH=$(GMEM_ADDR_WIDTH)' \
+		'GMEM_DATA_WIDTH=$(GMEM_DATA_WIDTH)' \
+		'HP_PORT=$(HP_PORT)' \
+		'HP_DATA_WIDTH=$(HP_DATA_WIDTH)' \
 		'FLATTEN=$(FLATTEN)' \
 		'JOBS=$(JOBS)' \
 		'WRITE_DCP=$(WRITE_DCP)' \
@@ -158,4 +173,4 @@ help:
 		'make distclean         Remove build/, .Xil/, and reports/' \
 		'' \
 		'Common overrides:' \
-		'  HW=v3|probe|v2  PL_FREQ_MHZ=100  GMEM_ADDR_WIDTH=40  JOBS=4  USE_FAKE_UDEV=1'
+		'  HW=v4|v3|probe|v2  PL_FREQ_MHZ=100  HP_PORT=hp0|hp1|hp2|hp3  GMEM_DATA_WIDTH=64|128  JOBS=4'

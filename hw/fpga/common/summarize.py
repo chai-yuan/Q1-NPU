@@ -179,6 +179,9 @@ def main() -> int:
     ap.add_argument("--pl-freq-mhz", type=float, required=True)
     ap.add_argument("--stage", required=True)
     ap.add_argument("--gmem-addr-width", default="40")
+    ap.add_argument("--gmem-data-width", default="64")
+    ap.add_argument("--hp-port", default="hp0")
+    ap.add_argument("--hp-data-width", default="")
     args = ap.parse_args()
 
     run_dir = pathlib.Path(args.run_dir)
@@ -228,6 +231,8 @@ def main() -> int:
         "bit": "post-route + bitstream",
     }.get(args.stage, args.stage)
 
+    hp_intf = f"S_AXI_{args.hp_port.upper()}_FPD"
+    hp_dw = args.hp_data_width or args.gmem_data_width
     md = [
         f"# Q1-NPU `{args.hw}` FPGA SoC Report (`{args.board}` / `{args.part}`)",
         "",
@@ -237,7 +242,7 @@ def main() -> int:
         f"- Target part: `{args.part}`",
         f"- Stage: `{stage_label}`",
         f"- PL Clock (`pl_clk0`): `{args.pl_freq_mhz:.1f} MHz` (`{period_ns:.3f} ns`)",
-        f"- AXI `m_axi_gmem` address width: `{args.gmem_addr_width}-bit` (64-bit data -> `S_AXI_HP0_FPD`)",
+        f"- AXI `m_axi_gmem`: `{args.gmem_addr_width}-bit` addr, `{args.gmem_data_width}-bit` data -> `{hp_intf}` (`{hp_dw}-bit`)",
         "- AXI `s_axi_control` mapping: `0xA000_0000` (64 KiB, 32-bit -> `M_AXI_HPM0_FPD`)",
     ]
     if bit_files or bitbin_files or xsa_files:

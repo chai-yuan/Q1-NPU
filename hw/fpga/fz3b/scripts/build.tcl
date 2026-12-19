@@ -41,6 +41,9 @@ set out_dir         [req_env OUT_DIR]
 set stage           [opt_env STAGE "bit"]
 set pl_freq_mhz     [opt_env PL_FREQ_MHZ "100"]
 set gmem_addr_width [opt_env GMEM_ADDR_WIDTH "40"]
+set gmem_data_width [opt_env GMEM_DATA_WIDTH "64"]
+set hp_port         [string tolower [opt_env HP_PORT "hp0"]]
+set hp_data_width   [opt_env HP_DATA_WIDTH $gmem_data_width]
 set flatten         [opt_env FLATTEN "rebuilt"]
 set jobs            [opt_env JOBS "4"]
 set write_dcp       [opt_env WRITE_DCP "0"]
@@ -58,6 +61,8 @@ puts "  PART            : $part"
 puts "  STAGE           : $stage"
 puts "  PL_FREQ_MHZ     : $pl_freq_mhz MHz"
 puts "  GMEM_ADDR_WIDTH : $gmem_addr_width"
+puts "  GMEM_DATA_WIDTH : $gmem_data_width"
+puts "  HP_PORT         : $hp_port (PS data width: ${hp_data_width}-bit)"
 puts "  FLATTEN         : $flatten"
 puts "  JOBS (threads)  : $jobs (single process, no OOC sub-runs)"
 puts "  DEFINES         : $defines"
@@ -155,6 +160,9 @@ if {[lsearch -exact $defines "TARGET_FPGA"] >= 0} {
             exit 1
         }
         puts "=== Verified TARGET_FPGA XPM SRAMs: [llength $xpm_cells] instances ==="
+    } elseif {$hw ne "probe" && $hw ne "v2"} {
+        set xpm_cells [get_cells -quiet -hier -filter {NAME =~ "*g_fpga_xpm*xpm_memory_base*"}]
+        puts "=== Synthesized TARGET_FPGA XPM SRAMs ($hw): [llength $xpm_cells] instances ==="
     }
     set bram_cells [get_cells -quiet -hier -filter {NAME =~ "*u_q1_soc_top/*" && (REF_NAME =~ "RAMB36E2*" || REF_NAME =~ "RAMB18E2*")}]
     puts "=== Synthesized Q1-NPU BRAM primitives: [llength $bram_cells] cells ==="

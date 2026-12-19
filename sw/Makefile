@@ -2,13 +2,18 @@
 # Q1-NPU Software Stack (sw/)
 #
 # Usage:
-#   make -C sw                      Build q1-infer host + all model plugins (.so)
+#   make -C sw                      Build q1-infer (TRANSPORT=remote) + model plugins (.so)
+#   make -C sw TRANSPORT=devmem     Build q1-infer for real FPGA board (/dev/mem, e.g. FZ3B)
 #   make -C sw test                 Build & run pure-software framework unit tests
 #   make -C sw test-remote-v4       Run v4 RTL smoke tests against Verilator
 #   make -C sw test-remote-v4-perf  Benchmark v4 GEMM against Verilator
 # =============================================================================
 
 CC ?= cc
+TRANSPORT ?= remote
+ifeq ($(filter $(TRANSPORT),remote devmem),)
+$(error Unsupported TRANSPORT='$(TRANSPORT)' (expected remote or devmem))
+endif
 CFLAGS ?= -O3 -Wall -Wextra -Wpedantic
 override CFLAGS += -std=c11 -fPIC
 LDLIBS += -lm
@@ -22,7 +27,9 @@ MODEL_DIR  := $(BUILD_DIR)/models
 
 DRIVER_SRCS := \
 	driver/q1-driver-core.c \
-	driver/q1-transport-remote.c
+	driver/q1-transport-$(TRANSPORT).c
+
+TRANSPORT_STAMP := $(OBJ_DIR)/.transport-$(TRANSPORT)
 
 UTIL_FP_SRCS := \
 	util/q1-fp.c
@@ -88,7 +95,12 @@ $(OBJ_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
-q1-infer: $(HOST_OBJS)
+$(TRANSPORT_STAMP):
+	@mkdir -p $(dir $@)
+	@$(RM) $(OBJ_DIR)/.transport-*
+	@touch $@
+
+q1-infer: $(HOST_OBJS) $(TRANSPORT_STAMP)
 	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(HOST_OBJS) $(LDLIBS) -ldl
 
 $(QWEN3_SOFT_SO): $(QWEN3_SOFT_OBJS)

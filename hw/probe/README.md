@@ -75,6 +75,6 @@ make -C hw/sim/remote_sim HW=probe test
 # 2. 55nm ASIC 综合与 STA 评估（可用于快速验证 ASIC 工具链）
 make -C hw/sta HW=probe SRAM_MODE=stub
 
-# 3. Vivado FPGA OOC 综合与布局布线（需在装有 Vivado 的机器上执行）
-make -C hw/fpga HW=probe PART=xczu3eg-sfvc784-1-i CLK_PERIOD=6.000
+# 3. Vivado FZ3B 完整 SoC 构建（产出 .bit / .bit.bin 与报告，需在装有 Vivado 的机器上执行）
+make -C hw/fpga/fz3b HW=probe
 ```

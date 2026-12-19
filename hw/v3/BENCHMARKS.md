@@ -30,7 +30,7 @@
 | | BRAM / DSP | `41` (`18.98%`) / `72` (`20.00%`) | **`41`** (`40×36K + 2×18K`) / **`72`** | 持平 |
 | | 估算片上功耗 | `1.364 W` | **`1.192 W`** *(Dynamic `0.967 W`)* | `-12.6%` |
 
-> 详细报告：55nm STA [`hw/sta/reports/v3-20261209-180358/report.md`](../sta/reports/v3-20261209-180358/report.md) · FPGA OOC [`hw/fpga/reports/report.md`](../fpga/reports/report.md)
+> 详细报告：55nm STA [`hw/sta/reports/v3-20261209-180358/report.md`](../sta/reports/v3-20261209-180358/report.md) · FPGA 流程已升级为完整板级 SoC 构建 [`hw/fpga/fz3b/`](../fpga/fz3b/README.md)（上表保留 `v3.1` 历史 OOC 基线）
 
 ### 功能验证与性能测试
 

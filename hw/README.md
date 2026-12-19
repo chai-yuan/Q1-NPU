@@ -28,7 +28,7 @@ hw/
 │   ├── simple_test/           # Verilator + DPI-C 离线回归：CLI 运行器与固定用例
 │   └── remote_sim/            # Verilator + TCP 协同仿真：MMIO 寄存器 / AXI 内存 RPC 服务端与客户端
 ├── sta/                       # 公共 55nm 综合与静态时序面积分析流程（sv2v + Yosys + OpenSTA）
-├── fpga/                      # 公共 Vivado 非工程模式 FPGA OOC 综合与布局布线评估流程
+├── fpga/                      # Vivado 板级 SoC 构建与双视图报告流程（common/ + fz3b/）
 └── icsprout55-pdk/            # ICS55 开源 55nm PDK 子模块（默认跟踪 ics55-v1 7T H7C 库）
 ```
 
@@ -89,12 +89,13 @@ make -C hw/sta HW=v3               # v3 (q1_core_top) 综合 + STA 报告
 make -C hw/sta HW=v3 FAMILY=H7CL   # 切换库族
 ```
 
-## FPGA 评估流程 (`fpga/`)
+## FPGA 板级实现与报告流程 (`fpga/`)
 
-[`fpga/`](fpga/README.md) 提供无头 Vivado 非工程模式（Out-of-Context）一键综合、布局布线与资源/时序/功耗报告汇总，默认评估 `v3` `q1_soc_top` 在 `xczu3eg-sfvc784-1-i` 上的表现：
+[`fpga/`](fpga/README.md) 按板卡组织（`common/` + `fz3b/`），采用单 Vivado 进程顺序执行完整 SoC 综合、布局布线、比特流生成（含 `fpga_manager` `.bit.bin` 转换）并自动提取 `q1_soc_top` 关键模块与整板双视图报告：
 
 ```sh
-make -C hw/fpga                    # 默认 v3 + q1_soc_top + xczu3eg @ 200 MHz
+make -C hw/fpga                    # 默认 fz3b + v3 完整流程 -> .bit + .bit.bin + report.md
+make -C hw/fpga HW=probe           # 构建轻量探针核用于板级快速点亮与 DDR 测绘
 make -C hw/fpga synth              # 仅综合快速摸底资源
 ```
 

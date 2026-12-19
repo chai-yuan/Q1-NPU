@@ -1,38 +1,49 @@
-# Q1-NPU FPGA 综合与布局布线评估流程 (`hw/fpga/`)
+# Q1-NPU FPGA 板级 SoC 实现与报告流程 (`hw/fpga/`)
 
-面向无头 Vivado 服务器的非工程模式（Non-Project Mode）一键综合、布局布线与报告汇总流程（**不生成比特流**），用于快速评估不同器件（如 ZU3EG、Zynq-7020、KV260）上的 LUT / FF / BRAM / DSP 资源占用与布线后时序（WNS / Fmax）。
+面向无头 Vivado 服务器的完整板级 SoC 综合、布局布线、比特流生成与双视图（整板 SoC + `q1_soc_top` 关键模块拆解）报告汇总流程。
 
-## 快速使用
+## 目录结构
+
+```text
+hw/fpga/
+├── Makefile                   # 顶层快捷分发入口（默认 BOARD=fz3b）
+├── README.md                  # 本说明文档
+├── common/                    # 跨板卡公共基础设施
+│   ├── common.mk              # RTL 收集、Vivado 环境、fakelib 等公共规则
+│   ├── q1_soc_v_wrap.v        # 纯 Verilog-2001 Vivado BD 包装层（兼容 v3 / probe / v2）
+│   ├── bit2bin.py             # .bit -> ZynqMP Linux fpga_manager 字节翻转 .bit.bin 转换器
+│   ├── summarize.py           # 整板 SoC + q1_soc_top 关键模块报告汇总脚本
+│   └── fake_udev.c            # 无头容器 libudev.so.1 兼容 shim
+└── fz3b/                      # 百度 EdgeBoard Lite FZ3B (xczu3eg-sfvc784-1-i)
+    ├── README.md              # FZ3B 硬件地址映射、编译选项与实机热加载步骤
+    ├── Makefile               # 板级构建入口（bit / impl / synth / xsa / clean）
+    ├── constraints/fz3b.xdc   # 板级约束
+    └── scripts/
+        ├── create_bd.tcl      # Zynq UltraScale+ PS + SmartConnect + Q1-NPU BD 生成
+        └── build.tcl          # 单进程顺序综合、实现、导出 .bit 与双视图报告
+```
+
+## 快速开始
 
 ```bash
-# 默认：v3 + q1_soc_top + xczu3eg-sfvc784-1-i + 200 MHz (5.0 ns) + OOC 全流程 (synth -> opt -> place -> route)
+# 默认：FZ3B + HW=v3 + 100 MHz，单 Vivado 进程跑完整流程，输出 .bit / .bit.bin / report.md
 make -C hw/fpga
 
-# 仅综合（快速摸底 LUT / FF / BRAM / DSP，跳过布局布线）
+# 先编轻量探针核 (~1K LUT) 做 FZ3B 快速点亮与 DDR 带宽/延迟测绘
+make -C hw/fpga HW=probe
+
+# 仅综合或仅布局布线（不出 bitstream，快速看资源与时序）
 make -C hw/fpga synth
+make -C hw/fpga impl
 
-# 切换器件 / 目标频率 / 版本 / 顶层
-make -C hw/fpga PART=xc7z020clg400-1 CLK_PERIOD=6.667      # Zynq-7020 @ 150 MHz
-make -C hw/fpga HW=v2                                      # 评估 v2 q1_soc_top
-make -C hw/fpga HW=v3 TOP=q1_core_top                      # 仅评估核心 (自动切换 CLK_PORT=clock)
-make -C hw/fpga RUN=v3-zu3eg-200m                          # 指定报告目录名
+# 调整目标频率或导出 .xsa（供后续自建 BOOT.BIN / Linux）
+make -C hw/fpga PL_FREQ_MHZ=150 impl
+make -C hw/fpga xsa
 ```
 
-产物输出至 `hw/fpga/reports/<RUN>/`，核心摘要为 `report.md`（并更新 `reports/latest` 软链），原始报告包括：
-- `utilization.rpt` / `utilization_hier.rpt`（总资源与按子模块分层资源表）
-- `timing_summary.rpt` / `timing_paths.rpt`（布线后 WNS/TNS/WHS 与前 10 条关键路径）
-- `clock_utilization.rpt`、`route_status.rpt`、`drc.rpt`、`power.rpt`、`vivado.log`
+## 低内存 / 容器环境说明
 
-## 容器环境说明（`libudev.so.1` Shim）
+- **单进程顺序执行**：板级流程关闭 per-IP OOC 并行子进程（`synth_checkpoint_mode None` + 单进程依次调用 `synth_design -> opt_design -> place_design -> route_design -> write_bitstream`），避免同时拉起多个 `vivado` 进程撑爆内存；默认 `JOBS=4` 限制线程数，可通过 `JOBS=2` 进一步压低内存占用。
+- **容器 `libudev.so.1` Shim**：默认开启 `USE_FAKE_UDEV=1`，自动编译 `common/fake_udev.c` 规避无头容器中 Vivado WebTalk / `libudev` 崩溃；常规主机可传 `USE_FAKE_UDEV=0 VIVADO_SETTINGS=/opt/Xilinx/Vivado/2025.1/settings64.sh`。
 
-无头容器环境中 Vivado 在 implementation 阶段可能因 WebTalk / `libudev` 枚举设备崩溃。本流程默认开启 `USE_FAKE_UDEV=1`，会自动编译 `fake_udev.c` 生成 `build/fakelib/libudev.so.1` 并在启动 Vivado 前注入 `LD_LIBRARY_PATH` 及本地空代理。
-
-如需在常规主机关闭该兼容层或指定 Vivado 路径：
-
-```bash
-make -C hw/fpga USE_FAKE_UDEV=0 VIVADO_SETTINGS=/opt/Xilinx/Vivado/2025.1/settings64.sh
-```
-
-## 关于 OOC 模式（`OOC=1`）
-
-默认启用 `-mode out_of_context`：不插入外部芯片管脚 `IOBUF`，使独立 IP 顶层（`q1_soc_top` / `q1_core_top`）在未接 Zynq PS Block Design 时也能完整跑通 `opt_design -> place_design -> route_design`，拿到真实的布线后资源与时序评估。
+更多板级细节与上板热加载步骤见 [`fz3b/README.md`](fz3b/README.md)。

@@ -30,5 +30,12 @@ hw/v3/*.svg
 hw/v3/*.png
 hw/v3/*.pdf
 
-# Local synthesis / FPGA run reports (milestones tracked in hw/v3/BENCHMARKS.md)
+# Local synthesis / FPGA run reports and Vivado artifacts (milestones tracked in hw/v3/BENCHMARKS.md)
 hw/fpga/reports/
+hw/fpga/*/reports/
+hw/fpga/*/build/
+*.bit
+*.xsa
+*.dcp
+*.jou
+*.str

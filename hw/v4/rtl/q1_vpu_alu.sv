@@ -11,9 +11,10 @@ q1_vpu_alu (Q1-NPU v4 共享 8 路 uFP24 向量算术、归约与非线性执行
 - 操作数与多拍占用契约：
   - a / b / c 由上游 q1_vpu_engine 读取、广播或选通立即数后送入（VFMA 的 c 为
     旧目的值）；
-  - 多拍占用指令（如标量迭代）通过 in_ready 限流；VEXP2_PREP 内部暂存 8 路
+  - 普通向量指令固定 4 拍、II=1：采样/查表、乘积、对阶加减、规格化/返回。
+    归约和标量迭代等流水排空后独占，通过 in_ready 限流；VEXP2_PREP 内部暂存 8 路
     整数指数偏移，在配对 VLDEXP 消费前不可被新 VEXP2_PREP 覆盖；
-  - 内置 PWL 查找表由 pwl_wr 直接装填，装填与查表互斥由外部主指令依赖保证。
+  - PWL 每路一颗同步 256×32 SRAM，pwl_wr 广播写；装填与查表互斥由主指令依赖保证。
 - 结果返回与双行归约：
   - 结果严格按发射顺序经 out_valid / out_uop / result 返回，无写回反压；
   - 标量运算或整行 8 路归约结果置于 lane 0；dual_row == 1 时执行两组独立 4 路
@@ -39,18 +40,19 @@ module q1_vpu_alu import q1_pkg::*; (
     output wire vec_t    result,
     output wire          idle
 );
-    logic [31:0] pwl [0:255];
     typedef enum logic [2:0] {NORMAL, REDUCE, SQUARE, CORRECT, REFINE} phase_e;
     phase_e phase;
-    logic out_valid_q;
-    uop_t uop_q;
-    vec_t result_q;
+    logic [VPU_ALU_LATENCY-1:0] valid;
+    uop_t [VPU_ALU_LATENCY-1:0] uops;
+    vec_t aq, bq, cq, result_q;
     logic signed [8:0] exp_shift [0:7];
     logic exp_busy;
     wire uopcode_e op = uopcode_e'(in_uop[15:11]);
-    wire uopcode_e current = phase == NORMAL ? op : uopcode_e'(uop_q[15:11]);
-    wire reduce_op = current == VRED_SUM || current == VRED_MAX;
-    wire root = current == SRSQRT;
+    wire uopcode_e op0 = uopcode_e'(uops[0][15:11]);
+    wire reduce_op = op == VRED_SUM || op == VRED_MAX;
+    wire sfu = op == SRECIP || op == SRSQRT;
+    wire root = op0 == SRSQRT;
+    wire accept = in_valid && in_ready;
     logic [1:0] level_q;
     logic dual_q, negative;
     logic signed [10:0] adjust;
@@ -77,11 +79,14 @@ module q1_vpu_alu import q1_pkg::*; (
         return mag == 0 ? 0 : {~value[8],8'd127+8'(lead),norm[14:0]};
     endfunction
     function automatic logic [7:0] segment(input ufp24_t x);
-        logic signed [8:0] idx;
-        idx = floor_int(fp_shift(x,4));
-        if (idx < -128) return 0;
-        if (idx > 127) return 255;
-        return idx[7:0]^8'h80;
+        // clamp(128 + floor(16*x))。仅 123..129 需要移位，负数有余数时向下取整。
+        logic [21:0] scaled;
+        if (x[22:15] == 0) return 128;
+        if (x[22:15] < 123) return x[23] ? 127 : 128;
+        if (x[22:15] >= 130) return x[23] ? 0 : 255;
+        scaled = {6'b0,1'b1,x[14:0]} << 3'(x[22:15]-123);
+        return x[23] ? 8'd128 - {1'b0,scaled[21:15]} - 8'(|scaled[14:0]) :
+                       {1'b1,scaled[21:15]};
     endfunction
     // 区间中点初值，按尾数高三位选择。根号参数归一到 [1,4)。
     function automatic ufp24_t seed(input logic [2:0] idx, input logic rsqrt, odd);
@@ -99,30 +104,32 @@ module q1_vpu_alu import q1_pkg::*; (
         return !rsqrt ? entry[71:48] : odd ? entry[23:0] : entry[47:24];
     endfunction
     wire signed [10:0] exponent = $signed({3'b0,a[0][22:15]}) - 11'sd127;
+    wire table_we = pwl_wr.en && !abort && !reset;
+    wire table_re = accept && op == VPWL;
     wire vec_t computed;
     for (genvar i = 0; i < 8; i++) begin : g_lane
-        wire [31:0] line = pwl[segment(a[i])];
-        wire signed [8:0] offset = floor_int(a[i]);
-        wire ufp24_t minus_offset = negate_int(offset);
-        ufp24_t x, y, z, value;
+        wire [31:0] line;
+        q1_prim_sram_1rw #(.WIDTH(32), .DEPTH(256)) u_pwl (
+            .clock, .en(table_we || table_re), .we(table_we),
+            .addr(table_we ? pwl_wr.addr : segment(a[i])),
+            .wdata(pwl_wr.data[31:0]), .rdata(line));
+        always_ff @(posedge clock)
+            if (accept && op == VEXP2_PREP) exp_shift[i] <= floor_int(a[i]);
+
+        // S0：同步读表与操作数同拍到达。独占运算的下一步从上一步结果反馈。
+        ufp24_t x, y, z;
         logic multiply;
         always_comb begin
-            x = a[i];
-            y = b[i];
+            x = aq[i];
+            y = bq[i];
             z = 0;
             multiply = 0;
-            if (reduce_op) begin
-                if (phase == NORMAL) begin
-                    x = a[i & 6];
-                    y = a[i | 1];
-                end else begin
-                    x = result_q[i & 4];
-                    y = result_q[(i & 4)+2];
-                    if (level_q == 2) begin
-                        x = result_q[0];
-                        y = result_q[4];
-                    end
-                end
+            if (phase == REDUCE) begin
+                case (level_q)
+                    0: begin x = aq[i & 6]; y = aq[i | 1]; end
+                    1: begin x = result_q[i & 4]; y = result_q[(i & 4)+2]; end
+                    default: begin x = result_q[0]; y = result_q[4]; end
+                endcase
             end else if (i == 0 && phase != NORMAL) begin
                 multiply = 1;
                 x = estimate;
@@ -132,93 +139,109 @@ module q1_vpu_alu import q1_pkg::*; (
                     y = root ? result_q[0] : estimate;
                     z = root ? 24'h404000 : 24'h400000;
                 end else if (phase == REFINE) y = result_q[0];
-            end else case (current)
-                VSUB: y[23] = ~b[i][23];
+            end else case (op0)
+                VSUB: y[23] = ~bq[i][23];
                 VMUL: multiply = 1;
-                VFMA: begin multiply = 1; z = c[i]; end
+                VFMA: begin multiply = 1; z = cq[i]; end
                 VPWL: begin
                     multiply = 1;
                     y = from_bf16(line[15:0]);
                     z = from_bf16(line[31:16]);
                 end
-                VEXP2_PREP: y = minus_offset;
-                SALU: multiply = in_uop[1:0] == 1;
+                VEXP2_PREP: y = negate_int(exp_shift[i]);
+                SALU: multiply = uops[0][1:0] == 1;
                 default: ;
             endcase
         end
-        wire ufp24_t add = fp_fma(x, multiply ? y : FP_ONE, multiply ? z : y);
-        always_comb begin
-            value = add;
-            case (current)
-                VMAX, VRED_MAX: value = fp_less(x,y) ? y : x;
-                VMIN: value = fp_less(x,y) ? x : y;
-                VABS: value = {1'b0,x[22:0]};
-                VRELU: value = x[23] ? 0 : x;
-                VLDEXP: value = fp_shift(x,11'(exp_shift[i]));
-                VEXP2_PREP: if (x[22:15] >= 135) value = 0;
-                SALU: if (in_uop[1]) value = y;
-                SRECIP, SRSQRT: begin
-                    if (phase == NORMAL) value = 0;
-                    else if (phase == CORRECT && root) value = fp_shift(add,-1);
-                    else if (phase == REFINE && level_q == 2)
-                        value = fp_shift({negative,add[22:0]},adjust);
-                end
-                default: ;
-            endcase
-        end
-        assign computed[i] = value;
-        always_ff @(posedge clock)
-            if (in_valid && in_ready && op == VEXP2_PREP) exp_shift[i] <= offset;
-    end
-    assign in_ready = phase == NORMAL && !abort && !reset &&
-        !(op == VEXP2_PREP && exp_busy) && !(op == VLDEXP && !exp_busy);
-    assign out_valid = out_valid_q && !abort && !reset;
-    assign out_uop = uop_q;
-    assign result = result_q;
-    assign idle = phase == NORMAL && !out_valid_q;
 
+        // 非乘加结果也经过 S1/S2，和 FMA 共用同一返回时刻。VLDEXP 在 S0
+        // 消费指数，下一条 VEXP2_PREP 即使紧邻发射也不会覆盖本条指令的值。
+        logic [24:0] direct, direct1, direct2;
+        always_comb begin
+            direct = '0;
+            case (op0)
+                VMAX, VRED_MAX: direct = {1'b1,fp_less(x,y) ? y : x};
+                VMIN: direct = {1'b1,fp_less(x,y) ? x : y};
+                VABS: direct = {1'b1,1'b0,x[22:0]};
+                VRELU: direct = {1'b1,x[23] ? 24'd0 : x};
+                VLDEXP: direct = {1'b1,fp_shift(x,11'(exp_shift[i]))};
+                VEXP2_PREP: direct = {x[22:15] >= 135,24'd0};
+                SALU: direct = {uops[0][1],y};
+                SRECIP, SRSQRT: direct = {phase == NORMAL,24'd0};
+                default: ;
+            endcase
+        end
+        fma_product_t product1;
+        fma_sum_t sum2;
+        always_ff @(posedge clock) begin
+            product1 <= fp_fma_mul(x, multiply ? y : FP_ONE, multiply ? z : y);
+            sum2 <= fp_fma_sum(product1);
+            direct1 <= direct;
+            direct2 <= direct1;
+        end
+        wire ufp24_t add = fp_fma_normal(sum2);
+        // SFU 仅使用 lane 0，迭代状态在该步 S2 结束前不变。
+        assign computed[i] = direct2[24] ? direct2[23:0] :
+            (i == 0 && phase == CORRECT && root) ? fp_shift(add,-1) :
+            (i == 0 && phase == REFINE && level_q == 2) ?
+                fp_shift({negative,add[22:0]},adjust) : add;
+    end
+
+    assign idle = phase == NORMAL && !(|valid);
+    assign in_ready = phase == NORMAL && !abort && !reset &&
+        (!(reduce_op || sfu) || idle) && !(op == VPWL && table_we) &&
+        !(op == VEXP2_PREP && exp_busy) && !(op == VLDEXP && !exp_busy);
+    assign out_valid = valid[3] && !abort && !reset;
+    assign out_uop = uops[3];
+    assign result = result_q;
+
+    // 独占时只保留一个在途步骤。中间结果进入 result_q 后直接重新注入 S0，
+    // 不向寄存器堆发布；普通指令则逐拍推进，包括发射气泡。
+    wire again = (phase == REDUCE && (level_q == 0 || (!dual_q && level_q == 1))) ||
+                 phase == SQUARE || phase == CORRECT || (phase == REFINE && level_q != 2);
     always_ff @(posedge clock) begin
-        if (pwl_wr.en && !abort && !reset) pwl[pwl_wr.addr] <= pwl_wr.data[31:0];
+        aq <= a;
+        bq <= b;
+        cq <= c;
+        if (accept) uops[0] <= in_uop;
+        for (int j = 1; j < VPU_ALU_LATENCY; j++) uops[j] <= uops[j-1];
+        result_q <= computed;
         if (reset || abort) begin
             phase <= NORMAL;
-            out_valid_q <= 0;
+            valid <= '0;
             exp_busy <= 0;
         end else begin
-            out_valid_q <= 0;
-            if (phase != NORMAL || (in_valid && in_ready)) result_q <= computed;
-            if (in_valid && in_ready) begin
-                uop_q <= in_uop;
+            valid[0] <= accept || (valid[2] && again);
+            valid[1] <= valid[0];
+            valid[2] <= valid[1];
+            valid[3] <= valid[2] && !again;
+            if (accept) begin
                 if (op == VEXP2_PREP) exp_busy <= 1;
                 if (op == VLDEXP) exp_busy <= 0;
                 if (reduce_op) begin
                     phase <= REDUCE;
-                    level_q <= 1;
+                    level_q <= 0;
                     dual_q <= dual_row;
-                end else if ((root || op == SRECIP) && a[0][22:15] != 0 && !(root && a[0][23])) begin
-                    argument <= {1'b0,8'd127+8'(root && exponent[0]),a[0][14:0]};
-                    estimate <= seed(a[0][14:12],root,exponent[0]);
-                    adjust <= root ? -(exponent >>> 1) : -exponent;
+                end else if (sfu && a[0][22:15] != 0 && !(op == SRSQRT && a[0][23])) begin
+                    argument <= {1'b0,8'd127+8'(op == SRSQRT && exponent[0]),a[0][14:0]};
+                    estimate <= seed(a[0][14:12],op == SRSQRT,exponent[0]);
+                    adjust <= op == SRSQRT ? -(exponent >>> 1) : -exponent;
                     negative <= a[0][23];
                     level_q <= 0;
-                    phase <= root ? SQUARE : CORRECT;
-                end else out_valid_q <= 1;
-            end else case (phase)
+                    phase <= op == SRSQRT ? SQUARE : CORRECT;
+                end
+            end else if (valid[2]) case (phase)
                 REDUCE: begin
-                    level_q <= 2;
-                    if (dual_q || level_q == 2) begin
-                        phase <= NORMAL;
-                        out_valid_q <= 1;
-                    end
+                    level_q <= level_q+1'b1;
+                    if (!again) phase <= NORMAL;
                 end
                 SQUARE: phase <= CORRECT;
                 CORRECT: phase <= REFINE;
                 REFINE: begin
                     estimate <= computed[0];
                     level_q <= level_q+1'b1;
-                    if (level_q == 2) begin
-                        phase <= NORMAL;
-                        out_valid_q <= 1;
-                    end else phase <= root ? SQUARE : CORRECT;
+                    if (!again) phase <= NORMAL;
+                    else phase <= root ? SQUARE : CORRECT;
                 end
                 default: ;
             endcase

@@ -1164,6 +1164,47 @@ static void test_vpu_vector_ops(Q1_Driver drv, Q1_DrvMem cmd_mem) {
                     &cfg, prog, sizeof prog / sizeof *prog, ref, 6);
 }
 
+/* 穿插不同延迟的写回，程序本身不插 NOP。用精确可表示的数逐字节检查。 */
+static void test_vpu_pipeline(Q1_Driver drv, Q1_DrvMem cmd_mem) {
+    uint16_t input[3][8], ref[6][8];
+    for (int i = 0; i < 8; i++) {
+        float x = (float)(i + 1);
+        input[0][i] = q1_f32_to_bf16(x);
+        input[1][i] = q1_f32_to_bf16(-x);
+        input[2][i] = q1_f32_to_bf16(64 + x);
+        ref[0][i] = q1_f32_to_bf16(x + x);
+        ref[1][i] = q1_f32_to_bf16(x * x);
+        ref[2][i] = input[1][i];
+        ref[3][i] = q1_f32_to_bf16(64 + x - x * x);
+        ref[4][i] = q1_f32_to_bf16(ldexpf(x, i + 1));
+        ref[5][i] = q1_f32_to_bf16(ldexpf(x, -i - 1));
+    }
+    const uint16_t prog[] = {
+        q1_v4_uop_vld(0, 0, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VADD, 1, 0, 0, 0),
+        q1_v4_uop_r(Q1_V4_UOP_VMUL, 2, 0, 0, 0),
+        q1_v4_uop_vld(3, 0, 0, 1), /* 目的不同，但返回拍与前两条 ALU 冲突 */
+        q1_v4_uop_vst(1, 2, 0, 1),
+        q1_v4_uop_vst(2, 2, 0, 1),
+        q1_v4_uop_vst(3, 2, 0, 1),
+        q1_v4_uop_r(Q1_V4_UOP_VMUL, 1, 0, 3, 0),
+        q1_v4_uop_vld(1, 0, 0, 1), /* 同目的 WAW，VFMA 还要读到刚加载的 v1 */
+        q1_v4_uop_r(Q1_V4_UOP_VFMA, 1, 0, 3, 0),
+        q1_v4_uop_vst(1, 2, 0, 1),
+        /* 连续两组 PREP/LD，第二组不得覆盖尚在流水中的第一组指数。 */
+        q1_v4_uop_r(Q1_V4_UOP_VEXP2_PREP, 1, 0, 0, 0),
+        q1_v4_uop_r(Q1_V4_UOP_VLDEXP, 2, 0, 0, 0),
+        q1_v4_uop_r(Q1_V4_UOP_VEXP2_PREP, 3, 3, 0, 0),
+        q1_v4_uop_r(Q1_V4_UOP_VLDEXP, 0, 0, 0, 0),
+        q1_v4_uop_vst(2, 2, 0, 1),
+        q1_v4_uop_vst(0, 2, 0, 1),
+        q1_v4_uop_halt()
+    };
+    Q1_V4VpuCfg cfg = { .inner_step = { 1, 0, 1 } };
+    check_vpu_words(drv, cmd_mem, "[4g] VPU writeback conflicts, VFMA and exponent pairs",
+                    input[0], 3, &cfg, prog, sizeof prog / sizeof *prog, ref, 6);
+}
+
 static void test_vpu_quant_bytes(Q1_Driver drv, Q1_DrvMem cmd_mem, uint32_t dual) {
     /* 单行 G128 两次拼包，双行 G64 四次拼包。每行一个头字、两个数据字。 */
     const float x[] = {
@@ -1373,6 +1414,7 @@ int main(void) {
     test_vpu_vector_ops(drv, cmd_mem);
     test_vpu_quant_bytes(drv, cmd_mem, 0);
     test_vpu_quant_bytes(drv, cmd_mem, 1);
+    test_vpu_pipeline(drv, cmd_mem);
     test_error_and_recovery(drv, cmd_mem);
 
     Q1_PerfCounter counters[16];

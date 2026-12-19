@@ -300,6 +300,10 @@ package q1_pkg;
         SALU, SRSQRT, SRECIP, VLD, VST, AGU_CTRL, LOOP, HALT
     } uopcode_e;
 
+    // 从发射握手到写回有效的固定拍数。归约和 SFU 独占算术流水线。
+    localparam int VPU_ALU_LATENCY = 4;
+    localparam int VPU_LD_LATENCY = 2;
+
     // 有限数、向零截断、下溢清零。指数传入时已含 127 偏置。
     localparam ufp24_t FP_ONE = 24'h3f8000;
     function automatic ufp24_t fp_pack(input logic sign, input logic signed [10:0] exp,
@@ -355,29 +359,46 @@ package q1_pkg;
     endfunction
     // VPU 的融合乘加仅在最终规格化时截断。乘积保留全部 32 位，
     // 即使两项几乎相消，或乘积暂时超出 uFP24 指数范围，也不会提前损失精度。
-    function automatic ufp24_t fp_fma(input ufp24_t x, y, z);
-        logic [31:0] product, pm, zm, big, small_m;
-        logic signed [10:0] pe, ze, exponent, distance;
-        logic swap, sign, subtract;
-        logic [65:0] shifted;
-        logic [34:0] left, right, sum, normalized;
-        logic [5:0] lead;
+    typedef struct packed {
+        logic sign;
+        logic signed [10:0] exp;
+        logic [31:0] mant;
+        ufp24_t z;
+    } fma_product_t;
+    typedef struct packed {
+        logic sign;
+        logic signed [10:0] exp;
+        logic [34:0] mag;
+    } fma_sum_t;
+    function automatic fma_product_t fp_fma_mul(input ufp24_t x, y, z);
+        logic [31:0] product, pm;
+        logic signed [10:0] pe;
         product = {1'b1,x[14:0]} * {1'b1,y[14:0]};
         pm = product[31] ? product : product << 1;
-        zm = {1'b1,z[14:0],16'b0};
         pe = 11'(x[22:15]) + 11'(y[22:15]) - 11'd127 + 11'(product[31]);
-        ze = 11'(z[22:15]);
         if (x[22:15] == 0 || y[22:15] == 0) begin
             pm = 0;
             pe = -256;
         end
-        if (z[22:15] == 0) begin
+        return {x[23]^y[23],pe,pm,z};
+    endfunction
+    function automatic fma_sum_t fp_fma_sum(input fma_product_t p);
+        logic [31:0] pm, zm, big, small_m;
+        logic signed [10:0] pe, ze, exponent, distance;
+        logic swap, sign, subtract;
+        logic [65:0] shifted;
+        logic [34:0] left, right, sum;
+        pm = p.mant;
+        pe = p.exp;
+        zm = {1'b1,p.z[14:0],16'b0};
+        ze = 11'(p.z[22:15]);
+        if (p.z[22:15] == 0) begin
             zm = 0;
             ze = -256;
         end
         swap = ze > pe || (ze == pe && zm > pm);
-        sign = swap ? z[23] : x[23]^y[23];
-        subtract = x[23]^y[23]^z[23];
+        sign = swap ? p.z[23] : p.sign;
+        subtract = p.sign^p.z[23];
         exponent = swap ? ze : pe;
         distance = swap ? ze-pe : pe-ze;
         big = swap ? zm : pm;
@@ -386,11 +407,19 @@ package q1_pkg;
         left = {1'b0,big,2'b0};
         right = {1'b0,shifted[65:33],|shifted[32:0]};
         sum = subtract ? left-right : left+right;
+        return {sign,exponent,sum};
+    endfunction
+    function automatic ufp24_t fp_fma_normal(input fma_sum_t s);
+        logic [34:0] normalized;
+        logic [5:0] lead;
         lead = 0;
-        for (int i = 0; i < 35; i++) if (sum[i]) lead = 6'(i);
-        normalized = sum << (34-lead);
-        if (sum == 0) return 0;
-        return fp_pack(sign,exponent+$signed({5'b0,lead})-11'sd33,normalized[33:19]);
+        for (int i = 0; i < 35; i++) if (s.mag[i]) lead = 6'(i);
+        normalized = s.mag << (34-lead);
+        if (s.mag == 0) return 0;
+        return fp_pack(s.sign,$signed(s.exp)+$signed({5'b0,lead})-11'sd33,normalized[33:19]);
+    endfunction
+    function automatic ufp24_t fp_fma(input ufp24_t x, y, z);
+        return fp_fma_normal(fp_fma_sum(fp_fma_mul(x,y,z)));
     endfunction
     function automatic logic [7:0] fp_quant(input ufp24_t x);
         logic [15:0] mag;

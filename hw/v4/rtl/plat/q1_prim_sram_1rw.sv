@@ -37,8 +37,12 @@ module q1_prim_sram_1rw #(
         ics55_ecos_sram_1024x128_m4_ww u_sram (
             .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
             .MARE(1'b0), .MAR(4'b1000));
-    end else if (DEPTH == 128 && WIDTH == 33) begin : g_act_scale
+    end else if (DEPTH == 128 && WIDTH == 33) begin : g_act_scale_or_imem
         ics55_ecos_sram_128x33_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else if (DEPTH == 256 && WIDTH == 32) begin : g_pwl
+        ics55_ecos_sram_256x32_m4_ww u_sram (
             .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
             .MARE(1'b0), .MAR(4'b1000));
     end else if (DEPTH == 128 && WIDTH == 128) begin : g_wgt_data

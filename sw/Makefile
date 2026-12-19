@@ -36,22 +36,30 @@ UTIL_FP_SRCS := \
 
 UTIL_GGUF_SRCS := \
 	util/q1-fp.c \
-	util/q1-quant.c \
+	util/q1-format.c \
 	util/q1-gguf.c
 
-UTIL_ALL_SRCS := \
+UTIL_SOFT_SRCS := \
 	$(UTIL_GGUF_SRCS) \
-	util/q1-bpe.c
+	util/q1-soft-linear.c
 
 UTIL_IMGIO_SRCS := \
 	util/q1-imgio.c
 
+ISA_V4_SRCS := \
+	isa/v4/q1-v4-fmt.c \
+	isa/v4/q1-v4-cmd.c
+
+ISA_V4_EXEC_SRCS := \
+	$(ISA_V4_SRCS) \
+	isa/v4/q1-v4-linear.c
+
 # ---------------- 目标产物 ----------------
 
-HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS) $(UTIL_IMGIO_SRCS)
+HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS) util/q1-format.c $(UTIL_IMGIO_SRCS)
 HOST_OBJS := $(addprefix $(OBJ_DIR)/,$(HOST_SRCS:.c=.o))
 
-TEST_SRCS := tests/test_sw_framework.c $(DRIVER_SRCS) $(UTIL_GGUF_SRCS)
+TEST_SRCS := tests/test_sw_framework.c $(DRIVER_SRCS) $(UTIL_SOFT_SRCS) $(ISA_V4_SRCS)
 TEST_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_SRCS:.c=.o))
 TEST_BIN  := $(BUILD_DIR)/tests/test_sw_framework
 
@@ -63,26 +71,36 @@ TEST_V4_PERF_BIN  := $(BUILD_DIR)/tests/test_v4_perf
 
 QWEN3_SOFT_SRCS := \
 	model/qwen3/soft/q1-qwen3-soft.c \
-	$(UTIL_ALL_SRCS)
+	$(UTIL_SOFT_SRCS) \
+	util/q1-bpe.c
 QWEN3_SOFT_OBJS := $(addprefix $(OBJ_DIR)/,$(QWEN3_SOFT_SRCS:.c=.o))
 QWEN3_SOFT_SO   := $(MODEL_DIR)/q1_qwen3_soft.so
 
 QWEN3_Q1V3_SRCS := \
 	model/qwen3/q1v3/q1-qwen3-q1v3.c \
 	isa/v3/q1-v3-verify.c \
-	$(UTIL_ALL_SRCS)
+	$(UTIL_GGUF_SRCS) \
+	util/q1-bpe.c
 QWEN3_Q1V3_OBJS := $(addprefix $(OBJ_DIR)/,$(QWEN3_Q1V3_SRCS:.c=.o))
 QWEN3_Q1V3_SO   := $(MODEL_DIR)/q1_qwen3_q1v3.so
 
+QWEN3_Q1V4_SRCS := \
+	model/qwen3/q1v4/q1-qwen3-q1v4.c \
+	$(ISA_V4_EXEC_SRCS) \
+	$(UTIL_SOFT_SRCS) \
+	util/q1-bpe.c
+QWEN3_Q1V4_OBJS := $(addprefix $(OBJ_DIR)/,$(QWEN3_Q1V4_SRCS:.c=.o))
+QWEN3_Q1V4_SO   := $(MODEL_DIR)/q1_qwen3_q1v4.so
+
 MAE_SOFT_SRCS := \
 	model/mae/soft/q1-mae-soft.c \
-	$(UTIL_GGUF_SRCS)
+	$(UTIL_SOFT_SRCS)
 MAE_SOFT_OBJS := $(addprefix $(OBJ_DIR)/,$(MAE_SOFT_SRCS:.c=.o))
 MAE_SOFT_SO   := $(MODEL_DIR)/q1_mae_soft.so
 
-MODELS   := $(QWEN3_SOFT_SO) $(QWEN3_Q1V3_SO) $(MAE_SOFT_SO)
+MODELS   := $(QWEN3_SOFT_SO) $(QWEN3_Q1V3_SO) $(QWEN3_Q1V4_SO) $(MAE_SOFT_SO)
 ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(TEST_V4_OBJS) $(TEST_V4_PERF_OBJS) \
-                   $(QWEN3_SOFT_OBJS) $(QWEN3_Q1V3_OBJS) $(MAE_SOFT_OBJS))
+                   $(QWEN3_SOFT_OBJS) $(QWEN3_Q1V3_OBJS) $(QWEN3_Q1V4_OBJS) $(MAE_SOFT_OBJS))
 DEPS     := $(ALL_OBJS:.o=.d)
 
 .PHONY: all models q1-infer test test-remote-v4 test-remote-v4-perf clean
@@ -110,6 +128,10 @@ $(QWEN3_SOFT_SO): $(QWEN3_SOFT_OBJS)
 $(QWEN3_Q1V3_SO): $(QWEN3_Q1V3_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LINK_FLAGS) $(LDFLAGS) -shared -Wl,-z,defs -o $@ $(QWEN3_Q1V3_OBJS) $(LDLIBS)
+
+$(QWEN3_Q1V4_SO): $(QWEN3_Q1V4_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -shared -Wl,-z,defs -o $@ $(QWEN3_Q1V4_OBJS) $(LDLIBS)
 
 $(MAE_SOFT_SO): $(MAE_SOFT_OBJS)
 	@mkdir -p $(dir $@)

@@ -13,7 +13,7 @@
 #include "../../img2img.h"
 #include "../../../util/q1-fp.h"
 #include "../../../util/q1-gguf.h"
-#include "../../../util/q1-quant.h"
+#include "../../../util/q1-soft-linear.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -374,7 +374,7 @@ static Q1_Status load_soft_weight(const Q1_Gguf* gguf,
                        name, t->type, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
                        expected_in, expected_out);
     }
-    if (!Q1_QuantFind(t->type))
+    if (!Q1_FormatFind(t->type))
         return set_err(Q1_ENOTSUP, "unsupported tensor format %u for %s", t->type, name);
 
     if (t->bytes > *scratch_cap) {

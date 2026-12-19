@@ -13,11 +13,14 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "../driver/q1-driver.h"
+#include "../isa/v4/q1-v4-cmd.h"
+#include "../isa/v4/q1-v4-fmt.h"
 #include "../model/img2img.h"
 #include "../model/llm.h"
+#include "../util/q1-format.h"
 #include "../util/q1-fp.h"
 #include "../util/q1-gguf.h"
-#include "../util/q1-quant.h"
+#include "../util/q1-soft-linear.h"
 
 #include <dlfcn.h>
 #include <math.h>
@@ -154,19 +157,26 @@ static void ref_q1_0_linear(const uint8_t* raw_q1, uint32_t M, uint32_t N, uint3
     free(x_s);
 }
 
-static void test_quant_traits_and_linear(void) {
+static void test_format_and_soft_linear(void) {
     /* Trait 查询与字节数计算 */
-    const Q1_QuantInfo* qi = Q1_QuantFind(Q1_GGUF_TYPE_Q1_0);
+    const Q1_FormatInfo* qi = Q1_FormatFind(Q1_GGUF_TYPE_Q1_0);
     CHECK(qi != NULL && qi->group_size == 128u && qi->block_bytes == 18u && qi->is_quant == 1);
-    CHECK(Q1_QuantFind(Q1_GGUF_TYPE_F32) != NULL);
-    CHECK(Q1_QuantFind(Q1_GGUF_TYPE_F16) != NULL);
-    CHECK(Q1_QuantFind(Q1_GGUF_TYPE_BF16) != NULL);
-    CHECK(Q1_QuantFind(9999u) == NULL);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_F32) != NULL);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_F16) != NULL);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_BF16) != NULL);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_Q4_0) != NULL && Q1_FormatFind(Q1_GGUF_TYPE_Q4_0)->block_bytes == 18u);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_Q8_0) != NULL && Q1_FormatFind(Q1_GGUF_TYPE_Q8_0)->block_bytes == 34u);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_MXFP4) != NULL && Q1_FormatFind(Q1_GGUF_TYPE_MXFP4)->block_bytes == 17u);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_TQ1_0) != NULL && Q1_FormatFind(Q1_GGUF_TYPE_TQ1_0)->block_bytes == 54u);
+    CHECK(Q1_FormatFind(Q1_GGUF_TYPE_PTQ1_0) != NULL && Q1_FormatFind(Q1_GGUF_TYPE_PTQ1_0)->block_bytes == 28u);
+    CHECK(Q1_FormatFind(9999u) == NULL);
 
     size_t row_bytes = 0u;
-    CHECK(Q1_QuantRowBytes(Q1_GGUF_TYPE_Q1_0, 256u, &row_bytes) == Q1_OK && row_bytes == 36u);
-    CHECK(Q1_QuantRowBytes(Q1_GGUF_TYPE_Q1_0, 100u, &row_bytes) == Q1_EINVAL);
-    CHECK(Q1_QuantRowBytes(9999u, 128u, &row_bytes) == Q1_ENOTSUP);
+    CHECK(Q1_FormatRowBytes(Q1_GGUF_TYPE_Q1_0, 256u, &row_bytes) == Q1_OK && row_bytes == 36u);
+    CHECK(Q1_FormatRowBytes(Q1_GGUF_TYPE_Q1_0, 100u, &row_bytes) == Q1_EINVAL);
+    CHECK(Q1_FormatRowBytes(Q1_GGUF_TYPE_Q4_0, 128u, &row_bytes) == Q1_OK && row_bytes == 72u);
+    CHECK(Q1_FormatRowBytes(Q1_GGUF_TYPE_PTQ1_0, 128u, &row_bytes) == Q1_OK && row_bytes == 28u);
+    CHECK(Q1_FormatRowBytes(9999u, 128u, &row_bytes) == Q1_ENOTSUP);
 
     /* Q1_0 行反量化检验 */
     uint8_t q1_blk[18];
@@ -175,11 +185,30 @@ static void test_quant_traits_and_linear(void) {
     q1_blk[1] = (uint8_t)(hs >> 8);
     for (uint32_t b = 0; b < 16u; b++) q1_blk[2u + b] = 0xAAu; /* 奇数位 +1, 偶数位 -1 */
     float deq[128];
-    CHECK(Q1_QuantDequantRow(Q1_GGUF_TYPE_Q1_0, q1_blk, deq, 128u) == Q1_OK);
+    CHECK(Q1_FormatDequantRow(Q1_GGUF_TYPE_Q1_0, q1_blk, deq, 128u) == Q1_OK);
     for (uint32_t i = 0; i < 128u; i++)
         CHECK(fabsf(deq[i] - ((i & 1u) ? 0.5f : -0.5f)) < 1e-6f);
 
-    /* 分别覆盖 N=16 (LUT4 路径) 与 N=40 (LUT8 路径) + bias + SiLU + ADD */
+    /* Q4_0 行反量化检验（拆半字节 lo=0..15, hi=16..31） */
+    uint8_t q4_blk[18];
+    q4_blk[0] = (uint8_t)(hs & 0xFFu);
+    q4_blk[1] = (uint8_t)(hs >> 8);
+    for (uint32_t j = 0; j < 16u; j++)
+        q4_blk[2u + j] = (uint8_t)((((j + 8u) & 0xFu)) | ((((15u - j)) & 0xFu) << 4));
+    float deq32[32];
+    CHECK(Q1_FormatDequantRow(Q1_GGUF_TYPE_Q4_0, q4_blk, deq32, 32u) == Q1_OK);
+    for (uint32_t j = 0; j < 16u; j++) {
+        float exp_lo = (float)((int)((j + 8u) & 0xFu) - 8) * 0.5f;
+        float exp_hi = (float)((int)((15u - j) & 0xFu) - 8) * 0.5f;
+        CHECK(fabsf(deq32[j] - exp_lo) < 1e-6f);
+        CHECK(fabsf(deq32[j + 16u] - exp_hi) < 1e-6f);
+    }
+
+    /* PTQ1_0 / TQ1_0 暂未开放反量化（等待真实模型文件验证），应 Fail-Fast 返回 Q1_ENOTSUP */
+    uint8_t dummy_ptq[28] = {0};
+    CHECK(Q1_FormatDequantRow(Q1_GGUF_TYPE_PTQ1_0, dummy_ptq, deq, 128u) == Q1_ENOTSUP);
+
+    /* 分别覆盖 N=16 (LUT4 路径) 与 N=40 (LUT8 路径) + bias + SiLU + ADD + V3_RTZ 精确对拍 */
     const uint32_t test_ns[] = { 16u, 40u };
     Q1_SoftScratch scratch;
     memset(&scratch, 0, sizeof scratch);
@@ -203,7 +232,11 @@ static void test_quant_traits_and_linear(void) {
         Q1_SoftWeight w;
         CHECK(Q1_SoftWeightInit(&w, Q1_GGUF_TYPE_Q1_0, K, N, raw_w, w_bytes) == Q1_OK);
 
-        Q1_SoftPostOp post = { bias, Q1_SOFT_ACT_SILU, Q1_SOFT_FUSE_ADD, aux, (size_t)N * sizeof(float) };
+        Q1_SoftPostOp post = {
+            .bias = bias, .act = Q1_SOFT_ACT_SILU, .fuse = Q1_SOFT_FUSE_ADD,
+            .aux = aux, .aux_stride = (size_t)N * sizeof(float),
+            .act_quant = Q1_ACT_QUANT_Q8_G128, .quant_mode = Q1_SOFT_QMODE_V3_RTZ
+        };
         Q1_Perf perf;
         memset(&perf, 0, sizeof perf);
         CHECK(Q1_SoftLinear(&scratch, &w, x, Q1_DTYPE_F32, (size_t)K * sizeof(float),
@@ -215,6 +248,12 @@ static void test_quant_traits_and_linear(void) {
         ref_q1_0_linear(raw_w, M, N, K, x, bias, Q1_SOFT_ACT_SILU, Q1_SOFT_FUSE_ADD, aux, y_ref);
         for (uint32_t i = 0; i < M * N; i++)
             CHECK(fabsf(y_got[i] - y_ref[i]) < 1e-4f);
+
+        /* 验证解耦激活模式：Q1_0 权重搭配 Q8_G64 与 NONE (纯浮点参考) 均可正常执行 */
+        Q1_SoftPostOp post_g64 = { .act_quant = Q1_ACT_QUANT_Q8_G64 };
+        Q1_SoftPostOp post_fp  = { .act_quant = Q1_ACT_QUANT_NONE };
+        CHECK(Q1_SoftLinear(&scratch, &w, x, Q1_DTYPE_F32, 0u, y_got, Q1_DTYPE_F32, 0u, M, &post_g64, NULL) == Q1_OK);
+        CHECK(Q1_SoftLinear(&scratch, &w, x, Q1_DTYPE_F32, 0u, y_got, Q1_DTYPE_F32, 0u, M, &post_fp,  NULL) == Q1_OK);
 
         Q1_SoftWeightFree(&w);
         free(raw_w); free(x); free(bias); free(aux); free(y_got); free(y_ref);
@@ -245,7 +284,74 @@ static void test_quant_traits_and_linear(void) {
     }
 
     Q1_SoftScratchFree(&scratch);
-    printf("[PASS] util/q1-quant traits & soft linear\n");
+    printf("[PASS] util/q1-format & util/q1-soft-linear\n");
+}
+
+static void test_v4_fmt_and_cmd(void) {
+    const Q1_V4WgtSpec* wq1  = q1_v4_wgt_spec_from_gguf(Q1_GGUF_TYPE_Q1_0);
+    const Q1_V4WgtSpec* wq4  = q1_v4_wgt_spec_from_gguf(Q1_GGUF_TYPE_Q4_0);
+    const Q1_V4WgtSpec* wmx  = q1_v4_wgt_spec_from_gguf(Q1_GGUF_TYPE_MXFP4);
+    const Q1_V4WgtSpec* wkv8 = q1_v4_wgt_spec_kv8(Q1_V4_WG_64);
+    CHECK(wq1 && wq1->hw_fmt == Q1_V4_W_Q1 && wq1->max_blocks_bank == 128u);
+    CHECK(wq4 && wq4->hw_fmt == Q1_V4_W_4B && wq4->hw_grp == Q1_V4_WG_32 && wq4->codebook == Q1_V4_CB_INT4_Q4);
+    CHECK(wmx && wmx->hw_fmt == Q1_V4_W_4B && wmx->scale_bf16 == 1u && wmx->codebook == Q1_V4_CB_MXFP4);
+    CHECK(wkv8 && wkv8->hw_fmt == Q1_V4_W_I8 && wkv8->scale_bf16 == 1u);
+    CHECK(q1_v4_wgt_spec_from_gguf(Q1_GGUF_TYPE_Q8_0) == NULL); /* G32 W_I8 不可无损映射 */
+    CHECK(q1_v4_wgt_spec_kv8(Q1_V4_WG_32) == NULL);
+
+    const Q1_V4ActSpec* a128 = q1_v4_resolve_act_spec(wq1, Q1_ACT_QUANT_AUTO);
+    const Q1_V4ActSpec* a64  = q1_v4_resolve_act_spec(wq4, Q1_ACT_QUANT_AUTO);
+    const Q1_V4ActSpec* ai8  = q1_v4_act_spec(Q1_ACT_QUANT_I8);
+    CHECK(a128 && a128->hw_load_fmt == Q1_V4_ACT_FMT_Q8_G128 && a128->hw_act_g64 == 0u);
+    CHECK(a64  && a64->hw_load_fmt == Q1_V4_ACT_FMT_Q8_G64   && a64->hw_act_g64 == 1u);
+    CHECK(ai8  && q1_v4_act_row_bytes(ai8, 256u) == 256u && q1_v4_act_row_bytes(a128, 256u) == 288u);
+
+    /* Q1_0 打包与激活打包校验 */
+    uint8_t raw_q1[8 * 18];
+    fill_q1_0_matrix(raw_q1, 8u, 128u, 99u);
+    size_t d_bytes = 0u, s_bytes = 0u;
+    CHECK(q1_v4_wgt_tile_bytes(wq1, 128u, 8u, &d_bytes, &s_bytes) == Q1_OK);
+    CHECK(d_bytes == 8u * 16u && s_bytes == 16u);
+    uint8_t dst_d[8 * 16], dst_s[16];
+    CHECK(q1_v4_pack_wgt_tile(wq1, raw_q1, 128u, 8u, 0u, 8u, dst_d, dst_s) == Q1_OK);
+    for (uint32_t col = 0u; col < 8u; col++) {
+        CHECK(memcmp(dst_d + col * 16u, raw_q1 + col * 18u + 2u, 16u) == 0);
+        CHECK(memcmp(dst_s + col * 2u,  raw_q1 + col * 18u,      2u)  == 0);
+    }
+
+    float act_f32[128];
+    for (uint32_t i = 0; i < 128u; i++) act_f32[i] = (float)((int)i - 64) * 0.05f;
+    uint8_t act_q8[144];
+    CHECK(q1_v4_pack_act_rows(a64, act_f32, Q1_DTYPE_F32, 0u, act_q8, 0u, 1u, 128u) == Q1_OK);
+    CHECK(q1_v4_act_block_valid((const int8_t*)(act_q8 + 16u)));
+
+    /* Q1_V4CmdBuf 自动码本切换、队列计数与粘滞错误检查 */
+    Q1_V4CmdBuf cb;
+    q1_v4_cmd_init(&cb);
+    Q1_V4GemmGeom g = {
+        .m = 1u, .n = 8u, .k = 1u, .k_stride = 1u, .row_stride = 1u, .decode_1d = 1u
+    };
+    q1_v4_cmd_load_act(&cb, 0u, 0u, a128, 0u, 0u, 0x1000u, 0u, 1u, 1u);
+    q1_v4_cmd_gemm(&cb, 0u, 0u, wq1, a128, &g); /* Q1_0 不发码本：comp=1 */
+    q1_v4_cmd_gemm(&cb, 0u, 0u, wq4, a64,  &g); /* Q4_0 自动插 1 条 SET_CODEBOOK + GEMM：comp=3 */
+    q1_v4_cmd_gemm(&cb, 0u, 0u, wq4, a64,  &g); /* 同码本不再重复发：comp=4 */
+    q1_v4_cmd_gemm(&cb, 0u, 0u, wmx, a64,  &g); /* 切到 MXFP4 再插 1 条 SET_CODEBOOK + GEMM：comp=6 */
+    q1_v4_cmd_finish(&cb);
+    CHECK(q1_v4_cmd_status(&cb) == Q1_OK);
+    CHECK(cb.q_counts[Q1_V4_Q_LOAD] == 1u);
+    CHECK(cb.q_counts[Q1_V4_Q_COMP] == 6u);
+    CHECK(cb.q_counts[Q1_V4_Q_STORE] == 1u);
+    CHECK((cb.insns[2].lo & 0xFu) == Q1_V4_OP_SET_CODEBOOK);
+    CHECK((cb.insns[3].lo & 0xFu) == Q1_V4_OP_GEMM);
+    CHECK((cb.insns[5].lo & 0xFu) == Q1_V4_OP_SET_CODEBOOK);
+
+    /* 未对齐 DMA 地址触发粘滞错误 */
+    q1_v4_cmd_reset(&cb);
+    q1_v4_cmd_load_act(&cb, 0u, 0u, a128, 0u, 0u, 0x1008u, 0u, 1u, 1u);
+    CHECK(q1_v4_cmd_status(&cb) == Q1_EINVAL);
+    q1_v4_cmd_free(&cb);
+
+    printf("[PASS] isa/v4/q1-v4-fmt & q1-v4-cmd\n");
 }
 
 /* ---------------- 4. util/q1-gguf 合成文件闭环 ---------------- */
@@ -378,16 +484,374 @@ static void check_pkg_so(const char* path,
 static void test_model_packages(void) {
     check_pkg_so("build/models/q1_qwen3_soft.so", "qwen3_soft", "qwen3", Q1_TASK_LLM, Q1_HW_ID_SOFT);
     check_pkg_so("build/models/q1_qwen3_q1v3.so", "qwen3_q1v3", "qwen3", Q1_TASK_LLM, Q1_HW_ID_V3);
+    check_pkg_so("build/models/q1_qwen3_q1v4.so", "qwen3_q1v4", "qwen3", Q1_TASK_LLM, Q1_HW_ID_V4);
     check_pkg_so("build/models/q1_mae_soft.so",   "mae_soft",   "mae",   Q1_TASK_IMG2IMG, Q1_HW_ID_SOFT);
     printf("[PASS] model plugin .so ABI & platform contracts\n");
+}
+
+/* ---------------- 6. q1_qwen3_q1v4 极致 100% CPU 回退对拍 ---------------- */
+
+struct mock_v4_mem {
+    void*  ptr;
+    size_t size;
+};
+
+static Q1_Status mock_v4_get_info(Q1_Driver drv, Q1_DrvInfo* out) {
+    (void)drv;
+    memset(out, 0, sizeof *out);
+    out->hw_id      = Q1_HW_ID_V4;
+    out->insn_bytes = 16u;
+    out->dma_align  = 16u;
+    out->addr_bits  = 32u;
+    out->tile_m     = 32u;
+    out->tile_n     = 128u;
+    out->tile_k     = 128u;
+    return Q1_OK;
+}
+
+static Q1_Status mock_v4_mem_alloc(Q1_Driver drv, size_t bytes, Q1_DrvMem* out_mem) {
+    (void)drv;
+    struct mock_v4_mem* m = calloc(1, sizeof *m);
+    if (!m) return Q1_ENOMEM;
+    m->ptr = calloc(1, bytes ? bytes : 16u);
+    if (!m->ptr) { free(m); return Q1_ENOMEM; }
+    m->size = bytes;
+    *out_mem = (Q1_DrvMem)m;
+    return Q1_OK;
+}
+
+static void mock_v4_mem_free(Q1_DrvMem mem) {
+    struct mock_v4_mem* m = (struct mock_v4_mem*)mem;
+    if (!m) return;
+    free(m->ptr);
+    free(m);
+}
+
+static void* mock_v4_mem_ptr(Q1_DrvMem mem) {
+    return ((struct mock_v4_mem*)mem)->ptr;
+}
+
+static q1_phy_addr_t mock_v4_mem_phy(Q1_DrvMem mem) {
+    (void)mem;
+    return 0x1000u;
+}
+
+static size_t mock_v4_mem_size(Q1_DrvMem mem) {
+    return ((struct mock_v4_mem*)mem)->size;
+}
+
+static Q1_Status mock_v4_mem_sync(Q1_DrvMem mem, size_t off, size_t bytes, Q1_SyncDir dir) {
+    (void)mem; (void)off; (void)bytes; (void)dir;
+    return Q1_OK;
+}
+
+static Q1_Status mock_v4_submit_forbidden(Q1_Driver drv, Q1_DrvMem mem, size_t off,
+                                          uint32_t insns, uint64_t* out_cyc) {
+    (void)drv; (void)mem; (void)off; (void)insns; (void)out_cyc;
+    return Q1_EIO; /* 100% 极致回退场景下严禁触发任何硬件提交 */
+}
+
+static Q1_Status mock_v4_perf_read(Q1_Driver drv, Q1_PerfCounter* out, size_t cap, size_t* cnt) {
+    (void)drv; (void)out; (void)cap;
+    if (cnt) *cnt = 0u;
+    return Q1_OK;
+}
+
+static Q1_Status mock_v4_perf_reset(Q1_Driver drv) {
+    (void)drv;
+    return Q1_OK;
+}
+
+static uint32_t mock_v4_last_error(Q1_Driver drv) {
+    (void)drv;
+    return 0u;
+}
+
+static void wr_f32(FILE* f, float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof u);
+    wr_u32(f, u);
+}
+
+static void write_kv_str(FILE* f, const char* k, const char* v) {
+    wr_str(f, k);
+    wr_u32(f, 8u);
+    wr_str(f, v);
+}
+
+static void write_kv_u32(FILE* f, const char* k, uint32_t v) {
+    wr_str(f, k);
+    wr_u32(f, 4u);
+    wr_u32(f, v);
+}
+
+static void write_kv_f32(FILE* f, const char* k, float v) {
+    wr_str(f, k);
+    wr_u32(f, 6u);
+    wr_f32(f, v);
+}
+
+typedef struct {
+    const char* name;
+    uint32_t    rank;
+    uint64_t    d0;
+    uint64_t    d1;
+    uint32_t    type;
+    size_t      bytes;
+    uint64_t    offset;
+    uint8_t*    data;
+} SynthTensor;
+
+static void write_tiny_qwen3_q4_0_gguf(const char* path) {
+    const uint32_t C = 128u, FF = 128u, H = 2u, HK = 1u, HD = 64u, KV = 64u, V = 256u;
+    SynthTensor ts[13];
+    memset(ts, 0, sizeof ts);
+
+    const struct {
+        const char* name;
+        uint32_t rank;
+        uint64_t d0, d1;
+        uint32_t type;
+        uint32_t seed;
+    } specs[13] = {
+        { "token_embd.weight",         2u, C,  V,  Q1_GGUF_TYPE_Q4_0, 11u },
+        { "output_norm.weight",        1u, C,  0u, Q1_GGUF_TYPE_F32,  12u },
+        { "blk.0.attn_norm.weight",    1u, C,  0u, Q1_GGUF_TYPE_F32,  13u },
+        { "blk.0.ffn_norm.weight",     1u, C,  0u, Q1_GGUF_TYPE_F32,  14u },
+        { "blk.0.attn_q_norm.weight",  1u, HD, 0u, Q1_GGUF_TYPE_F32,  15u },
+        { "blk.0.attn_k_norm.weight",  1u, HD, 0u, Q1_GGUF_TYPE_F32,  16u },
+        { "blk.0.attn_q.weight",       2u, C,  C,  Q1_GGUF_TYPE_Q4_0, 17u },
+        { "blk.0.attn_k.weight",       2u, C,  KV, Q1_GGUF_TYPE_Q4_0, 18u },
+        { "blk.0.attn_v.weight",       2u, C,  KV, Q1_GGUF_TYPE_Q4_0, 19u },
+        { "blk.0.attn_output.weight",  2u, C,  C,  Q1_GGUF_TYPE_Q4_0, 20u },
+        { "blk.0.ffn_gate.weight",     2u, C,  FF, Q1_GGUF_TYPE_Q4_0, 21u },
+        { "blk.0.ffn_up.weight",       2u, C,  FF, Q1_GGUF_TYPE_Q4_0, 22u },
+        { "blk.0.ffn_down.weight",     2u, FF, C,  Q1_GGUF_TYPE_Q4_0, 23u }
+    };
+
+    uint64_t off = 0u;
+    for (int i = 0; i < 13; i++) {
+        ts[i].name = specs[i].name;
+        ts[i].rank = specs[i].rank;
+        ts[i].d0   = specs[i].d0;
+        ts[i].d1   = specs[i].d1;
+        ts[i].type = specs[i].type;
+        uint64_t dims[2] = { specs[i].d0, specs[i].d1 };
+        CHECK(Q1_FormatTensorBytes(specs[i].type, dims, specs[i].rank, &ts[i].bytes) == Q1_OK);
+        ts[i].offset = off;
+        off += Q1_ALIGN_UP(ts[i].bytes, 32u);
+        ts[i].data = calloc(1, ts[i].bytes);
+        CHECK(ts[i].data != NULL);
+        if (specs[i].type == Q1_GGUF_TYPE_F32) {
+            float* fp = (float*)ts[i].data;
+            for (uint64_t j = 0; j < specs[i].d0; j++)
+                fp[j] = 0.8f + 0.01f * (float)(j % 17u);
+        } else {
+            uint32_t s = specs[i].seed * 2654435761u;
+            uint32_t blocks = (uint32_t)(ts[i].bytes / 18u);
+            for (uint32_t b = 0; b < blocks; b++) {
+                uint8_t* bp = ts[i].data + (size_t)b * 18u;
+                s = s * 1664525u + 1013904223u;
+                uint16_t d = q1_f32_to_fp16(0.02f + 0.005f * (float)(s & 7u));
+                bp[0] = (uint8_t)(d & 0xFFu);
+                bp[1] = (uint8_t)(d >> 8);
+                for (uint32_t j = 0; j < 16u; j++) {
+                    s = s * 1664525u + 1013904223u;
+                    bp[2u + j] = (uint8_t)(s >> 24);
+                }
+            }
+        }
+    }
+
+    FILE* f = fopen(path, "wb");
+    CHECK(f != NULL);
+    CHECK(fwrite("GGUF", 1, 4, f) == 4);
+    wr_u32(f, 3u);
+    wr_u64(f, 13u); /* tensors */
+    wr_u64(f, 12u); /* kv */
+
+    write_kv_str(f, "general.architecture", "qwen3");
+    write_kv_u32(f, "qwen3.block_count", 1u);
+    write_kv_u32(f, "qwen3.embedding_length", C);
+    write_kv_u32(f, "qwen3.feed_forward_length", FF);
+    write_kv_u32(f, "qwen3.attention.head_count", H);
+    write_kv_u32(f, "qwen3.attention.head_count_kv", HK);
+    write_kv_u32(f, "qwen3.attention.key_length", HD);
+    write_kv_u32(f, "qwen3.attention.value_length", HD);
+    write_kv_u32(f, "qwen3.context_length", 64u);
+    write_kv_f32(f, "qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+    write_kv_f32(f, "qwen3.rope.freq_base", 10000.0f);
+
+    /* tokenizer.ggml.tokens: 完整 256 字节 GPT-2 Byte-Level BPE 词表 */
+    wr_str(f, "tokenizer.ggml.tokens");
+    wr_u32(f, 9u); /* ARRAY */
+    wr_u32(f, 8u); /* elem type STRING */
+    wr_u64(f, V);
+    {
+        int used[256] = {0};
+        uint32_t byte_to_cp[256];
+        for (int b = 33; b <= 126; b++)  { byte_to_cp[b] = (uint32_t)b; used[b] = 1; }
+        for (int b = 161; b <= 172; b++) { byte_to_cp[b] = (uint32_t)b; used[b] = 1; }
+        for (int b = 174; b <= 255; b++) { byte_to_cp[b] = (uint32_t)b; used[b] = 1; }
+        uint32_t extra = 0u;
+        for (int b = 0; b < 256; b++) {
+            if (!used[b])
+                byte_to_cp[b] = 256u + extra++;
+            uint32_t cp = byte_to_cp[b];
+            char utf8[5];
+            size_t len = 0u;
+            if (cp < 0x80u) {
+                utf8[0] = (char)cp;
+                len = 1u;
+            } else {
+                utf8[0] = (char)(0xC0u | (cp >> 6));
+                utf8[1] = (char)(0x80u | (cp & 0x3Fu));
+                len = 2u;
+            }
+            wr_u64(f, len);
+            CHECK(fwrite(utf8, 1, len, f) == len);
+        }
+    }
+
+    for (int i = 0; i < 13; i++) {
+        wr_str(f, ts[i].name);
+        wr_u32(f, ts[i].rank);
+        wr_u64(f, ts[i].d0);
+        if (ts[i].rank == 2u)
+            wr_u64(f, ts[i].d1);
+        wr_u32(f, ts[i].type);
+        wr_u64(f, ts[i].offset);
+    }
+
+    long cur = ftell(f);
+    CHECK(cur > 0);
+    size_t pad = (32u - ((size_t)cur & 31u)) & 31u;
+    for (size_t i = 0; i < pad; i++) fputc(0, f);
+
+    uint8_t zpad[32] = {0};
+    for (int i = 0; i < 13; i++) {
+        CHECK(fwrite(ts[i].data, 1, ts[i].bytes, f) == ts[i].bytes);
+        size_t p = Q1_ALIGN_UP(ts[i].bytes, 32u) - ts[i].bytes;
+        if (p) CHECK(fwrite(zpad, 1, p, f) == p);
+        free(ts[i].data);
+    }
+    fclose(f);
+}
+
+static void test_v4_extreme_cpu_fallback(void) {
+    const char* path = "/tmp/q1_test_tiny_q4_0.gguf";
+    write_tiny_qwen3_q4_0_gguf(path);
+
+    void* dl_soft = dlopen("build/models/q1_qwen3_soft.so", RTLD_NOW | RTLD_LOCAL);
+    void* dl_v4   = dlopen("build/models/q1_qwen3_q1v4.so", RTLD_NOW | RTLD_LOCAL);
+    CHECK(dl_soft != NULL && dl_v4 != NULL);
+
+    Q1_ModelPkgGetFn get_soft = NULL, get_v4 = NULL;
+    void* s1 = dlsym(dl_soft, Q1_MODEL_PKG_SYMBOL);
+    void* s2 = dlsym(dl_v4,   Q1_MODEL_PKG_SYMBOL);
+    CHECK(s1 && s2);
+    memcpy(&get_soft, &s1, sizeof get_soft);
+    memcpy(&get_v4,   &s2, sizeof get_v4);
+    const Q1_LlmOps* ops_soft = (const Q1_LlmOps*)get_soft()->ops;
+    const Q1_LlmOps* ops_v4   = (const Q1_LlmOps*)get_v4()->ops;
+
+    Q1_DrvOps mock_ops = {
+        .get_info     = mock_v4_get_info,
+        .mem_alloc    = mock_v4_mem_alloc,
+        .mem_free     = mock_v4_mem_free,
+        .mem_ptr      = mock_v4_mem_ptr,
+        .mem_phy_addr = mock_v4_mem_phy,
+        .mem_size     = mock_v4_mem_size,
+        .mem_sync     = mock_v4_mem_sync,
+        .submit       = mock_v4_submit_forbidden,
+        .perf_read    = mock_v4_perf_read,
+        .perf_reset   = mock_v4_perf_reset,
+        .last_error   = mock_v4_last_error
+    };
+    int dummy_drv = 1;
+
+    Q1_LlmOptions opts;
+    Q1_LlmOptionsInit(&opts);
+    opts.max_seq_len   = 32u;
+    opts.compute_dtype = Q1_DTYPE_BF16;
+    opts.enable_stats  = 1;
+
+    Q1_LlmCtx m_soft = NULL, m_v4 = NULL;
+    Q1_Status st_open = ops_soft->open(NULL, NULL, path, &opts, &m_soft);
+    if (st_open != Q1_OK) {
+        fprintf(stderr, "soft open failed (%s): %s\n", Q1_StatusString(st_open), ops_soft->last_error());
+    }
+    CHECK(st_open == Q1_OK);
+    st_open = ops_v4->open((Q1_Driver)&dummy_drv, &mock_ops, path, &opts, &m_v4);
+    if (st_open != Q1_OK) {
+        fprintf(stderr, "v4 open failed (%s): %s\n", Q1_StatusString(st_open), ops_v4->last_error());
+    }
+    CHECK(st_open == Q1_OK);
+
+    const int32_t prefill_toks[3] = { 65, 66, 67 };
+    const int32_t decode_tok      = 68;
+    float log_soft[256] = {0}, log_v4[256] = {0};
+
+    /* 奇数行 Prefill (3 tokens) + Decode (1 token) */
+    CHECK(ops_soft->forward(m_soft, prefill_toks, 3u, log_soft) == Q1_OK);
+    CHECK(ops_v4->forward(m_v4, prefill_toks, 3u, log_v4) == Q1_OK);
+    for (int i = 0; i < 256; i++) {
+        float v4_bf16 = q1_bf16_to_f32(q1_f32_to_bf16(log_v4[i]));
+        if (fabsf(log_soft[i] - v4_bf16) > 1e-6f) {
+            fprintf(stderr, "prefill logit[%d] soft=%g v4=%g (bf16=%g)\n",
+                    i, log_soft[i], log_v4[i], v4_bf16);
+        }
+        CHECK(fabsf(log_soft[i] - v4_bf16) <= 1e-6f);
+    }
+
+    CHECK(ops_soft->forward(m_soft, &decode_tok, 1u, log_soft) == Q1_OK);
+    CHECK(ops_v4->forward(m_v4, &decode_tok, 1u, log_v4) == Q1_OK);
+    for (int i = 0; i < 256; i++) {
+        float v4_bf16 = q1_bf16_to_f32(q1_f32_to_bf16(log_v4[i]));
+        if (fabsf(log_soft[i] - v4_bf16) > 1e-6f) {
+            fprintf(stderr, "decode logit[%d] soft=%g v4=%g (bf16=%g)\n",
+                    i, log_soft[i], log_v4[i], v4_bf16);
+        }
+        CHECK(fabsf(log_soft[i] - v4_bf16) <= 1e-6f);
+    }
+
+    Q1_LlmStats st;
+    CHECK(ops_v4->get_stats(m_v4, &st) == Q1_OK);
+    CHECK(st.perf.total_weights == 8u);
+    CHECK(st.perf.fallback_weights == 8u);
+    CHECK(st.perf.fallback_type_count == 1u);
+    CHECK(st.perf.fallback_by_type[0].gguf_type == Q1_GGUF_TYPE_Q4_0);
+    CHECK(st.perf.fallback_by_type[0].weight_count == 8u);
+    CHECK(st.perf.submit_calls == 0u);
+    CHECK(st.perf.hw_insns == 0u);
+    CHECK(st.perf.hw_submit_ns == 0u);
+    CHECK(st.perf.matmul_ops == 16u);
+    CHECK(st.perf.cpu_fallback_ops == 16u);
+    CHECK(st.perf.cpu_fallback_macs == st.perf.logical_macs);
+    CHECK(st.perf.cpu_fallback_macs > 0u);
+
+    /* reset_stats 后应保留静态权重回退摘要，仅清零动态执行计数 */
+    ops_v4->reset_stats(m_v4);
+    CHECK(ops_v4->get_stats(m_v4, &st) == Q1_OK);
+    CHECK(st.perf.total_weights == 8u && st.perf.fallback_weights == 8u);
+    CHECK(st.perf.matmul_ops == 0u && st.perf.cpu_fallback_ops == 0u);
+
+    ops_soft->close(m_soft);
+    ops_v4->close(m_v4);
+    dlclose(dl_soft);
+    dlclose(dl_v4);
+    unlink(path);
+    printf("[PASS] q1_qwen3_q1v4 extreme 100%% CPU fallback (Q4_0) & logits parity\n");
 }
 
 int main(void) {
     test_driver_ops();
     test_fp_conv();
-    test_quant_traits_and_linear();
+    test_format_and_soft_linear();
+    test_v4_fmt_and_cmd();
     test_gguf_roundtrip();
     test_model_packages();
+    test_v4_extreme_cpu_fallback();
     printf("All Q1-NPU software framework tests passed.\n");
     return 0;
 }

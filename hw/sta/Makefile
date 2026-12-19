@@ -289,7 +289,7 @@ help:
 	@printf '%s\n' \
 		'make [report]            synth + STA + Markdown report (HW=$(HW), SRAM_MODE=$(SRAM_MODE))' \
 		'make HW=v3               analyze v3 (default real SRAM macros)' \
-		'make HW=v4               analyze v4 (default stub logic-only mode)' \
+		'make HW=v4               analyze v4 (default real SRAM macros)' \
 		'make SRAM_MODE=stub      run logic-only placeholder SRAM flow' \
 		'make synth               read_slang + Yosys synthesis/mapping/area' \
 		'make sta                 run OpenSTA over $(CORNERS)' \

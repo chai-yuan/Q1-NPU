@@ -389,12 +389,17 @@ static Q1_Status devmem_mem_sync(Q1_TransportCtx ctx, Q1_TransportMem mem,
     return Q1_EINVAL;
 }
 
+static q1_phy_addr_t devmem_data_base(Q1_TransportCtx ctx) {
+    return ctx ? (q1_phy_addr_t)ctx->mem_phys_base : 0u;
+}
+
 static const Q1_TransportOps g_devmem_transport_ops = {
     .name         = "linux-devmem",
     .dma_align    = DEVMEM_DMA_ALIGN,
     .addr_bits    = DEVMEM_ADDR_BITS,
     .open         = devmem_open,
     .close        = devmem_close,
+    .data_base    = devmem_data_base,
     .mmio_read32  = devmem_mmio_read32,
     .mmio_write32 = devmem_mmio_write32,
     .mem_alloc    = devmem_mem_alloc,

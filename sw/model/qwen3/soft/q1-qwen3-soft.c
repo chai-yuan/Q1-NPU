@@ -13,7 +13,7 @@
 #include "../../../util/q1-bpe.h"
 #include "../../../util/q1-fp.h"
 #include "../../../util/q1-gguf.h"
-#include "../../../util/q1-quant.h"
+#include "../../../util/q1-soft-linear.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -146,9 +146,9 @@ static void embed_tokens(struct q1_llm_ctx* m, const int32_t* tokens, uint32_t r
         const uint8_t* src_row = m->emb_raw + (size_t)(uint32_t)tokens[r] * m->emb_row_bytes;
         uint8_t* dst_row       = dst_base + (size_t)r * m->stride_c;
         if (dt == Q1_DTYPE_F32) {
-            (void)Q1_QuantDequantRow(m->emb_type, src_row, (float*)dst_row, C);
+            (void)Q1_FormatDequantRow(m->emb_type, src_row, (float*)dst_row, C);
         } else {
-            (void)Q1_QuantDequantRow(m->emb_type, src_row, m->emb_row_f32, C);
+            (void)Q1_FormatDequantRow(m->emb_type, src_row, m->emb_row_f32, C);
             for (uint32_t i = 0; i < C; i++)
                 elem_set(dst_row, i, dt, m->emb_row_f32[i]);
         }
@@ -364,7 +364,7 @@ static Q1_Status load_soft_weight(const Q1_Gguf* gguf, ScratchBuf* scratch,
         return set_err(Q1_EINVAL, "missing or invalid 2D tensor '%s' (expected %u->%u)",
                        name, in_features, out_features);
     }
-    if (!Q1_QuantFind(t->type)) {
+    if (!Q1_FormatFind(t->type)) {
         return set_err(Q1_ENOTSUP, "unsupported tensor format %u for '%s'", t->type, name);
     }
 
@@ -506,14 +506,14 @@ static Q1_Status soft_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     }
 
     const Q1_GgufTensor* emb = Q1_GgufFindTensor(gguf, "token_embd.weight");
-    if (!emb || emb->rank != 2u || !Q1_QuantFind(emb->type) ||
+    if (!emb || emb->rank != 2u || !Q1_FormatFind(emb->type) ||
         emb->dims[0] != m->cfg.hidden_size || emb->dims[1] == 0u || emb->dims[1] > QWEN3_MAX_VOCAB) {
         st = set_err(Q1_EINVAL, "missing or invalid token_embd.weight");
         goto fail;
     }
     m->cfg.vocab_size = (uint32_t)emb->dims[1];
     m->emb_type       = emb->type;
-    st = Q1_QuantRowBytes(emb->type, m->cfg.hidden_size, &m->emb_row_bytes);
+    st = Q1_FormatRowBytes(emb->type, m->cfg.hidden_size, &m->emb_row_bytes);
     if (st != Q1_OK) {
         set_err(st, "invalid token_embd.weight row geometry");
         goto fail;
@@ -744,10 +744,10 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* m,
     uint8_t* pup     = base + m->off_up;
     uint8_t* plogits = base + m->off_logits;
 
-    Q1_SoftPostOp post_silu     = { NULL, Q1_SOFT_ACT_SILU, Q1_SOFT_FUSE_NONE, NULL, 0u };
-    Q1_SoftPostOp post_mul_gate = { NULL, Q1_SOFT_ACT_NONE, Q1_SOFT_FUSE_MUL,  pgate, m->stride_ff };
-    Q1_SoftPostOp post_add_x    = { NULL, Q1_SOFT_ACT_NONE, Q1_SOFT_FUSE_ADD,  px,    m->stride_c };
-    Q1_SoftPostOp post_add_tmp  = { NULL, Q1_SOFT_ACT_NONE, Q1_SOFT_FUSE_ADD,  ptmp,  m->stride_c };
+    Q1_SoftPostOp post_silu     = { .act = Q1_SOFT_ACT_SILU };
+    Q1_SoftPostOp post_mul_gate = { .fuse = Q1_SOFT_FUSE_MUL, .aux = pgate, .aux_stride = m->stride_ff };
+    Q1_SoftPostOp post_add_x    = { .fuse = Q1_SOFT_FUSE_ADD, .aux = px,    .aux_stride = m->stride_c };
+    Q1_SoftPostOp post_add_tmp  = { .fuse = Q1_SOFT_FUSE_ADD, .aux = ptmp,  .aux_stride = m->stride_c };
 
     /* 1. Token Embedding */
     if (st_en) t0 = now_ns();

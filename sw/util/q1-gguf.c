@@ -2,7 +2,7 @@
 
 #include "q1-gguf.h"
 #include "q1-fp.h"
-#include "q1-quant.h"
+#include "q1-format.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -468,7 +468,7 @@ static Q1_Status parse_kv_entry(StreamReader* sr, KvEntry* kv) {
 }
 
 static Q1_Status calc_tensor_bytes(const Q1_GgufTensor* t, size_t* out_bytes) {
-    return Q1_QuantTensorBytes(t->type, t->dims, t->rank, out_bytes);
+    return Q1_FormatTensorBytes(t->type, t->dims, t->rank, out_bytes);
 }
 
 static const KvEntry* find_kv(const Q1_Gguf* g, const char* key) {
@@ -623,6 +623,17 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
     for (size_t i = 0; i < g->tensor_count; i++) {
         Q1_GgufTensor* t = &g->tensors[i];
         Q1_Status tst = calc_tensor_bytes(t, &t->bytes);
+        if (tst == Q1_ENOTSUP) {
+            /* 未注册张量类型允许打开 GGUF，推迟到模型包校验或读取时 Fail-Fast。 */
+            if (raw_offsets[i] > data_avail) {
+                free(raw_offsets);
+                Q1_GgufClose(g);
+                return Q1_EINVAL;
+            }
+            t->bytes  = 0u;
+            t->offset = g->data_offset + raw_offsets[i];
+            continue;
+        }
         if (tst != Q1_OK) {
             free(raw_offsets);
             Q1_GgufClose(g);
@@ -757,6 +768,8 @@ Q1_Status Q1_GgufReadTensorRange(const Q1_Gguf* gguf, const Q1_GgufTensor* tenso
                                  uint64_t byte_offset, void* dst, size_t bytes) {
     if (!gguf || gguf->fd < 0 || !tensor)
         return Q1_EINVAL;
+    if (tensor->bytes == 0u)
+        return Q1_ENOTSUP;
     if (byte_offset > (uint64_t)tensor->bytes ||
         (uint64_t)bytes > (uint64_t)tensor->bytes - byte_offset)
         return Q1_EINVAL;
@@ -783,7 +796,11 @@ Q1_Status Q1_GgufReadTensorRange(const Q1_Gguf* gguf, const Q1_GgufTensor* tenso
 
 Q1_Status Q1_GgufReadTensor(const Q1_Gguf* gguf, const Q1_GgufTensor* tensor,
                             void* dst, size_t buf_bytes) {
-    if (!tensor || buf_bytes < tensor->bytes)
+    if (!tensor)
+        return Q1_EINVAL;
+    if (tensor->bytes == 0u)
+        return Q1_ENOTSUP;
+    if (buf_bytes < tensor->bytes)
         return Q1_EINVAL;
     return Q1_GgufReadTensorRange(gguf, tensor, 0u, dst, tensor->bytes);
 }

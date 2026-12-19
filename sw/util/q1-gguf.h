@@ -23,16 +23,22 @@ extern "C" {
 typedef struct q1_gguf Q1_Gguf;
 
 /*
- * GGUF 张量元素编码编号。
- * - 与上游 GGML 布局完全一致的格式沿用标准编号（F32=0, F16=1, BF16=30, Q1_0=41 等）；
- * - 后续 Q1-NPU 自定义非标准分组格式统一使用 >= 128 的私有号段，避免与上游 GGML 冲突。
+ * GGUF 张量元素编码编号（全栈权重类型的单一事实来源）。
+ * - 与上游 GGML / PrismML 布局一致的格式沿用其标准编号；
+ * - Q1-NPU 自研非标准分组格式统一使用 >= Q1_GGUF_TYPE_CUSTOM_BASE (200) 私有号段，
+ *   避免与上游 GGML 及社区扩展（如 PrismML PTQ1_0 = 143）冲突。
  */
 typedef enum {
     Q1_GGUF_TYPE_F32         = 0,
     Q1_GGUF_TYPE_F16         = 1,
+    Q1_GGUF_TYPE_Q4_0        = 2,   /* 32 elems,  18 B (FP16 scale + 16 B split nibbles) */
+    Q1_GGUF_TYPE_Q8_0        = 8,   /* 32 elems,  34 B (FP16 scale + 32 B int8) */
     Q1_GGUF_TYPE_BF16        = 30,
-    Q1_GGUF_TYPE_Q1_0        = 41,
-    Q1_GGUF_TYPE_CUSTOM_BASE = 128
+    Q1_GGUF_TYPE_TQ1_0       = 34,  /* 256 elems, 54 B (Base-3 trits + FP16 scale) */
+    Q1_GGUF_TYPE_MXFP4       = 39,  /* 32 elems,  17 B (E8M0 scale + 16 B nibbles) */
+    Q1_GGUF_TYPE_Q1_0        = 41,  /* 128 elems, 18 B (FP16 scale + 16 B sign bits) */
+    Q1_GGUF_TYPE_PTQ1_0      = 143, /* 128 elems, 28 B (PrismML Base-3 qs[24]+qh[2]+FP16 d) */
+    Q1_GGUF_TYPE_CUSTOM_BASE = 200
 } Q1_GgufType;
 
 /* 指向 Q1_Gguf 内部自持字符串池的原始字节串（不保证 NUL 结尾，生命周期与 Q1_Gguf 绑定）。 */
@@ -47,7 +53,7 @@ typedef struct {
     uint32_t rank;                     /* 维度数 1..Q1_GGUF_MAX_DIMS */
     uint64_t dims[Q1_GGUF_MAX_DIMS];   /* GGUF 约定：dims[0] 为最快变化维（如 [in, out]） */
     uint64_t offset;                   /* 张量数据在文件内的绝对字节偏移（打开时已完成越界校验） */
-    size_t bytes;                      /* 张量字节长度 */
+    size_t bytes;                      /* 已注册格式的张量字节长度；未注册格式在打开时记为 0，读取时返回 Q1_ENOTSUP */
 } Q1_GgufTensor;
 
 /* ---------------- 生命周期 ---------------- */

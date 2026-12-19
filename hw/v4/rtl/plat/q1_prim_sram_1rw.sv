@@ -5,8 +5,7 @@
 q1_prim_sram_1rw (Q1-NPU v4 平台抽象层：同步单口 1RW SRAM 原语)
 ----------------------------------------------------------------------------
 模块职责与设计边界：
-- 隔离 SIM / FPGA / ASIC 底层同步 1RW 存储物理实现（工艺宏例化、宏拼接与
-  宽度补位均封装于本平台原语内，业务 RTL 禁止出现平台宏分支）。
+- TARGET_ASIC 按深度和位宽直接例化 ICS55 整字写宏，业务 RTL 不区分平台。
 - TARGET_ASIC_STUB 仅用于剥离 SRAM 宏后评估逻辑面积与时序，不保存存储内容。
 - TARGET_SIM / TARGET_FPGA / TARGET_ASIC 的读写时序约定：
   - 上升沿采样控制与地址；en == 1 时按 we 执行整字写（we=1）或整字读（we=0），
@@ -31,7 +30,42 @@ module q1_prim_sram_1rw #(
 
     q1_plat_check u_plat_check ();
 
-`ifdef TARGET_ASIC_STUB
+`ifdef TARGET_ASIC
+
+    // CEB / GWEB 低有效；MARE=0 使用 Liberty 表征的默认读裕量。
+    if (DEPTH == 1024 && WIDTH == 128) begin : g_act_data
+        ics55_ecos_sram_1024x128_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else if (DEPTH == 128 && WIDTH == 33) begin : g_act_scale
+        ics55_ecos_sram_128x33_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else if (DEPTH == 128 && WIDTH == 128) begin : g_wgt_data
+        ics55_ecos_sram_128x128_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else if (DEPTH == 64 && WIDTH == 128) begin : g_wgt_scale
+        ics55_ecos_sram_64x128_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else if (DEPTH == 256 && WIDTH == 96) begin : g_acc
+        ics55_ecos_sram_256x96_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else if (DEPTH == 512 && WIDTH == 128) begin : g_vsp
+        ics55_ecos_sram_512x128_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else if (DEPTH == 256 && WIDTH == 128) begin : g_vsp_compact
+        ics55_ecos_sram_256x128_m4_ww u_sram (
+            .CLK(clock), .CEB(~en), .GWEB(~we), .A(addr), .D(wdata), .Q(rdata),
+            .MARE(1'b0), .MAR(4'b1000));
+    end else begin : g_unsupported
+        ERROR_q1_prim_sram_1rw_unsupported_ICS55_geometry u_geometry_err();
+    end
+
+`elsif TARGET_ASIC_STUB
 
     // 沿用 v3 单寄存器占位模型，保留控制、地址和数据路径。
     logic [WIDTH-1:0] stub_reg;
@@ -46,7 +80,7 @@ module q1_prim_sram_1rw #(
 
 `else
 
-    // TARGET_SIM 基准模型。TARGET_ASIC 和 TARGET_FPGA 暂用同一推断模板。
+    // TARGET_SIM 和 TARGET_FPGA 共用同步读写推断模板。
     logic [WIDTH-1:0] mem [0:DEPTH-1];
     logic [WIDTH-1:0] rdata_q;
 

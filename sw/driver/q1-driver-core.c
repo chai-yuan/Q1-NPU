@@ -85,6 +85,7 @@ struct q1_driver {
     const Q1_TransportOps* tx;
     Q1_TransportCtx tx_ctx;
     Q1_DrvInfo info;
+    q1_phy_addr_t data_base;
     size_t alloc_count;
 
     const DrvCounterDesc* counter_descs;
@@ -199,8 +200,13 @@ Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
                 break;
         }
     }
-    if (!tx->mmio_write32(tx_ctx, REG_DATA_BASE_LO, 0u) ||
-        !tx->mmio_write32(tx_ctx, REG_DATA_BASE_HI, 0u)) {
+    q1_phy_addr_t data_base = tx->data_base ? tx->data_base(tx_ctx) : 0u;
+    if ((data_base & (q1_phy_addr_t)(info.dma_align - 1u)) != 0u) {
+        tx->close(tx_ctx);
+        return Q1_EINVAL;
+    }
+    if (!tx->mmio_write32(tx_ctx, REG_DATA_BASE_LO, (uint32_t)(data_base & 0xFFFFFFFFu)) ||
+        !tx->mmio_write32(tx_ctx, REG_DATA_BASE_HI, (uint32_t)(data_base >> 32))) {
         tx->close(tx_ctx);
         return Q1_EIO;
     }
@@ -216,6 +222,7 @@ Q1_Status Q1_DrvOpen(uint32_t device_index, Q1_Driver* out_drv) {
     drv->tx            = tx;
     drv->tx_ctx        = tx_ctx;
     drv->info          = info;
+    drv->data_base     = data_base;
     drv->counter_descs = counter_descs;
     drv->counter_count = counter_count;
     drv->perf_accum    = perf_accum;
@@ -288,7 +295,10 @@ void* Q1_DrvMemPtr(Q1_DrvMem mem) {
 }
 
 q1_phy_addr_t Q1_DrvMemPhyAddr(Q1_DrvMem mem) {
-    return mem ? mem->owner->tx->mem_phy_addr(mem->tx_mem) : 0u;
+    if (!mem)
+        return 0u;
+    q1_phy_addr_t raw = mem->owner->tx->mem_phy_addr(mem->tx_mem);
+    return raw >= mem->owner->data_base ? (raw - mem->owner->data_base) : raw;
 }
 
 size_t Q1_DrvMemSize(Q1_DrvMem mem) {
@@ -331,7 +341,7 @@ static Q1_Status submit_v2(Q1_Driver drv, Q1_DrvMem insn_mem,
 
 static Q1_Status submit_dma_fetch(Q1_Driver drv, Q1_DrvMem insn_mem,
                                   size_t byte_offset, uint32_t insn_count) {
-    q1_phy_addr_t insn_addr = drv->tx->mem_phy_addr(insn_mem->tx_mem) + byte_offset;
+    q1_phy_addr_t insn_addr = Q1_DrvMemPhyAddr(insn_mem) + byte_offset;
     if ((insn_addr & 15u) != 0 || insn_addr > UINT32_MAX)
         return Q1_EINVAL;
 

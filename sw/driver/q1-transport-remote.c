@@ -613,12 +613,18 @@ static Q1_Status remote_mem_sync(Q1_TransportCtx ctx, Q1_TransportMem mem,
     return Q1_EINVAL;
 }
 
+static q1_phy_addr_t remote_data_base(Q1_TransportCtx ctx) {
+    (void)ctx;
+    return 0u;
+}
+
 static const Q1_TransportOps g_remote_transport_ops = {
     .name         = "remote-tcp",
     .dma_align    = REMOTE_DMA_ALIGN,
     .addr_bits    = REMOTE_ADDR_BITS,
     .open         = remote_open,
     .close        = remote_close,
+    .data_base    = remote_data_base,
     .mmio_read32  = remote_mmio_read32,
     .mmio_write32 = remote_mmio_write32,
     .mem_alloc    = remote_mem_alloc,

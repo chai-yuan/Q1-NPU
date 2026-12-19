@@ -20,6 +20,8 @@ typedef struct {
 
     Q1_Status       (*open)(uint32_t device_index, Q1_TransportCtx* out_ctx);
     Q1_Status       (*close)(Q1_TransportCtx ctx);
+    /* DMA 物理内存池基址（供 core 写入 REG_DATA_BASE_LO/HI；未实现或 0 表示直通绝对物理地址）。 */
+    q1_phy_addr_t   (*data_base)(Q1_TransportCtx ctx);
 
     int             (*mmio_read32)(Q1_TransportCtx ctx, uint32_t reg_offset, uint32_t* out_val);
     int             (*mmio_write32)(Q1_TransportCtx ctx, uint32_t reg_offset, uint32_t val);

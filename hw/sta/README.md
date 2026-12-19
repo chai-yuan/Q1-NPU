@@ -37,9 +37,9 @@ PDK 默认路径为 `../icsprout55-pdk`（本仓库子模块 `hw/icsprout55-pdk`
 ```sh
 cd hw/sta
 
-make                    # 综合 + 所有默认 corner + 报告（默认 HW=v4，stub 逻辑模式）
+make                    # 综合 + 所有默认 corner + 报告（默认 HW=v4，真实 ICS55 SRAM 宏）
 make HW=v3              # 分析 v3（默认 real 真实 ICS55 SRAM 宏）
-make HW=v3 SRAM_MODE=stub # 仅评估纯标准单元逻辑（寄存器占位 SRAM）
+make HW=v4 SRAM_MODE=stub # 仅评估纯标准单元逻辑（寄存器占位 SRAM）
 make synth              # 只做 read_slang + Yosys 映射，生成网表和 synth.log
 make sta                # 只跑 OpenSTA（复用已有网表）
 make summarize          # 只重新生成报告（用 RUN=latest 读取最近一次运行）
@@ -93,7 +93,7 @@ reports/<RUN>/
 | `RTL_DIR` | `../$(HW)/rtl` | RTL 源码目录覆盖 |
 | `TOP` | 由 `../$(HW)/sta.mk` 定义 | 综合顶层（v3/v4 为 `q1_core_top`，v2 为 `bnn_core_top`） |
 | `FAMILY` | `H7CR` | `H7CR` RVT / `H7CL` LVT / `H7CH` HVT |
-| `SRAM_MODE` | `v4` 为 `stub`，其余默认 `real` | `real` 使用 `IP/SRAM/` 真实宏；`stub` 使用寄存器占位模型 |
+| `SRAM_MODE` | `real` | `real` 使用 `IP/SRAM/` 真实宏；`stub` 使用寄存器占位模型 |
 | `MAP_CORNER` | `ss_rcworst_1p08_125` | ABC 映射使用的 Liberty corner |
 | `CORNERS` | `typ_tt_1p2_25 ss_cworst_1p08_m40 ss_rcworst_1p08_125` | STA 扫描的 corner 后缀 |
 | `CLK_PORT` | `clock` | 时钟端口名 |

@@ -371,11 +371,11 @@ package q1_pkg;
         logic [34:0] mag;
     } fma_sum_t;
     function automatic fma_product_t fp_fma_mul(input ufp24_t x, y, z);
-        logic [31:0] product, pm;
+        logic [31:0] pm;
         logic signed [10:0] pe;
-        product = {1'b1,x[14:0]} * {1'b1,y[14:0]};
-        pm = product[31] ? product : product << 1;
-        pe = 11'(x[22:15]) + 11'(y[22:15]) - 11'd127 + 11'(product[31]);
+        // S1 保存完整乘积，指数与乘法并行计算。
+        pm = {1'b1,x[14:0]} * {1'b1,y[14:0]};
+        pe = 11'(x[22:15]) + 11'(y[22:15]) - 11'd127;
         if (x[22:15] == 0 || y[22:15] == 0) begin
             pm = 0;
             pe = -256;
@@ -388,8 +388,9 @@ package q1_pkg;
         logic swap, sign, subtract;
         logic [65:0] shifted;
         logic [34:0] left, right, sum;
-        pm = p.mant;
-        pe = p.exp;
+        // S2 对阶前规格化乘积。零乘积的指数哨兵保持 -256。
+        pm = p.mant[31] ? p.mant : p.mant << 1;
+        pe = p.exp + 11'(p.mant[31]);
         zm = {1'b1,p.z[14:0],16'b0};
         ze = 11'(p.z[22:15]);
         if (p.z[22:15] == 0) begin
@@ -430,6 +431,7 @@ package q1_pkg;
         return x[23] ? -mag[7:0] : mag[7:0];
     endfunction
 
+    // 从阵列归约末拍到 product_valid，含共享入口 1 拍及 PE 运算 4 拍。
     localparam int DOT_LATENCY = 5;
 endpackage
 

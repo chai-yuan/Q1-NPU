@@ -6,7 +6,7 @@ q1_core_dot (Q1-NPU v4 单个 PE：64 路三值点积树与单路并行组合缩
 ----------------------------------------------------------------------------
 模块职责与设计边界：
 - 执行 64 路三值 {-1, 0, +1} × INT8（裸 INT8 和 Q8 激活均限 [-127,+127]）
-  无乘法点积，Stage 1 直接归约为单路 64 元素整数和（彻底移除 split32 双通道）。
+  无乘法点积。每 8 路合并负权补偿，首级直接归约为单路 64 元素整数和。
 - 多轮定点归约：
   - W_Q1 / W_TQ1 配 Act G128 时两拍整数相加（K128 单次缩放），配 Act G64 时
     单拍直出；
@@ -18,7 +18,8 @@ q1_core_dot (Q1-NPU v4 单个 PE：64 路三值点积树与单路并行组合缩
   - a_scale 与 w_scale 在归约 step==0 即有效并保持稳定，本 PE 与点积树并行
     解包（按 scale_bf16 统一至内部浮点格式，叠加 exp_bias）并预乘单路组合缩放
     S_comb = w_scale × a_scale；
-  - 归约末拍经固定流水延迟（DOT_LATENCY=5）单拍输出 uFP24，无两拍串行排空；
+  - 从 step_valid && step.last 到 product_valid 固定为 4 拍；加上 q1_core_array
+    的共享入口寄存级，阵列总延迟为 DOT_LATENCY=5 拍；
   - 流水控制：四行四列严格锁步，数据通路只清有效位，abort 丢弃未输出结果。
 ============================================================================
 */
@@ -65,26 +66,30 @@ module q1_core_dot import q1_pkg::*; (
     logic signed [10:0] groups [8];
     logic signed [13:0] sum64;
     for (genvar g = 0; g < 8; g++) begin : g_tree
-        logic signed [8:0] term [8];
-        logic signed [9:0] pair_sum [4];
-        logic signed [10:0] quad [2];
+        logic signed [7:0] term [8];
+        logic signed [8:0] pair_sum [4];
+        logic signed [9:0] quad [2];
+        logic [3:0] correction;
         always_comb begin
+            // -x = ~x + 1。每组只补一次负权路数，避免逐元素取负的进位链。
+            correction = 0;
             for (int i = 0; i < 8; i++) begin
+                correction += 4'(trits[g*8+i] == 2);
                 case (trits[g*8+i])
-                    1: term[i] = 9'($signed(act[g*8+i]));
-                    2: term[i] = -9'($signed(act[g*8+i]));
+                    1: term[i] = act[g*8+i];
+                    2: term[i] = ~act[g*8+i];
                     default: term[i] = 0;
                 endcase
             end
             for (int i = 0; i < 4; i++) pair_sum[i] = term[i*2] + term[i*2+1];
             for (int i = 0; i < 2; i++) quad[i] = pair_sum[i*2] + pair_sum[i*2+1];
         end
-        always_ff @(posedge clock) if (step_valid) groups[g] <= quad[0] + quad[1];
+        assign groups[g] = quad[0] + quad[1] + $signed({7'b0,correction});
     end
 
-    dot_step_t s1, s2;
-    logic r1, r2, v1, v2;
-    scale_t scale1, scale2, scale3;
+    dot_step_t s2;
+    logic r2, v2;
+    scale_t scale2, scale3;
     // 码本 64 路最多 13 * 64 * 127 = 105,664。
     // I8 合并后最多 128 * 64 * 127 = 1,040,384。
     logic signed [17:0] high, partial, next_sum;
@@ -117,14 +122,11 @@ module q1_core_dot import q1_pkg::*; (
     endfunction
 
     always_ff @(posedge clock) begin
-        s1 <= step;
-        s2 <= s1;
-        r1 <= radix3;
-        r2 <= r1;
-        if (step_valid && step.step == 0) scale1 <= combine(a_scale, w_scale);
-        scale2 <= scale1;
-        if (v1) sum64 <= ((14'(groups[0]) + 14'(groups[1])) + (14'(groups[2]) + 14'(groups[3]))) +
-                         ((14'(groups[4]) + 14'(groups[5])) + (14'(groups[6]) + 14'(groups[7])));
+        s2 <= step;
+        r2 <= radix3;
+        if (step_valid && step.step == 0) scale2 <= combine(a_scale, w_scale);
+        if (step_valid) sum64 <= ((14'(groups[0]) + 14'(groups[1])) + (14'(groups[2]) + 14'(groups[3]))) +
+                                 ((14'(groups[4]) + 14'(groups[5])) + (14'(groups[6]) + 14'(groups[7])));
         if (v2) begin
             partial <= next_sum;
             if (s2.step == 2) high <= next_sum;
@@ -140,14 +142,12 @@ module q1_core_dot import q1_pkg::*; (
         end
         product_q <= normalize(magnitude);
         if (reset || abort) begin
-            v1 <= 0;
             v2 <= 0;
             mul_v <= 0;
             norm_v <= 0;
             valid_q <= 0;
         end else begin
-            v1 <= step_valid;
-            v2 <= v1;
+            v2 <= step_valid;
             mul_v <= v2 && s2.last;
             norm_v <= mul_v;
             valid_q <= norm_v;

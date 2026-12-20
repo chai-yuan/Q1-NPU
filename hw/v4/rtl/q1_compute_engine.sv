@@ -17,6 +17,7 @@ q1_compute_engine (Q1-NPU v4 多量化分块矩阵乘累加计算引擎顶层)
 - 输出排布与边界处理：
   - Prefill 2D 模式按 4 行 × 4 列推进，M 尾行经宏掩码屏蔽；
   - Decode 1D 模式仅用阵列第 0 行，按 acc_base 与宏轮转放置四元组；
+  - Acc 目的地址和尾行掩码随归约末拍推进，预约受阻时保持不变；
   - K 与 N 尾部由软件填充；跨 K 仅首块首片允许覆盖（accum=0），其余读加写。
 - 发射前预约、状态与中止契约：
   - 每次归约首拍先与 q1_accumulate 完成资源预约，握手通过后连续发出全部 step；
@@ -104,8 +105,12 @@ module q1_compute_engine import q1_pkg::*; (
     wire final_n = n+1'b1 == cols;
     wire final_m = 9'(m)+4 >= 9'(cfg.m);
     wire is_last_slice = slice == last_slice;
-    wire [3:0] row_mask = 4'hf >> (cfg.m-m < 4 ? 4-(cfg.m-m) : 0);
-    wire [9:0] dest = cfg.acc_base + (10'(m[7:2])*10'(cols)) + 10'(n);
+    // 递推 acc_base + (m / 4) * cols + n，避免在预约检查前做乘加。
+    logic [9:0] dest;
+    logic [3:0] row_mask;
+    function automatic logic [3:0] mask_for(input logic [7:0] left);
+        return left >= 4 ? 4'hf : 4'hf >> (4-left);
+    endfunction
     wire acc_tag_t tag = '{bank:cfg.acc_bank, addr:cfg.decode_1d ? dest[9:2] : dest[7:0],
         mask:cfg.decode_1d ? 4'b1 << dest[1:0] : row_mask, decode_1d:cfg.decode_1d,
         accum:cfg.accum || k != 0 || slice != 0};
@@ -188,6 +193,21 @@ module q1_compute_engine import q1_pkg::*; (
     assign status = '{busy:state != IDLE, retire:!abort && !reset && idle &&
         (state == DRAIN || state == CONFIGURE), push_mask:push_mask, fault:fault,
         active:issue, wait_dma:1'b0};
+
+    // 同一 M 组的各 slice 重扫同一段 N；跨 M 组顺延，跨 K 块回到基址。
+    always_ff @(posedge clock) begin
+        if (cmd_ready && cmd_valid && cmd.opcode == OP_GEMM) begin
+            dest <= incoming.acc_base;
+            row_mask <= mask_for(incoming.m);
+        end else if (issue && last) begin
+            if (final_n && !is_last_slice) dest <= dest + 10'd1 - 10'(cols);
+            else if (final_n && final_m) dest <= cfg.acc_base;
+            else dest <= dest + 10'd1;
+            if (final_n && is_last_slice)
+                row_mask <= mask_for(final_m ? cfg.m : cfg.m - m - 8'd4);
+        end
+    end
+
     always_ff @(posedge clock) begin
         if (reset || abort) begin
             state <= IDLE;

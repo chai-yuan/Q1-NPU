@@ -1,0 +1,208 @@
+--- a/hw/v4/rtl/q1_compute_engine.sv
++++ b/hw/v4/rtl/q1_compute_engine.sv
+@@ -104,8 +104,12 @@
+     wire final_n = n+1'b1 == cols;
+     wire final_m = 9'(m)+4 >= 9'(cfg.m);
+     wire is_last_slice = slice == last_slice;
+-    wire [3:0] row_mask = 4'hf >> (cfg.m-m < 4 ? 4-(cfg.m-m) : 0);
+-    wire [9:0] dest = cfg.acc_base + (10'(m[7:2])*10'(cols)) + 10'(n);
++    // The Acc scan repeats the same N range for every slice and K block.
++    logic [9:0] dest;
++    logic [3:0] row_mask;
++    function automatic logic [3:0] mask_for(input logic [7:0] left);
++        return left >= 4 ? 4'hf : 4'hf >> (4-left);
++    endfunction
+     wire acc_tag_t tag = '{bank:cfg.acc_bank, addr:cfg.decode_1d ? dest[9:2] : dest[7:0],
+         mask:cfg.decode_1d ? 4'b1 << dest[1:0] : row_mask, decode_1d:cfg.decode_1d,
+         accum:cfg.accum || k != 0 || slice != 0};
+@@ -189,6 +193,18 @@
+         (state == DRAIN || state == CONFIGURE), push_mask:push_mask, fault:fault,
+         active:issue, wait_dma:1'b0};
+     always_ff @(posedge clock) begin
++        if (cmd_ready && cmd_valid && cmd.opcode == OP_GEMM) begin
++            dest <= incoming.acc_base;
++            row_mask <= mask_for(incoming.m);
++        end else if (issue && last) begin
++            if (final_n && !is_last_slice) dest <= dest + 10'd1 - 10'(cols);
++            else if (final_n && final_m) dest <= cfg.acc_base;
++            else dest <= dest + 10'd1;
++            if (final_n && is_last_slice)
++                row_mask <= mask_for(final_m ? cfg.m : cfg.m - m - 8'd4);
++        end
++    end
++    always_ff @(posedge clock) begin
+         if (reset || abort) begin
+             state <= IDLE;
+             if (reset) begin
+--- a/hw/v4/rtl/q1_core_array.sv
++++ b/hw/v4/rtl/q1_core_array.sv
+@@ -37,16 +37,36 @@
+     output wire tile_t           product
+ );
+     wire use_lut = step.fmt == W_W2 || step.fmt == W_4B;
++    // 先锁存每行激活和每列译码结果，再广播至 PE。
++    logic issue_q, radix_q;
++    logic signed [3:0] bias_q;
++    dot_step_t step_q;
++    act_slice_t [3:0] act_q;
++    bf16_t [3:0] a_scale_q;
++    always_ff @(posedge clock) begin
++        issue_q <= !reset && !abort && step_valid;
++        step_q <= step;
++        radix_q <= use_lut ? codebook.radix3 : step.fmt == W_I8;
++        bias_q <= use_lut ? codebook.exp_bias : 4'd0;
++        act_q <= act;
++        a_scale_q <= a_scale;
++    end
+     wire [3:0][3:0] valid;
+     for (genvar col = 0; col < 4; col++) begin : g_col
+         wire trits_t trits;
+         q1_weight_decode u_decode (.step, .codebook, .codes(weight[col].codes), .trits);
++        trits_t trits_q;
++        logic [15:0] w_scale_q;
++        always_ff @(posedge clock) begin
++            trits_q <= trits;
++            w_scale_q <= weight[col].scale;
++        end
+         for (genvar row = 0; row < 4; row++) begin : g_row
+             q1_core_dot u_dot (
+-                .clock, .reset, .abort, .step_valid, .step,
+-                .radix3(use_lut ? codebook.radix3 : step.fmt == W_I8),
+-                .act(act[row]), .trits, .a_scale(a_scale[row]), .w_scale(weight[col].scale),
+-                .scale_bf16(step.scale_bf16), .exp_bias(use_lut ? codebook.exp_bias : 4'd0),
++                .clock, .reset, .abort, .step_valid(issue_q), .step(step_q),
++                .radix3(radix_q),
++                .act(act_q[row]), .trits(trits_q), .a_scale(a_scale_q[row]), .w_scale(w_scale_q),
++                .scale_bf16(step_q.scale_bf16), .exp_bias(bias_q),
+                 .product_valid(valid[row][col]), .product(product[row][col]));
+         end
+     end
+--- a/hw/v4/rtl/q1_core_dot.sv
++++ b/hw/v4/rtl/q1_core_dot.sv
+@@ -18,7 +18,7 @@
+   - a_scale 与 w_scale 在归约 step==0 即有效并保持稳定，本 PE 与点积树并行
+     解包（按 scale_bf16 统一至内部浮点格式，叠加 exp_bias）并预乘单路组合缩放
+     S_comb = w_scale × a_scale；
+-  - 归约末拍经固定流水延迟（DOT_LATENCY=5）单拍输出 uFP24，无两拍串行排空；
++  - 阵列入口寄存一拍，本 PE 归约末拍经 4 拍输出 uFP24；
+   - 流水控制：四行四列严格锁步，数据通路只清有效位，abort 丢弃未输出结果。
+ ============================================================================
+ */
+@@ -65,26 +65,30 @@
+     logic signed [10:0] groups [8];
+     logic signed [13:0] sum64;
+     for (genvar g = 0; g < 8; g++) begin : g_tree
+-        logic signed [8:0] term [8];
+-        logic signed [9:0] pair_sum [4];
+-        logic signed [10:0] quad [2];
++        logic signed [7:0] term [8];
++        logic signed [8:0] pair_sum [4];
++        logic signed [9:0] quad [2];
++        logic [3:0] correction;
+         always_comb begin
++            // -x = ~x + 1。每组只补一次负权路数，避免逐元素取负的进位链。
++            correction = 0;
+             for (int i = 0; i < 8; i++) begin
++                correction += 4'(trits[g*8+i] == 2);
+                 case (trits[g*8+i])
+-                    1: term[i] = 9'($signed(act[g*8+i]));
+-                    2: term[i] = -9'($signed(act[g*8+i]));
++                    1: term[i] = act[g*8+i];
++                    2: term[i] = ~act[g*8+i];
+                     default: term[i] = 0;
+                 endcase
+             end
+             for (int i = 0; i < 4; i++) pair_sum[i] = term[i*2] + term[i*2+1];
+             for (int i = 0; i < 2; i++) quad[i] = pair_sum[i*2] + pair_sum[i*2+1];
+         end
+-        always_ff @(posedge clock) if (step_valid) groups[g] <= quad[0] + quad[1];
++        assign groups[g] = quad[0] + quad[1] + $signed({7'b0,correction});
+     end
+
+-    dot_step_t s1, s2;
+-    logic r1, r2, v1, v2;
+-    scale_t scale1, scale2, scale3;
++    dot_step_t s2;
++    logic r2, v2;
++    scale_t scale2, scale3;
+     // 码本 64 路最多 13 * 64 * 127 = 105,664。
+     // I8 合并后最多 128 * 64 * 127 = 1,040,384。
+     logic signed [17:0] high, partial, next_sum;
+@@ -117,14 +121,11 @@
+     endfunction
+
+     always_ff @(posedge clock) begin
+-        s1 <= step;
+-        s2 <= s1;
+-        r1 <= radix3;
+-        r2 <= r1;
+-        if (step_valid && step.step == 0) scale1 <= combine(a_scale, w_scale);
+-        scale2 <= scale1;
+-        if (v1) sum64 <= ((14'(groups[0]) + 14'(groups[1])) + (14'(groups[2]) + 14'(groups[3]))) +
+-                         ((14'(groups[4]) + 14'(groups[5])) + (14'(groups[6]) + 14'(groups[7])));
++        s2 <= step;
++        r2 <= radix3;
++        if (step_valid && step.step == 0) scale2 <= combine(a_scale, w_scale);
++        if (step_valid) sum64 <= ((14'(groups[0]) + 14'(groups[1])) + (14'(groups[2]) + 14'(groups[3]))) +
++                                 ((14'(groups[4]) + 14'(groups[5])) + (14'(groups[6]) + 14'(groups[7])));
+         if (v2) begin
+             partial <= next_sum;
+             if (s2.step == 2) high <= next_sum;
+@@ -140,14 +141,12 @@
+         end
+         product_q <= normalize(magnitude);
+         if (reset || abort) begin
+-            v1 <= 0;
+             v2 <= 0;
+             mul_v <= 0;
+             norm_v <= 0;
+             valid_q <= 0;
+         end else begin
+-            v1 <= step_valid;
+-            v2 <= v1;
++            v2 <= step_valid;
+             mul_v <= v2 && s2.last;
+             norm_v <= mul_v;
+             valid_q <= norm_v;
+--- a/hw/v4/rtl/q1_pkg.sv
++++ b/hw/v4/rtl/q1_pkg.sv
+@@ -371,11 +371,11 @@
+         logic [34:0] mag;
+     } fma_sum_t;
+     function automatic fma_product_t fp_fma_mul(input ufp24_t x, y, z);
+-        logic [31:0] product, pm;
++        logic [31:0] pm;
+         logic signed [10:0] pe;
+-        product = {1'b1,x[14:0]} * {1'b1,y[14:0]};
+-        pm = product[31] ? product : product << 1;
+-        pe = 11'(x[22:15]) + 11'(y[22:15]) - 11'd127 + 11'(product[31]);
++        // S1 保存完整乘积，指数与乘法并行计算。
++        pm = {1'b1,x[14:0]} * {1'b1,y[14:0]};
++        pe = 11'(x[22:15]) + 11'(y[22:15]) - 11'd127;
+         if (x[22:15] == 0 || y[22:15] == 0) begin
+             pm = 0;
+             pe = -256;
+@@ -388,8 +388,9 @@
+         logic swap, sign, subtract;
+         logic [65:0] shifted;
+         logic [34:0] left, right, sum;
+-        pm = p.mant;
+-        pe = p.exp;
++        // S2 对阶前规格化乘积。零乘积的指数哨兵保持 -256。
++        pm = p.mant[31] ? p.mant : p.mant << 1;
++        pe = p.exp + 11'(p.mant[31]);
+         zm = {1'b1,p.z[14:0],16'b0};
+         ze = 11'(p.z[22:15]);
+         if (p.z[22:15] == 0) begin
+--- a/hw/v4/rtl/q1_vpu_alu.sv
++++ b/hw/v4/rtl/q1_vpu_alu.sv
+@@ -64,7 +64,8 @@
+         if (x[22:15] == 0) return 0;
+         if (x[22:15] < 127) return x[23] ? -9'sd1 : 0;
+         if (x[22:15] >= 135) return x[23] ? 9'sh100 : 9'sd255;
+-        fixed_mag = {8'b0,1'b1,x[14:0]} << (x[22:15]-127);
++        // 此时指数为 127..134，移位量只需三位。
++        fixed_mag = {8'b0,1'b1,x[14:0]} << 3'(x[22:15]-127);
+         mag = fixed_mag[23:15];
+         return x[23] ? -mag - 9'(|fixed_mag[14:0]) : mag;
+     endfunction

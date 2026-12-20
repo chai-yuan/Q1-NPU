@@ -52,6 +52,8 @@ static void test_driver_ops(void) {
     CHECK(ops->submit != NULL);
     CHECK(ops->perf_read != NULL);
     CHECK(ops->perf_reset != NULL);
+    CHECK(ops->submit_ns != NULL);
+    CHECK(ops->submit_ns(NULL) == 0u);
     CHECK(ops->last_error != NULL);
     CHECK(ops->last_error(NULL) == 0u);
     printf("[PASS] driver ops table\n");
@@ -561,6 +563,10 @@ static Q1_Status mock_v4_perf_reset(Q1_Driver drv) {
     (void)drv;
     return Q1_OK;
 }
+static uint64_t mock_v4_submit_ns(Q1_Driver drv) {
+    (void)drv;
+    return 0u;
+}
 
 static uint32_t mock_v4_last_error(Q1_Driver drv) {
     (void)drv;
@@ -766,6 +772,7 @@ static void test_v4_extreme_cpu_fallback(void) {
         .submit       = mock_v4_submit_forbidden,
         .perf_read    = mock_v4_perf_read,
         .perf_reset   = mock_v4_perf_reset,
+        .submit_ns    = mock_v4_submit_ns,
         .last_error   = mock_v4_last_error
     };
     int dummy_drv = 1;
@@ -817,24 +824,15 @@ static void test_v4_extreme_cpu_fallback(void) {
 
     Q1_LlmStats st;
     CHECK(ops_v4->get_stats(m_v4, &st) == Q1_OK);
-    CHECK(st.perf.total_weights == 8u);
-    CHECK(st.perf.fallback_weights == 8u);
-    CHECK(st.perf.fallback_type_count == 1u);
-    CHECK(st.perf.fallback_by_type[0].gguf_type == Q1_GGUF_TYPE_Q4_0);
-    CHECK(st.perf.fallback_by_type[0].weight_count == 8u);
     CHECK(st.perf.submit_calls == 0u);
     CHECK(st.perf.hw_insns == 0u);
     CHECK(st.perf.hw_submit_ns == 0u);
     CHECK(st.perf.matmul_ops == 16u);
-    CHECK(st.perf.cpu_fallback_ops == 16u);
-    CHECK(st.perf.cpu_fallback_macs == st.perf.logical_macs);
-    CHECK(st.perf.cpu_fallback_macs > 0u);
+    CHECK(st.perf.logical_macs > 0u);
 
-    /* reset_stats 后应保留静态权重回退摘要，仅清零动态执行计数 */
     ops_v4->reset_stats(m_v4);
     CHECK(ops_v4->get_stats(m_v4, &st) == Q1_OK);
-    CHECK(st.perf.total_weights == 8u && st.perf.fallback_weights == 8u);
-    CHECK(st.perf.matmul_ops == 0u && st.perf.cpu_fallback_ops == 0u);
+    CHECK(st.perf.matmul_ops == 0u && st.perf.logical_macs == 0u && st.perf.hw_submit_ns == 0u);
 
     ops_soft->close(m_soft);
     ops_v4->close(m_v4);

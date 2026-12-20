@@ -56,7 +56,7 @@ ISA_V4_EXEC_SRCS := \
 
 # ---------------- 目标产物 ----------------
 
-HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS) util/q1-format.c $(UTIL_IMGIO_SRCS)
+HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS) $(UTIL_IMGIO_SRCS)
 HOST_OBJS := $(addprefix $(OBJ_DIR)/,$(HOST_SRCS:.c=.o))
 
 TEST_SRCS := tests/test_sw_framework.c $(DRIVER_SRCS) $(UTIL_SOFT_SRCS) $(ISA_V4_SRCS)
@@ -86,11 +86,15 @@ QWEN3_Q1V3_SO   := $(MODEL_DIR)/q1_qwen3_q1v3.so
 
 QWEN3_Q1V4_SRCS := \
 	model/qwen3/q1v4/q1-qwen3-q1v4.c \
+	model/qwen3/q1v4/q1-qwen3-kernels.c \
 	$(ISA_V4_EXEC_SRCS) \
 	$(UTIL_SOFT_SRCS) \
 	util/q1-bpe.c
 QWEN3_Q1V4_OBJS := $(addprefix $(OBJ_DIR)/,$(QWEN3_Q1V4_SRCS:.c=.o))
 QWEN3_Q1V4_SO   := $(MODEL_DIR)/q1_qwen3_q1v4.so
+
+TEST_QWEN3_V4_OBJS := $(OBJ_DIR)/tests/test_qwen3_v4.o $(QWEN3_Q1V4_OBJS) $(addprefix $(OBJ_DIR)/,$(DRIVER_SRCS:.c=.o))
+TEST_QWEN3_V4_BIN := $(BUILD_DIR)/tests/test_qwen3_v4
 
 MAE_SOFT_SRCS := \
 	model/mae/soft/q1-mae-soft.c \
@@ -99,11 +103,11 @@ MAE_SOFT_OBJS := $(addprefix $(OBJ_DIR)/,$(MAE_SOFT_SRCS:.c=.o))
 MAE_SOFT_SO   := $(MODEL_DIR)/q1_mae_soft.so
 
 MODELS   := $(QWEN3_SOFT_SO) $(QWEN3_Q1V3_SO) $(QWEN3_Q1V4_SO) $(MAE_SOFT_SO)
-ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(TEST_V4_OBJS) $(TEST_V4_PERF_OBJS) \
+ALL_OBJS := $(sort $(HOST_OBJS) $(TEST_OBJS) $(TEST_V4_OBJS) $(TEST_V4_PERF_OBJS) $(TEST_QWEN3_V4_OBJS) \
                    $(QWEN3_SOFT_OBJS) $(QWEN3_Q1V3_OBJS) $(QWEN3_Q1V4_OBJS) $(MAE_SOFT_OBJS))
 DEPS     := $(ALL_OBJS:.o=.d)
 
-.PHONY: all models q1-infer test test-remote-v4 test-remote-v4-perf clean
+.PHONY: all models q1-infer test test-remote-v4 test-remote-v4-perf test-remote-qwen3-v4 clean
 
 all: q1-infer models
 
@@ -143,14 +147,19 @@ $(TEST_BIN): $(TEST_OBJS)
 
 $(TEST_V4_BIN): $(TEST_V4_OBJS)
 $(TEST_V4_PERF_BIN): $(TEST_V4_PERF_OBJS)
-$(TEST_V4_BIN) $(TEST_V4_PERF_BIN):
+$(TEST_QWEN3_V4_BIN): $(TEST_QWEN3_V4_OBJS)
+$(TEST_V4_BIN) $(TEST_V4_PERF_BIN) $(TEST_QWEN3_V4_BIN): $(TRANSPORT_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(LINK_FLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LDLIBS)
 
 test: models $(TEST_BIN)
 	./$(TEST_BIN)
 
 SIM_ARGS ?=
+
+test-remote-qwen3-v4: $(TEST_QWEN3_V4_BIN)
+	$(MAKE) -C ../hw/sim/remote_sim HW=v4 build
+	Q1_SIM_ARGS="$(SIM_ARGS)" python3 tests/run_qwen3_v4.py ../hw/sim/remote_sim/build/Vbnn_sim_top $(TEST_QWEN3_V4_BIN)
 
 test-remote-v4: $(TEST_V4_BIN)
 	$(MAKE) -C ../hw/sim/remote_sim HW=v4 build

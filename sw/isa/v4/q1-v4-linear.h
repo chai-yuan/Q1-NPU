@@ -2,14 +2,13 @@
 #define Q1_V4_LINEAR_H
 
 /*
- * q1-v4-linear.h —— Q1-NPU hw/v4 跨模型共用线性层执行器（含自动 CPU 回退与性能归因）。
+ * q1-v4-linear.h —— Q1-NPU hw/v4 跨模型共用线性层执行器（含自动 CPU 回退）。
  *
  * 设计定位（源码共用件，单 .so 自包含）：
  * 1. 收口所有 *_q1v4.so 模型包重复的通用逻辑：
  *    - 二态线性层权重（硬件 DMA 分块上传 OR 主机内存 Q1_SoftWeight 自动回退）；
  *    - 片上常驻 256 段 PWL 表（SiLU / GELU）与核心 VPU 微码（Copy / PWL / Add / Mul）；
  *    - 四队列双 Bank Ping-Pong 流式 MatMul 发射、Decode 预编译 Plan、大 M 自动分片；
- *    - 统一的 NPU / CPU 回退计数与 hw_submit_ns / cpu_fallback_ns / cpu_prep_sync_ns 统计；
  * 2. 不越权管理具体模型拓扑、工作区 Arena 布局与 DMA Cache 同步时机，
  *    供 qwen3_q1v4 / qwen35_q1v4 / mae_q1v4 / flux2_q1v4 等各类模型直接复用。
  */
@@ -41,6 +40,11 @@ typedef enum {
     Q1_V4_PWL_GELU = 2
 } Q1_V4PwlKind;
 
+/* 可供组合流复用的常驻微码：AGU0 → AGU2；AGU0 × AGU1 → AGU2。 */
+#define Q1_V4_PC_COPY 0u
+#define Q1_V4_PC_COPY2 5u
+#define Q1_V4_PC_MUL 25u
+
 /*
  * 硬件权重放行判定回调：
  * - 返回非 0 表示允许上传至 hw/v4 NPU 执行；
@@ -58,6 +62,8 @@ typedef struct {
     Q1_V4WgtAllowFn  allow_fn;
     void*            allow_ud;
     int              hw_resident_ready;
+    uint32_t         hw_weight_count;
+    uint32_t         cpu_weight_count;
 
     Q1_DrvMem        pwl_mem;
     Q1_DrvMem        eager_insn_mem;
@@ -137,7 +143,7 @@ void      q1_v4_linear_trim_scratch(Q1_V4LinearCtx* ctx);
 /* 按需下发片上常驻 PWL 表与 VPU 微码（全回退场景无需调用，保证硬件零提交）。 */
 Q1_Status q1_v4_linear_ensure_hw_ready(Q1_V4LinearCtx* ctx);
 
-/* 返回硬件权重单次硬件发射允许的最大 M 行数（偶数对齐，受 VSP 32 行与 Act 128 块约束）。 */
+/* 单次最多 32 行；Act 无法常驻时按 K 分片。 */
 uint32_t  q1_v4_linear_max_hw_rows(uint32_t in_k);
 
 /* ---------------- 二态权重装载与属性查询 ---------------- */
@@ -145,20 +151,23 @@ uint32_t  q1_v4_linear_max_hw_rows(uint32_t in_k);
 /*
  * 从原始字节缓冲区装载二态线性层权重：
  * - 若允许走硬件且几何兼容（in_k % 128 == 0 && bias == NULL），打包上传至设备 DMA；
- * - 否则尝试回退至 Q1_SoftWeight（不占 DMA 权重池），并自动登记到 perf 静态回退统计；
+ * - 否则尝试回退至 Q1_SoftWeight（不占 DMA 权重池）；
  * - 若连 CPU 软核也不支持该格式，直接返回 Q1_ENOTSUP。
  */
 Q1_Status q1_v4_linear_load_raw(Q1_V4LinearCtx* ctx, uint32_t gguf_type,
                                 const void* raw_data, size_t raw_bytes,
                                 uint32_t in_k, uint32_t out_n, const float* bias,
-                                Q1_V4LinearWeight* out_w, Q1_Perf* perf);
+                                Q1_V4LinearWeight* out_w);
 
 /* 从 GGUF 按名称读取 2D 权重张量 [in_k, out_n] 并调用 q1_v4_linear_load_raw()。 */
 Q1_Status q1_v4_linear_load_gguf(Q1_V4LinearCtx* ctx, const Q1_Gguf* gguf, const char* tensor_name,
                                  uint32_t in_k, uint32_t out_n, const float* bias,
-                                 Q1_V4LinearWeight* out_w, Q1_Perf* perf);
+                                 Q1_V4LinearWeight* out_w);
 
 void      q1_v4_linear_weight_free(Q1_V4LinearCtx* ctx, Q1_V4LinearWeight* w);
+
+/* 若存在回退至 CPU 的线性层权重，向 stderr 打印一行简短提示（全走硬件时静默）。 */
+void      q1_v4_linear_log_fallback(const Q1_V4LinearCtx* ctx);
 
 static inline int q1_v4_linear_is_cpu(const Q1_V4LinearWeight* w) {
     return !w || w->is_cpu_fallback;
@@ -169,6 +178,27 @@ static inline const Q1_V4ActSpec* q1_v4_linear_act_spec(const Q1_V4LinearWeight*
 }
 
 /* ---------------- 预编译 Plan 与统一执行入口 ---------------- */
+
+/* 组合流：调用方管理跨段依赖和唯一的 FINISH。片上输入必须已按行连续写入。
+ * 两种 Q8 输出仅用于整 128 列分块的 MUL；DDR 输出沿用 call 的输出地址和字节步长。 */
+typedef enum { Q1_V4_IN_DDR, Q1_V4_IN_ACT0, Q1_V4_IN_ACT1 } Q1_V4LinearInput;
+typedef enum { Q1_V4_OUT_BF16, Q1_V4_OUT_Q8_ACT1, Q1_V4_OUT_Q8_DDR } Q1_V4LinearOutput;
+
+Q1_Status q1_v4_linear_emit(const Q1_V4LinearCtx* ctx, const Q1_V4LinearWeight* w,
+                            const Q1_V4LinearCall* call, Q1_V4CmdBuf* cb,
+                            Q1_V4LinearInput input, Q1_V4LinearOutput output);
+
+/* 常驻 PC 32..47：VSP BF16 → Q8_G128。目标为 Act 或 VSP，地址/步长单位均为 16 B 字。 */
+void q1_v4_emit_quant_g128(Q1_V4CmdBuf* cb, uint32_t pop, uint32_t push,
+                           uint32_t src_bank, uint32_t blocks, uint32_t dst_target,
+                           uint32_t act_bank, uint32_t dst_base, uint32_t dst_step);
+
+Q1_Status q1_v4_linear_plan_from_cmd(Q1_V4LinearCtx* ctx, const Q1_V4CmdBuf* cb,
+                                     uint32_t ops, uint64_t macs, Q1_V4LinearPlan* plan);
+/* 在可选缓存占用设备池之前，预留动态发射所需的连续指令空间。 */
+Q1_Status q1_v4_linear_reserve_cmd(Q1_V4LinearCtx* ctx, size_t bytes);
+Q1_Status q1_v4_linear_submit_cmd(Q1_V4LinearCtx* ctx, const Q1_V4CmdBuf* cb,
+                                  uint32_t ops, uint64_t macs, Q1_Perf* perf);
 
 /* 为固定几何调用预编译常驻硬件指令流；若 w 在 CPU 上则置 valid=0 并返回 Q1_OK（零分配）。 */
 Q1_Status q1_v4_linear_compile(Q1_V4LinearCtx* ctx, const Q1_V4LinearWeight* w,
@@ -181,18 +211,11 @@ void      q1_v4_linear_plan_free(Q1_V4LinearCtx* ctx, Q1_V4LinearPlan* plan);
  * - w 在硬件且 plan != NULL && plan->valid：直接提交预编译指令流；
  * - w 在硬件且无 plan：动态流式发射（rows 超过片上上限时自动按最大合法块切分）；
  * - w 在 CPU 回退：调用 Q1_SoftLinear(Q1_SOFT_QMODE_V4_BF16)；
- * - perf != NULL 时自动累加 submit_calls / matmul_ops / logical_macs / hw_insns /
- *   hw_submit_ns / cpu_fallback_ops / cpu_fallback_macs / cpu_fallback_ns。
+ * - perf != NULL 时累加 submit_calls / matmul_ops / logical_macs / hw_insns（submit 耗时由驱动统一统计）。
  */
 Q1_Status q1_v4_linear_run(Q1_V4LinearCtx* ctx, const Q1_V4LinearWeight* w,
                            const Q1_V4LinearPlan* plan, const Q1_V4LinearCall* call,
                            Q1_Perf* perf);
-
-/* 将一段 Linear 执行区间耗时归并到 *linear_ns 与 perf->cpu_prep_sync_ns（同步模型下严格守恒）。 */
-void      q1_v4_linear_account_slice(uint64_t* linear_ns, Q1_Perf* perf,
-                                     uint64_t slice_elapsed_ns,
-                                     uint64_t hw_submit_before_ns,
-                                     uint64_t cpu_fallback_before_ns);
 
 #ifdef __cplusplus
 }

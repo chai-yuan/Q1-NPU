@@ -603,17 +603,14 @@ static void destroy_compiled_cmd(struct q1_llm_ctx* ctx, V3CompiledCmd* cmd) {
 static Q1_Status run_compiled_cmd(struct q1_llm_ctx* ctx, const V3CompiledCmd* cmd) {
     for (size_t s = 0; s < cmd->seg_count; s++) {
         const V3Seg* seg = &cmd->segs[s];
-        uint64_t t_sub = ctx->enable_stats ? now_ns() : 0u;
         Q1_Status st = ctx->dops->submit(ctx->drv, cmd->insn_mem,
                                          seg->insn_offset, seg->insn_count, NULL);
-        uint64_t sub_ns = ctx->enable_stats ? (now_ns() - t_sub) : 0u;
         if (st != Q1_OK)
             return st;
         ctx->stats.perf.submit_calls++;
         ctx->stats.perf.matmul_ops   += seg->op_count;
         ctx->stats.perf.logical_macs += seg->logical_macs;
         ctx->stats.perf.hw_insns     += seg->insn_count;
-        ctx->stats.perf.hw_submit_ns += sub_ns;
     }
     return Q1_OK;
 }
@@ -636,17 +633,14 @@ static Q1_Status run_eager_buf(struct q1_llm_ctx* ctx, V3EmitBuf* eb) {
 
     for (size_t s = 0; s < eb->seg_count; s++) {
         const V3Seg* seg = &eb->segs[s];
-        uint64_t t_sub = ctx->enable_stats ? now_ns() : 0u;
         Q1_Status st = ctx->dops->submit(ctx->drv, ctx->eager_insn_mem,
                                          seg->insn_offset, seg->insn_count, NULL);
-        uint64_t sub_ns = ctx->enable_stats ? (now_ns() - t_sub) : 0u;
         if (st != Q1_OK)
             return st;
         ctx->stats.perf.submit_calls++;
         ctx->stats.perf.matmul_ops   += seg->op_count;
         ctx->stats.perf.logical_macs += seg->logical_macs;
         ctx->stats.perf.hw_insns     += seg->insn_count;
-        ctx->stats.perf.hw_submit_ns += sub_ns;
     }
     return Q1_OK;
 }
@@ -1409,8 +1403,7 @@ static Q1_Status q1v3_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
 
     if (drv_ops->perf_reset)
         (void)drv_ops->perf_reset(drv);
-    ctx->stats.load_ns            = now_ns() - t_start;
-    ctx->stats.perf.total_weights = ctx->cfg.n_layers * 7u + 1u;
+    ctx->stats.load_ns = now_ns() - t_start;
     *out_ctx = ctx;
     return Q1_OK;
 
@@ -1925,8 +1918,8 @@ static Q1_Status q1v3_get_stats(const Q1_LlmCtx ctx, Q1_LlmStats* out_stats) {
     if (!ctx || !out_stats)
         return Q1_EINVAL;
     *out_stats = ctx->stats;
-    if (out_stats->linear_ns > out_stats->perf.hw_submit_ns)
-        out_stats->perf.cpu_prep_sync_ns = out_stats->linear_ns - out_stats->perf.hw_submit_ns;
+    if (ctx->dops->submit_ns)
+        out_stats->perf.hw_submit_ns = ctx->dops->submit_ns(ctx->drv);
     out_stats->perf.hw_counter_count = 0u;
     if (ctx->dops->perf_read) {
         size_t total = 0u;
@@ -1950,11 +1943,8 @@ static void q1v3_reset_stats(Q1_LlmCtx ctx) {
     if (!ctx)
         return;
     uint64_t saved_load = ctx->stats.load_ns;
-    Q1_Perf saved_perf  = ctx->stats.perf;
-    Q1_PerfResetDynamic(&saved_perf);
     memset(&ctx->stats, 0, sizeof ctx->stats);
     ctx->stats.load_ns = saved_load;
-    ctx->stats.perf    = saved_perf;
     if (ctx->dops->perf_reset)
         (void)ctx->dops->perf_reset(ctx->drv);
 }

@@ -4,8 +4,8 @@
  * 设计特点：
  * 1. 所有线性层（权重上传/自动 CPU 回退、常驻 SiLU PWL + VPU 微码、四队列流式发射、
  *    Decode 预编译 Plan、NPU/CPU 性能归因）完全复用共用件 isa/v4/q1-v4-linear.h；
- * 2. 本文件仅专注于 Qwen3 模型拓扑（GGUF 元数据、YaRN RoPE、RMSNorm、QK-Norm、
- *    Causal GQA Attention、Arena 工作区规划、Cache 同步与采样生成），保持极简清晰。
+ * 2. Q1_0 / HD128 使用组合指令流、专用 VPU 微码与增量 KV8；不满足条件时
+ *    仍支持按投影回退、CPU BF16 KV 与 FP32 Attention。
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -16,6 +16,7 @@
 #include "../../../util/q1-format.h"
 #include "../../../util/q1-fp.h"
 #include "../../../util/q1-gguf.h"
+#include "q1-qwen3-kernels.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -63,6 +64,11 @@ typedef struct {
     Q1_V4LinearPlan plan_gate;
     Q1_V4LinearPlan plan_up;
     Q1_V4LinearPlan plan_down;
+    Q1_V4LinearPlan qkv_stream[2]; /* Decode / 满 Prefill 块 */
+    Q1_V4LinearPlan ffn_stream[2];
+    Q1_V4LinearPlan batch_wo, batch_down;
+    size_t          off_weights;
+    size_t          kv_offset; /* 主机 BF16 缓存起点（元素） */
 } Qwen3V4Layer;
 
 struct q1_llm_ctx {
@@ -92,6 +98,10 @@ struct q1_llm_ctx {
     Q1_V4LinearWeight lm_head;
     Q1_V4LinearPlan   plan_lm_head;
     Qwen3V4Layer*     layers;
+    int               fused;
+    int               vpu_norm;
+    Qwen3V4Attention  attn;
+    Q1_V4CmdBuf       stream;
 
     /* 单一零拷贝设备工作区 Arena（16 B 行步长、64 B 分区对齐） */
     Q1_DrvMem ws;
@@ -115,6 +125,7 @@ struct q1_llm_ctx {
     size_t off_up_bf16;
     size_t off_up_act;
     size_t off_logits;
+    size_t off_rope;
 
     /* CPU 侧临时缓冲、BF16 KV Cache 与 RoPE 表 */
     float*    row_f32_scratch;
@@ -140,8 +151,7 @@ static Q1_Status load_layer_weight(struct q1_llm_ctx* ctx, const Q1_Gguf* gguf,
     vsnprintf(name, sizeof name, fmt, ap);
     va_end(ap);
 
-    Q1_Status st = q1_v4_linear_load_gguf(&ctx->lin, gguf, name, in_k, out_n, NULL,
-                                          out_w, &ctx->stats.perf);
+    Q1_Status st = q1_v4_linear_load_gguf(&ctx->lin, gguf, name, in_k, out_n, NULL, out_w);
     if (st != Q1_OK)
         return set_err(st, "load weight '%s' (%u->%u) failed: %s", name, in_k, out_n, Q1_StatusString(st));
     return Q1_OK;
@@ -205,6 +215,14 @@ static void embed_tokens(struct q1_llm_ctx* ctx, const int32_t* tokens, uint32_t
         memset(dst_base + (size_t)rows * ctx->stride_c_bf16, 0, ctx->stride_c_bf16);
 }
 
+/* BF16 逐元素转换内联，便于编译器向量化 CPU 短序列路径。 */
+static inline float expand_bf16(uint16_t b) {
+    uint32_t bits = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
 static void rmsnorm_prepare_inputs(struct q1_llm_ctx* ctx,
                                    const uint8_t* src_bf16_base, size_t src_stride,
                                    uint8_t* dst_bf16_base, size_t dst_bf16_stride,
@@ -216,7 +234,7 @@ static void rmsnorm_prepare_inputs(struct q1_llm_ctx* ctx,
         const uint16_t* x = (const uint16_t*)(src_bf16_base + (size_t)r * src_stride);
         float sum = 0.0f;
         for (uint32_t i = 0u; i < cols; i++) {
-            float v = q1_bf16_to_f32(x[i]);
+            float v = expand_bf16(x[i]);
             tmp[i] = v;
             sum += v * v;
         }
@@ -253,7 +271,8 @@ static Q1_Status ensure_v4_act_packed(struct q1_llm_ctx* ctx,
         return set_err(st, "q1_v4_pack_act_rows failed: %s", Q1_StatusString(st));
     if (rows > 1u && (rows & 1u) != 0u)
         memset(dst_act + (size_t)rows * dst_act_stride, 0, dst_act_stride);
-    ctx->dops->mem_sync(ctx->ws, dst_act_off, (size_t)m_hw * dst_act_stride, Q1_SYNC_TO_DEVICE);
+    st = ctx->dops->mem_sync(ctx->ws, dst_act_off, (size_t)m_hw * dst_act_stride, Q1_SYNC_TO_DEVICE);
+    if (st != Q1_OK) return set_err(st, "activation sync failed");
     *cur_spec = want_spec;
     return Q1_OK;
 }
@@ -273,17 +292,26 @@ static void qk_norm_and_rope_bf16(uint8_t* vec_base, size_t row_stride,
             uint16_t* hd = row + (size_t)h * head_dim;
             float sum = 0.0f;
             for (uint32_t i = 0u; i < head_dim; i++) {
-                float v = q1_bf16_to_f32(hd[i]);
+                float v = expand_bf16(hd[i]);
                 sum += v * v;
             }
             float inv_rms = 1.0f / sqrtf(sum / (float)head_dim + eps);
             for (uint32_t j = 0u; j < half; j++) {
-                float a = q1_bf16_to_f32(hd[j]) * inv_rms * head_norm[j];
-                float b = q1_bf16_to_f32(hd[j + half]) * inv_rms * head_norm[j + half];
+                float a = expand_bf16(hd[j]) * inv_rms * head_norm[j];
+                float b = expand_bf16(hd[j + half]) * inv_rms * head_norm[j + half];
                 hd[j]        = q1_f32_to_bf16(a * cos_p[j] - b * sin_p[j]);
                 hd[j + half] = q1_f32_to_bf16(a * sin_p[j] + b * cos_p[j]);
             }
         }
+    }
+}
+
+static void append_bf16_cache(struct q1_llm_ctx* ctx, uint32_t layer_idx, uint32_t start_pos, uint32_t rows,
+                              const uint8_t* k_base, const uint8_t* v_base) {
+    size_t offset = ctx->layers[layer_idx].kv_offset + (size_t)start_pos * ctx->kv_dim;
+    for (uint32_t r = 0; r < rows; r++, offset += ctx->kv_dim) {
+        memcpy(ctx->k_cache + offset, k_base + r * ctx->stride_kv_bf16, ctx->kv_dim * 2);
+        memcpy(ctx->v_cache + offset, v_base + r * ctx->stride_kv_bf16, ctx->kv_dim * 2);
     }
 }
 
@@ -302,17 +330,10 @@ static void causal_gqa_attention_out(struct q1_llm_ctx* ctx, uint32_t layer_idx,
     uint32_t kv_mul = H / Hk;
     float scale     = 1.0f / sqrtf((float)HD);
 
-    uint16_t* layer_k = ctx->k_cache + (size_t)layer_idx * ctx->cfg.max_seq_len * kv_dim;
-    uint16_t* layer_v = ctx->v_cache + (size_t)layer_idx * ctx->cfg.max_seq_len * kv_dim;
+    uint16_t* layer_k = ctx->k_cache + ctx->layers[layer_idx].kv_offset;
+    uint16_t* layer_v = ctx->v_cache + ctx->layers[layer_idx].kv_offset;
 
-    for (uint32_t r = 0u; r < rows; r++) {
-        memcpy(layer_k + (size_t)(start_pos + r) * kv_dim,
-               k_base + (size_t)r * ctx->stride_kv_bf16,
-               (size_t)kv_dim * sizeof(uint16_t));
-        memcpy(layer_v + (size_t)(start_pos + r) * kv_dim,
-               v_base + (size_t)r * ctx->stride_kv_bf16,
-               (size_t)kv_dim * sizeof(uint16_t));
-    }
+    append_bf16_cache(ctx, layer_idx, start_pos, rows, k_base, v_base);
 
     float* scores  = ctx->attn_scores;
     float* tmp_row = ctx->row_f32_scratch;
@@ -324,14 +345,14 @@ static void causal_gqa_attention_out(struct q1_llm_ctx* ctx, uint32_t layer_idx,
             uint32_t kvh = h / kv_mul;
             float q_local[256];
             for (uint32_t i = 0u; i < HD; i++)
-                q_local[i] = q1_bf16_to_f32(q_row[(size_t)h * HD + i]);
+                q_local[i] = expand_bf16(q_row[(size_t)h * HD + i]);
 
             float max_score = -INFINITY;
             for (uint32_t t = 0u; t <= cur_pos; t++) {
                 const uint16_t* k_vec = layer_k + (size_t)t * kv_dim + (size_t)kvh * HD;
                 float dot = 0.0f;
                 for (uint32_t i = 0u; i < HD; i++)
-                    dot += q_local[i] * q1_bf16_to_f32(k_vec[i]);
+                    dot += q_local[i] * expand_bf16(k_vec[i]);
                 float s = dot * scale;
                 scores[t] = s;
                 if (s > max_score)
@@ -352,7 +373,7 @@ static void causal_gqa_attention_out(struct q1_llm_ctx* ctx, uint32_t layer_idx,
                 float prob = scores[t] * inv_sum;
                 const uint16_t* v_vec = layer_v + (size_t)t * kv_dim + (size_t)kvh * HD;
                 for (uint32_t i = 0u; i < HD; i++)
-                    out_h[i] += prob * q1_bf16_to_f32(v_vec[i]);
+                    out_h[i] += prob * expand_bf16(v_vec[i]);
             }
         }
 
@@ -400,6 +421,133 @@ static Q1_Status init_rope_tables(struct q1_llm_ctx* ctx) {
     return Q1_OK;
 }
 
+/* Norm 输入和 FFN 量化输出分别占用 Act0、Act1。 */
+static int direct_down(const struct q1_llm_ctx* ctx, uint32_t rows) {
+    uint32_t m = rows == 1 ? 1 : (rows + 1) & ~1u;
+    return ctx->cfg.hidden_size / 128 <= Q1_V4_ACT_BLOCKS / m && ctx->cfg.ffn_size / 128 <= Q1_V4_ACT_BLOCKS / m;
+}
+
+/* 混合模式下，若 Act1 放不下整个 FFN，避免在 8 路 VPU 上逐块串行等待量化。 */
+static int cpu_bridge(const struct q1_llm_ctx* ctx, uint32_t rows) {
+    return !ctx->vpu_norm && !direct_down(ctx, rows);
+}
+
+static Q1_Status emit_projection(struct q1_llm_ctx* ctx, const Q1_V4LinearWeight* weight, uint32_t rows,
+                                 Q1_V4PostOp post, Q1_V4LinearInput input, size_t in_off, size_t in_stride,
+                                 Q1_V4LinearOutput output, size_t out_off, size_t out_stride, size_t aux,
+                                 size_t aux_stride) {
+    Q1_V4LinearCall c = make_call(ctx, rows, post, in_off, in_stride, NULL, Q1_DTYPE_BF16, 0, out_off, out_stride, NULL,
+                                  Q1_DTYPE_BF16, 0, aux, aux_stride);
+    return q1_v4_linear_emit(&ctx->lin, weight, &c, &ctx->stream, input, output);
+}
+
+static Q1_Status layer_stream(struct q1_llm_ctx* ctx, Qwen3V4Layer* b, uint32_t rows, int ffn,
+                              Q1_V4LinearPlan* compile) {
+    Q1_Perf* perf = ctx->enable_stats ? &ctx->stats.perf : NULL;
+    const Q1_V4LinearPlan* plan = ffn ? b->ffn_stream : b->qkv_stream;
+    if (!compile && (rows == 1 || rows == ctx->cfg.max_batch_len) && plan[rows != 1].valid) {
+        Q1_V4LinearCall call = {.rows = rows};
+        return q1_v4_linear_run(&ctx->lin, ffn ? &b->wo : &b->wq, &plan[rows != 1], &call, perf);
+    }
+    Q1_V4CmdBuf* cb = &ctx->stream;
+    q1_v4_cmd_reset(cb);
+    uint32_t m = rows == 1 ? 1 : (rows + 1) & ~1u;
+    uint32_t c = ctx->cfg.hidden_size, f = ctx->cfg.ffn_size;
+    uint32_t weights = ctx->ws_phy + (uint32_t)b->off_weights;
+    int resident = m * (c / 128) <= Q1_V4_ACT_BLOCKS;
+    Q1_V4LinearInput input = resident ? Q1_V4_IN_ACT0 : Q1_V4_IN_DDR;
+    Q1_Status st;
+    if (ffn && ctx->vpu_norm) {
+        st = emit_projection(ctx, &b->wo, rows, Q1_V4_POST_ADD, Q1_V4_IN_DDR, ctx->off_attn_act, ctx->stride_c_act,
+                             Q1_V4_OUT_BF16, ctx->off_tmp, ctx->stride_c_bf16, ctx->off_x, ctx->stride_c_bf16);
+        if (st != Q1_OK)
+            return st;
+        qwen3_v4_after_store(cb);
+    }
+    if (ctx->vpu_norm)
+        qwen3_v4_norm(cb, ctx->ws_phy + (uint32_t)(ffn ? ctx->off_tmp : ctx->off_x), weights + (ffn ? c * 2 : 0), c, m,
+                      ctx->eps, resident, ctx->ws_phy + (uint32_t)ctx->off_norm_act, (uint32_t)ctx->stride_c_act);
+    Q1_V4LinearInput first = ctx->vpu_norm ? input : Q1_V4_IN_DDR;
+    uint64_t macs;
+    if (!ffn) {
+        const Q1_V4LinearWeight* proj[] = {&b->wq, &b->wk, &b->wv};
+        const size_t dst[] = {ctx->off_q, ctx->off_k, ctx->off_v};
+        for (unsigned i = 0; i < 3; i++) {
+            st = emit_projection(ctx, proj[i], rows, Q1_V4_POST_NONE, i ? input : first, ctx->off_norm_act,
+                                 ctx->stride_c_act, Q1_V4_OUT_BF16, dst[i],
+                                 i ? ctx->stride_kv_bf16 : ctx->stride_c_bf16, 0, 0);
+            if (st != Q1_OK)
+                return st;
+            if (i < 2 || ctx->vpu_norm)
+                qwen3_v4_after_store(cb);
+        }
+        if (ctx->vpu_norm) {
+            uint32_t rope = ctx->ws_phy + (uint32_t)ctx->off_rope;
+            qwen3_v4_qk(cb, ctx->ws_phy + (uint32_t)ctx->off_q, weights + 4 * c, rope, ctx->cfg.n_heads, rows,
+                        ctx->eps);
+            qwen3_v4_qk(cb, ctx->ws_phy + (uint32_t)ctx->off_k, weights + 4 * c + 256, rope, ctx->cfg.n_kv_heads, rows,
+                        ctx->eps);
+        }
+        macs = (uint64_t)rows * c * (c + 2 * ctx->kv_dim);
+    } else {
+        st = emit_projection(ctx, &b->w_gate, rows, Q1_V4_POST_SILU, first, ctx->off_norm_act, ctx->stride_c_act,
+                             Q1_V4_OUT_BF16, ctx->off_gate, ctx->stride_ff_bf16, 0, 0);
+        if (st != Q1_OK)
+            return st;
+        qwen3_v4_after_store(cb);
+        /* 输入占 Act0，up 输出直接进 Act1。大 M 下可以使用打包 DDR，或 CPU 桥接。 */
+        int direct = direct_down(ctx, rows), bridge = cpu_bridge(ctx, rows);
+        st = emit_projection(ctx, &b->w_up, rows, Q1_V4_POST_MUL, input, ctx->off_norm_act, ctx->stride_c_act,
+                             direct   ? Q1_V4_OUT_Q8_ACT1
+                             : bridge ? Q1_V4_OUT_BF16
+                                      : Q1_V4_OUT_Q8_DDR,
+                             bridge ? ctx->off_up_bf16 : ctx->off_up_act,
+                             bridge ? ctx->stride_ff_bf16 : ctx->stride_ff_act, ctx->off_gate, ctx->stride_ff_bf16);
+        if (st != Q1_OK)
+            return st;
+        if (!bridge) {
+            if (direct)
+                qwen3_v4_after_vpu(cb);
+            else
+                qwen3_v4_after_store(cb);
+            st = emit_projection(ctx, &b->w_down, rows, Q1_V4_POST_ADD, direct ? Q1_V4_IN_ACT1 : Q1_V4_IN_DDR,
+                                 ctx->off_up_act, ctx->stride_ff_act, Q1_V4_OUT_BF16, ctx->off_x, ctx->stride_c_bf16,
+                                 ctx->off_tmp, ctx->stride_c_bf16);
+            if (st != Q1_OK)
+                return st;
+        }
+        macs = (uint64_t)rows * c * ((ctx->vpu_norm ? c : 0) + (bridge ? 2 : 3) * f);
+    }
+    q1_v4_cmd_finish(cb);
+    uint32_t ops = ffn ? 3 + ctx->vpu_norm - cpu_bridge(ctx, rows) : 3;
+    if (compile)
+        return q1_v4_linear_plan_from_cmd(&ctx->lin, cb, ops, macs, compile);
+    return q1_v4_linear_submit_cmd(&ctx->lin, cb, ops, macs, perf);
+}
+
+static Q1_V4LinearCall residual_call(struct q1_llm_ctx* ctx, uint32_t rows, int down) {
+    return make_call(ctx, rows, Q1_V4_POST_ADD, down ? ctx->off_up_act : ctx->off_attn_act,
+                     down ? ctx->stride_ff_act : ctx->stride_c_act, NULL, Q1_DTYPE_BF16, 0,
+                     down ? ctx->off_x : ctx->off_tmp, ctx->stride_c_bf16, NULL, Q1_DTYPE_BF16, 0,
+                     down ? ctx->off_tmp : ctx->off_x, ctx->stride_c_bf16);
+}
+
+static Q1_Status compile_streams(struct q1_llm_ctx* ctx, Qwen3V4Layer* b, uint32_t rows) {
+    unsigned idx = rows != 1;
+    Q1_Status st = layer_stream(ctx, b, rows, 0, &b->qkv_stream[idx]);
+    if (st == Q1_OK)
+        st = layer_stream(ctx, b, rows, 1, &b->ffn_stream[idx]);
+    if (st == Q1_OK && !ctx->vpu_norm) {
+        Q1_V4LinearCall c = residual_call(ctx, rows, 0);
+        st = q1_v4_linear_compile(&ctx->lin, &b->wo, &c, idx ? &b->batch_wo : &b->plan_wo);
+    }
+    if (st == Q1_OK && cpu_bridge(ctx, rows)) {
+        Q1_V4LinearCall c = residual_call(ctx, rows, 1);
+        st = q1_v4_linear_compile(&ctx->lin, &b->w_down, &c, idx ? &b->batch_down : &b->plan_down);
+    }
+    return st;
+}
+
 static Q1_Status compile_decode_plans(struct q1_llm_ctx* ctx) {
     Q1_V4LinearCall c;
     Q1_Status st;
@@ -407,6 +555,11 @@ static Q1_Status compile_decode_plans(struct q1_llm_ctx* ctx) {
     for (uint32_t l = 0u; l < ctx->cfg.n_layers; l++) {
         Qwen3V4Layer* blk = &ctx->layers[l];
 
+        if (ctx->fused) {
+            st = compile_streams(ctx, blk, 1);
+            if (st != Q1_OK) return set_err(st, "compile fused decode failed at layer %u", l);
+            continue;
+        }
         c = make_call(ctx, 1u, Q1_V4_POST_NONE, ctx->off_norm_act, ctx->stride_c_act, NULL, Q1_DTYPE_BF16, 0u,
                       ctx->off_q, ctx->stride_c_bf16, NULL, Q1_DTYPE_BF16, 0u, 0u, 0u);
         if ((st = q1_v4_linear_compile(&ctx->lin, &blk->wq, &c, &blk->plan_q)) != Q1_OK)
@@ -447,6 +600,19 @@ static Q1_Status compile_decode_plans(struct q1_llm_ctx* ctx) {
                   ctx->off_logits, ctx->stride_v_bf16, NULL, Q1_DTYPE_BF16, 0u, 0u, 0u);
     if ((st = q1_v4_linear_compile(&ctx->lin, &ctx->lm_head, &c, &ctx->plan_lm_head)) != Q1_OK)
         return set_err(st, "compile plan_lm_head failed");
+    if (ctx->fused && ctx->cfg.max_batch_len > 1) {
+        for (uint32_t l = 0; l < ctx->cfg.n_layers; l++) {
+            Qwen3V4Layer* blk = &ctx->layers[l];
+            st = compile_streams(ctx, blk, ctx->cfg.max_batch_len);
+            if (st != Q1_OK) return set_err(st, "compile fused prefill failed at layer %u", l);
+            if (l == 0) {
+                /* 尾块可能从 CPU 桥接变成直连，给下投影预留同一条流内的空间。 */
+                size_t slots = (size_t)ctx->stream.cap + blk->batch_down.insn_count;
+                st = q1_v4_linear_reserve_cmd(&ctx->lin, slots * Q1_V4_INSN_BYTES);
+                if (st != Q1_OK) return set_err(st, "reserve dynamic prefill buffer failed");
+            }
+        }
+    }
     return Q1_OK;
 }
 
@@ -458,6 +624,12 @@ static void v4_close(Q1_LlmCtx ctx) {
     if (ctx->layers) {
         for (uint32_t l = 0u; l < ctx->cfg.n_layers; l++) {
             Qwen3V4Layer* blk = &ctx->layers[l];
+            for (unsigned i = 0; i < 2; i++) {
+                q1_v4_linear_plan_free(&ctx->lin, &blk->qkv_stream[i]);
+                q1_v4_linear_plan_free(&ctx->lin, &blk->ffn_stream[i]);
+            }
+            q1_v4_linear_plan_free(&ctx->lin, &blk->batch_wo);
+            q1_v4_linear_plan_free(&ctx->lin, &blk->batch_down);
             q1_v4_linear_plan_free(&ctx->lin, &blk->plan_q);
             q1_v4_linear_plan_free(&ctx->lin, &blk->plan_k);
             q1_v4_linear_plan_free(&ctx->lin, &blk->plan_v);
@@ -483,6 +655,8 @@ static void v4_close(Q1_LlmCtx ctx) {
     q1_v4_linear_weight_free(&ctx->lin, &ctx->lm_head);
     if (ctx->ws)
         ctx->dops->mem_free(ctx->ws);
+    q1_v4_cmd_free(&ctx->stream);
+    qwen3_v4_attn_free(&ctx->attn, &ctx->lin);
     q1_v4_linear_ctx_free(&ctx->lin);
 
     free(ctx->emb_raw);
@@ -629,11 +803,11 @@ static Q1_Status v4_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     }
     ctx->cfg.max_seq_len = seq_len;
 
-    uint32_t max_k_blocks = (ctx->cfg.ffn_size > ctx->cfg.hidden_size ? ctx->cfg.ffn_size : ctx->cfg.hidden_size) / 128u;
-    uint32_t auto_batch   = Q1_V4_ACT_BLOCKS / max_k_blocks;
-    auto_batch &= ~1u;
-    if (auto_batch < 2u)  auto_batch = 2u;
-    if (auto_batch > 32u) auto_batch = 32u;
+    /* 优先让 QKV 和 gate/up 的公共输入常驻，而不是用最大的 FFN K 限制全模型。
+     * 下投影可按 K 流式装载；M 按 4 行阵列对齐。 */
+    uint32_t auto_batch = (Q1_V4_ACT_BLOCKS / (ctx->cfg.hidden_size / 128u)) & ~3u;
+    if (auto_batch < 4u) auto_batch = 4u;
+    if (auto_batch > 16u) auto_batch = 16u;
 
     uint32_t batch_len = eff.max_batch_len ? eff.max_batch_len : auto_batch;
     if (batch_len > 32u)
@@ -676,7 +850,7 @@ static Q1_Status v4_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     } else {
         st = q1_v4_linear_load_raw(&ctx->lin, emb->type, ctx->emb_raw, emb->bytes,
                                    ctx->cfg.hidden_size, ctx->cfg.vocab_size, NULL,
-                                   &ctx->lm_head, &ctx->stats.perf);
+                                   &ctx->lm_head);
         if (st != Q1_OK)
             set_err(st, "load tied token_embd.weight (%s) failed: %s",
                     Q1_FormatName(emb->type), Q1_StatusString(st));
@@ -715,7 +889,7 @@ static Q1_Status v4_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     gguf = NULL;
 
     /* 仅当存在硬件权重时下发常驻 PWL / VPU 微码（全回退场景硬件零提交） */
-    if (ctx->stats.perf.fallback_weights < ctx->stats.perf.total_weights) {
+    if (ctx->lin.hw_weight_count > 0u) {
         st = q1_v4_linear_ensure_hw_ready(&ctx->lin);
         if (st != Q1_OK) {
             set_err(st, "q1_v4_linear_ensure_hw_ready failed (%s, hw_err=0x%x)",
@@ -723,6 +897,7 @@ static Q1_Status v4_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
             goto fail;
         }
     }
+    q1_v4_linear_log_fallback(&ctx->lin);
 
     /* 规划设备工作区 Arena（16 B 行步长、64 B 分区对齐） */
     const Q1_V4ActSpec* max_act = q1_v4_act_spec(Q1_ACT_QUANT_Q8_G128);
@@ -736,6 +911,26 @@ static Q1_Status v4_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     ctx->stride_c_act   = Q1_ALIGN_UP(q1_v4_act_row_bytes(max_act, ctx->cfg.hidden_size), align);
     ctx->stride_ff_act  = Q1_ALIGN_UP(q1_v4_act_row_bytes(max_act, ctx->cfg.ffn_size),    align);
 
+    const char* fused = getenv("Q1_V4_FUSED");
+    if (fused && *fused && strcmp(fused, "0") && strcmp(fused, "1") &&
+        strcmp(fused, "auto") && strcmp(fused, "hybrid")) {
+        st = set_err(Q1_EINVAL, "Q1_V4_FUSED must be auto, 0, 1, or hybrid");
+        goto fail;
+    }
+    ctx->fused = (!fused || strcmp(fused, "0") != 0) && ctx->lin.cpu_weight_count == 0 &&
+                 ctx->cfg.head_dim == 128 && ctx->cfg.hidden_size <= Q1_V4_VSP_DEPTH * 8 &&
+                 ctx->stride_c_bf16 == ctx->cfg.hidden_size * 2 && ctx->stride_kv_bf16 == ctx->kv_dim * 2;
+    /* 小模型 VPU 归约串行时间占比过高，默认让 CPU 参与；可强制全 VPU 对拍。 */
+    ctx->vpu_norm = ctx->fused && ctx->cfg.hidden_size >= 2048;
+    if (fused && strcmp(fused, "1") == 0) ctx->vpu_norm = ctx->fused;
+    if (fused && strcmp(fused, "hybrid") == 0) ctx->vpu_norm = 0;
+    if (ctx->fused) {
+        st = qwen3_v4_program(&ctx->lin);
+        if (st != Q1_OK) {
+            set_err(st, "failed to install Qwen3 VPU programs");
+            goto fail;
+        }
+    }
     size_t ws_bytes = 0u;
     size_t r = ctx->ws_rows;
     ctx->off_x         = ws_bytes; ws_bytes += Q1_ALIGN_UP(r * ctx->stride_c_bf16,  sub_align);
@@ -750,23 +945,43 @@ static Q1_Status v4_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     ctx->off_up_bf16   = ws_bytes; ws_bytes += Q1_ALIGN_UP(r * ctx->stride_ff_bf16, sub_align);
     ctx->off_up_act    = ws_bytes; ws_bytes += Q1_ALIGN_UP(r * ctx->stride_ff_act,  sub_align);
     ctx->off_logits    = ws_bytes; ws_bytes += Q1_ALIGN_UP(ctx->stride_v_bf16,      sub_align);
+    if (ctx->vpu_norm) {
+        ctx->off_rope = ws_bytes;
+        ws_bytes += Q1_ALIGN_UP(r * 256, sub_align);
+        for (uint32_t l = 0; l < ctx->cfg.n_layers; l++) {
+            ctx->layers[l].off_weights = ws_bytes;
+            ws_bytes += Q1_ALIGN_UP(4 * ctx->cfg.hidden_size + 512, sub_align);
+        }
+    }
 
     st = ctx->dops->mem_alloc(ctx->drv, ws_bytes, &ctx->ws);
     if (st != Q1_OK) {
         set_err(st, "OOM allocating v4 workspace (%zu bytes)", ws_bytes);
         goto fail;
     }
-    memset(ctx->dops->mem_ptr(ctx->ws), 0, ws_bytes);
-    ctx->dops->mem_sync(ctx->ws, 0u, ws_bytes, Q1_SYNC_TO_DEVICE);
+    uint8_t* arena = ctx->dops->mem_ptr(ctx->ws);
+    memset(arena, 0, ws_bytes);
+    if (ctx->vpu_norm) {
+        for (uint32_t l = 0; l < ctx->cfg.n_layers; l++) {
+            Qwen3V4Layer* b = &ctx->layers[l];
+            uint16_t* dst = (uint16_t*)(arena + b->off_weights);
+            const float* src[] = {b->attn_norm, b->ffn_norm, b->q_norm, b->k_norm};
+            for (unsigned i = 0; i < 4; i++)
+                for (uint32_t j = 0; j < (i < 2 ? ctx->cfg.hidden_size : 128); j++)
+                    *dst++ = q1_f32_to_bf16(src[i][j]);
+        }
+    }
+    st = ctx->dops->mem_sync(ctx->ws, 0u, ws_bytes, Q1_SYNC_TO_DEVICE);
+    if (st != Q1_OK) {
+        set_err(st, "failed to initialize workspace");
+        goto fail;
+    }
     ctx->ws_phy = (uint32_t)ctx->dops->mem_phy_addr(ctx->ws);
 
     uint32_t max_dim = ctx->cfg.ffn_size > ctx->cfg.hidden_size ? ctx->cfg.ffn_size : ctx->cfg.hidden_size;
-    size_t kv_elems  = (size_t)ctx->cfg.n_layers * seq_len * ctx->kv_dim;
     ctx->row_f32_scratch = malloc((size_t)max_dim * sizeof(float));
-    ctx->k_cache         = calloc(kv_elems, sizeof(uint16_t));
-    ctx->v_cache         = calloc(kv_elems, sizeof(uint16_t));
     ctx->attn_scores     = malloc((size_t)seq_len * sizeof(float));
-    if (!ctx->row_f32_scratch || !ctx->k_cache || !ctx->v_cache || !ctx->attn_scores) {
+    if (!ctx->row_f32_scratch || !ctx->attn_scores) {
         st = set_err(Q1_ENOMEM, "OOM allocating CPU runtime buffers");
         goto fail;
     }
@@ -777,7 +992,40 @@ static Q1_Status v4_open(Q1_Driver drv, const Q1_DrvOps* drv_ops,
     st = compile_decode_plans(ctx);
     if (st != Q1_OK)
         goto fail;
+    if (ctx->fused) {
+        /* K128 尾部补齐对很短的历史不划算。0 禁用 KV8，1 从首 token 开始。 */
+        uint32_t first = 65;
+        const char* env = getenv("Q1_V4_ATTN_MIN");
+        if (env && *env) {
+            char* tail;
+            unsigned long value = strtoul(env, &tail, 10);
+            if (*env < '0' || *env > '9' || *tail || value > UINT32_MAX) {
+                st = set_err(Q1_EINVAL, "invalid Q1_V4_ATTN_MIN");
+                goto fail;
+            }
+            first = (uint32_t)value;
+        }
+        st = qwen3_v4_attn_init(&ctx->attn, &ctx->lin, &ctx->cfg, first, g_v4_err, sizeof g_v4_err);
+        if (st != Q1_OK)
+            goto fail;
+    }
 
+    /* KV8 层只保留短序列前缀和切换时的一个 chunk。其后直接从 QKV 输出增量打包。 */
+    size_t count = ctx->attn.first_len ? (size_t)ctx->attn.first_len - 1 + batch_len : seq_len;
+    if (count > seq_len) count = seq_len;
+    if (count > SIZE_MAX / sizeof(uint16_t) / ctx->kv_dim / ctx->cfg.n_layers) {
+        st = set_err(Q1_ENOMEM, "KV cache exceeds address space");
+        goto fail;
+    }
+    size_t kv_elems = count * ctx->kv_dim * ctx->cfg.n_layers;
+    for (uint32_t l = 0; l < ctx->cfg.n_layers; l++)
+        ctx->layers[l].kv_offset = l * count * ctx->kv_dim;
+    ctx->k_cache = calloc(kv_elems, sizeof(uint16_t));
+    ctx->v_cache = calloc(kv_elems, sizeof(uint16_t));
+    if (!ctx->k_cache || !ctx->v_cache) {
+        st = set_err(Q1_ENOMEM, "OOM allocating BF16 KV cache");
+        goto fail;
+    }
     ctx->stats.load_ns = now_ns() - t_start;
     *out_ctx = ctx;
     return Q1_OK;
@@ -812,6 +1060,126 @@ static Q1_Status v4_truncate(Q1_LlmCtx ctx, uint32_t pos) {
 
 /* ---------------- 前向推理（Prefill + Decode） ---------------- */
 
+static Q1_Status prepare_cpu_norm(struct q1_llm_ctx* ctx, uint32_t rows, size_t offset, const float* weight) {
+    uint8_t* ws = ctx->dops->mem_ptr(ctx->ws);
+    uint32_t m = rows == 1 ? 1 : (rows + 1) & ~1u;
+    rmsnorm_prepare_inputs(ctx, ws + offset, ctx->stride_c_bf16, NULL, 0, ws + ctx->off_norm_act, ctx->stride_c_act,
+                           weight, q1_v4_act_spec(Q1_ACT_QUANT_Q8_G128), rows, ctx->cfg.hidden_size);
+    return ctx->dops->mem_sync(ctx->ws, ctx->off_norm_act, m * ctx->stride_c_act, Q1_SYNC_TO_DEVICE);
+}
+
+static Q1_Status fused_block(struct q1_llm_ctx* ctx, uint32_t l, uint32_t pos, uint32_t rows) {
+    uint8_t* ws = ctx->dops->mem_ptr(ctx->ws);
+    Qwen3V4Layer* b = &ctx->layers[l];
+    uint64_t t = ctx->enable_stats ? now_ns() : 0;
+    Q1_Status st;
+    if (!ctx->vpu_norm) {
+        st = prepare_cpu_norm(ctx, rows, ctx->off_x, b->attn_norm);
+        if (st != Q1_OK)
+            return st;
+        if (ctx->enable_stats) {
+            ctx->stats.norm_rope_ns += now_ns() - t;
+            t = now_ns();
+        }
+    }
+    st = layer_stream(ctx, b, rows, 0, NULL);
+    if (st != Q1_OK)
+        return st;
+    /* 满块合并同步；Decode 不拷贝整个 Prefill Arena 的空行。 */
+    if (rows == ctx->ws_rows) {
+        st = ctx->dops->mem_sync(ctx->ws, ctx->off_q, ctx->off_v + rows * ctx->stride_kv_bf16 - ctx->off_q,
+                                 Q1_SYNC_FROM_DEVICE);
+    } else {
+        st = ctx->dops->mem_sync(ctx->ws, ctx->off_q, rows * ctx->stride_c_bf16, Q1_SYNC_FROM_DEVICE);
+        if (st == Q1_OK)
+            st = ctx->dops->mem_sync(ctx->ws, ctx->off_k, rows * ctx->stride_kv_bf16, Q1_SYNC_FROM_DEVICE);
+        if (st == Q1_OK)
+            st = ctx->dops->mem_sync(ctx->ws, ctx->off_v, rows * ctx->stride_kv_bf16, Q1_SYNC_FROM_DEVICE);
+    }
+    if (st != Q1_OK)
+        return st;
+    if (ctx->enable_stats) {
+        ctx->stats.linear_ns += now_ns() - t;
+        t = now_ns();
+    }
+    uint8_t *q = ws + ctx->off_q, *k = ws + ctx->off_k, *v = ws + ctx->off_v;
+    if (!ctx->vpu_norm) {
+        qk_norm_and_rope_bf16(q, ctx->stride_c_bf16, rows, ctx->cfg.n_heads, 128, b->q_norm, ctx->eps, ctx->rope_cos,
+                              ctx->rope_sin, pos);
+        qk_norm_and_rope_bf16(k, ctx->stride_kv_bf16, rows, ctx->cfg.n_kv_heads, 128, b->k_norm, ctx->eps,
+                              ctx->rope_cos, ctx->rope_sin, pos);
+        if (ctx->enable_stats) {
+            ctx->stats.norm_rope_ns += now_ns() - t;
+            t = now_ns();
+        }
+    }
+    if (ctx->attn.first_len && pos + 1 >= ctx->attn.first_len) {
+        const uint16_t* keys = (const uint16_t*)k;
+        const uint16_t* values = (const uint16_t*)v;
+        if (pos && pos + 1 == ctx->attn.first_len) {
+            append_bf16_cache(ctx, l, pos, rows, k, v);
+            keys = ctx->k_cache + b->kv_offset;
+            values = ctx->v_cache + b->kv_offset;
+        }
+        st =
+            qwen3_v4_attn_run(&ctx->attn, &ctx->lin, &ctx->cfg, l, pos, rows, (const uint16_t*)q, keys, values, ctx->ws,
+                              ctx->off_attn_act, ctx->stride_c_act, ctx->enable_stats ? &ctx->stats.perf : NULL);
+    } else {
+        causal_gqa_attention_out(ctx, l, pos, rows, q, k, v, NULL, ws + ctx->off_attn_act, ctx->layers[l].wo.act_spec);
+        uint32_t m = rows == 1 ? 1 : (rows + 1) & ~1u;
+        st = ctx->dops->mem_sync(ctx->ws, ctx->off_attn_act, m * ctx->stride_c_act, Q1_SYNC_TO_DEVICE);
+    }
+    if (st != Q1_OK)
+        return st;
+    if (ctx->enable_stats) {
+        ctx->stats.attn_ns += now_ns() - t;
+        t = now_ns();
+    }
+    if (!ctx->vpu_norm) {
+        Q1_V4LinearCall c = residual_call(ctx, rows, 0);
+        const Q1_V4LinearPlan* plan = rows == 1 ? &b->plan_wo : rows == ctx->cfg.max_batch_len ? &b->batch_wo : NULL;
+        st = run_linear(ctx, &b->wo, plan, &c, "attn_o");
+        if (st != Q1_OK)
+            return st;
+        st = ctx->dops->mem_sync(ctx->ws, ctx->off_tmp, rows * ctx->stride_c_bf16, Q1_SYNC_FROM_DEVICE);
+        if (st != Q1_OK)
+            return st;
+        if (ctx->enable_stats) {
+            ctx->stats.linear_ns += now_ns() - t;
+            t = now_ns();
+        }
+        st = prepare_cpu_norm(ctx, rows, ctx->off_tmp, b->ffn_norm);
+        if (st != Q1_OK)
+            return st;
+        if (ctx->enable_stats) {
+            ctx->stats.norm_rope_ns += now_ns() - t;
+            t = now_ns();
+        }
+    }
+    st = layer_stream(ctx, b, rows, 1, NULL);
+    if (st == Q1_OK && cpu_bridge(ctx, rows)) {
+        st = ctx->dops->mem_sync(ctx->ws, ctx->off_up_bf16, rows * ctx->stride_ff_bf16, Q1_SYNC_FROM_DEVICE);
+        if (st != Q1_OK)
+            return st;
+        uint32_t m = rows == 1 ? 1 : (rows + 1) & ~1u;
+        const Q1_V4ActSpec* packed = NULL;
+        st = ensure_v4_act_packed(ctx, b->w_down.act_spec, &packed, ws + ctx->off_up_bf16, ctx->stride_ff_bf16,
+                                  ctx->off_up_act, ctx->stride_ff_act, rows, m, ctx->cfg.ffn_size);
+        if (st != Q1_OK)
+            return st;
+        Q1_V4LinearCall c = residual_call(ctx, rows, 1);
+        const Q1_V4LinearPlan* plan = rows == 1                        ? &b->plan_down
+                                      : rows == ctx->cfg.max_batch_len ? &b->batch_down
+                                                                       : NULL;
+        st = run_linear(ctx, &b->w_down, plan, &c, "ffn_down");
+    }
+    if (st == Q1_OK && !ctx->vpu_norm)
+        st = ctx->dops->mem_sync(ctx->ws, ctx->off_x, rows * ctx->stride_c_bf16, Q1_SYNC_FROM_DEVICE);
+    if (ctx->enable_stats)
+        ctx->stats.linear_ns += now_ns() - t;
+    return st;
+}
+
 static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                                const int32_t* tokens,
                                uint32_t rows,
@@ -822,8 +1190,6 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
     int      decode = (rows == 1u);
     uint32_t m_hw   = decode ? 1u : ((rows + 1u) & ~1u);
     uint64_t t0     = 0u;
-    uint64_t hw_b   = 0u;
-    uint64_t fb_b   = 0u;
 
     uint8_t* px         = ws_cpu + ctx->off_x;
     uint8_t* ptmp       = ws_cpu + ctx->off_tmp;
@@ -841,8 +1207,22 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
     /* 1. Token Embedding */
     if (st_en) t0 = now_ns();
     embed_tokens(ctx, tokens, rows, px);
-    if (!q1_v4_linear_is_cpu(&ctx->layers[0].wo))
-        ctx->dops->mem_sync(ctx->ws, ctx->off_x, (size_t)m_hw * ctx->stride_c_bf16, Q1_SYNC_TO_DEVICE);
+    if (!q1_v4_linear_is_cpu(&ctx->layers[0].wo)) {
+        Q1_Status st = ctx->dops->mem_sync(ctx->ws, ctx->off_x, (size_t)m_hw * ctx->stride_c_bf16, Q1_SYNC_TO_DEVICE);
+        if (st != Q1_OK) return set_err(st, "embedding sync failed");
+    }
+    if (ctx->vpu_norm) {
+        uint16_t* p = (uint16_t*)(ws_cpu + ctx->off_rope);
+        for (uint32_t r = 0; r < rows; r++) {
+            size_t base = (size_t)(start_pos+r)*64;
+            for (unsigned i = 0; i < 64; i++) {
+                p[r*128 + i] = q1_f32_to_bf16(ctx->rope_cos[base+i]);
+                p[r*128 + 64+i] = q1_f32_to_bf16(ctx->rope_sin[base+i]);
+            }
+        }
+        Q1_Status st = ctx->dops->mem_sync(ctx->ws, ctx->off_rope, rows*256, Q1_SYNC_TO_DEVICE);
+        if (st != Q1_OK) return set_err(st, "RoPE sync failed");
+    }
     if (st_en) ctx->stats.embed_ns += now_ns() - t0;
 
     /* 2. Transformer Block 循环 */
@@ -850,6 +1230,14 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
         const Qwen3V4Layer* blk = &ctx->layers[l];
         Q1_V4LinearCall c;
         Q1_Status st;
+
+        if (ctx->fused) {
+            st = fused_block(ctx, l, start_pos, rows);
+            if (st != Q1_OK)
+                return set_err(st, "fused layer %u failed (%s, hw_err=0x%x)",
+                               l, Q1_StatusString(st), ctx->dops->last_error(ctx->drv));
+            continue;
+        }
 
         /* Attn RMSNorm -> 按 Q/K/V 硬件或回退需求产出 BF16 和/或 v4 Act */
         const Q1_V4ActSpec* first_qkv_act = q1_v4_linear_act_spec(&blk->wq);
@@ -873,7 +1261,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
         if (st_en) ctx->stats.norm_rope_ns += now_ns() - t0;
 
         /* Q / K / V 线性投影 */
-        if (st_en) { t0 = now_ns(); hw_b = ctx->stats.perf.hw_submit_ns; fb_b = ctx->stats.perf.cpu_fallback_ns; }
+        if (st_en) t0 = now_ns();
         const Q1_V4ActSpec* cur_act = first_qkv_act;
 
         if (!q1_v4_linear_is_cpu(&blk->wq)) {
@@ -915,8 +1303,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
             ctx->dops->mem_sync(ctx->ws, ctx->off_k, (size_t)rows * ctx->stride_kv_bf16, Q1_SYNC_FROM_DEVICE);
         if (!q1_v4_linear_is_cpu(&blk->wv))
             ctx->dops->mem_sync(ctx->ws, ctx->off_v, (size_t)rows * ctx->stride_kv_bf16, Q1_SYNC_FROM_DEVICE);
-        if (st_en)
-            q1_v4_linear_account_slice(&ctx->stats.linear_ns, &ctx->stats.perf, now_ns() - t0, hw_b, fb_b);
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
 
         /* QK-Norm + RoPE */
         if (st_en) t0 = now_ns();
@@ -938,7 +1325,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
         if (st_en) ctx->stats.attn_ns += now_ns() - t0;
 
         /* WO + Residual ADD(x) -> tmp */
-        if (st_en) { t0 = now_ns(); hw_b = ctx->stats.perf.hw_submit_ns; fb_b = ctx->stats.perf.cpu_fallback_ns; }
+        if (st_en) t0 = now_ns();
         c = make_call(ctx, rows, Q1_V4_POST_ADD, ctx->off_attn_act, ctx->stride_c_act,
                       pnorm_bf16, Q1_DTYPE_BF16, ctx->stride_c_bf16,
                       ctx->off_tmp, ctx->stride_c_bf16, ptmp, Q1_DTYPE_BF16, ctx->stride_c_bf16,
@@ -959,8 +1346,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                                     ctx->stride_c_bf16, Q1_SYNC_TO_DEVICE);
             }
         }
-        if (st_en)
-            q1_v4_linear_account_slice(&ctx->stats.linear_ns, &ctx->stats.perf, now_ns() - t0, hw_b, fb_b);
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
 
         /* FFN RMSNorm -> 按 gate / up 硬件或回退需求产出 BF16 和/或 v4 Act */
         const Q1_V4ActSpec* first_ffn_act = q1_v4_linear_act_spec(&blk->w_gate);
@@ -980,7 +1366,7 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
         if (st_en) ctx->stats.norm_rope_ns += now_ns() - t0;
 
         /* FFN: gate[SiLU] -> up[MUL(gate)] -> down[ADD(tmp)] -> x */
-        if (st_en) { t0 = now_ns(); hw_b = ctx->stats.perf.hw_submit_ns; fb_b = ctx->stats.perf.cpu_fallback_ns; }
+        if (st_en) t0 = now_ns();
         cur_act = first_ffn_act;
 
         if (!q1_v4_linear_is_cpu(&blk->w_gate)) {
@@ -1046,14 +1432,18 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                                     ctx->stride_c_bf16, Q1_SYNC_TO_DEVICE);
             }
         }
-        if (st_en)
-            q1_v4_linear_account_slice(&ctx->stats.linear_ns, &ctx->stats.perf, now_ns() - t0, hw_b, fb_b);
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
     }
 
     /* 3. Final RMSNorm + lm_head（仅末位 token） */
     if (out_logits) {
         const uint8_t* last_x = px + (size_t)(rows - 1u) * ctx->stride_c_bf16;
         if (st_en) t0 = now_ns();
+        if (ctx->vpu_norm) {
+            Q1_Status st = ctx->dops->mem_sync(ctx->ws, ctx->off_x + (rows-1)*ctx->stride_c_bf16,
+                                               ctx->stride_c_bf16, Q1_SYNC_FROM_DEVICE);
+            if (st != Q1_OK) return set_err(st, "final residual sync failed");
+        }
         if (q1_v4_linear_is_cpu(&ctx->lm_head)) {
             rmsnorm_prepare_inputs(ctx, last_x, ctx->stride_c_bf16,
                                    pnorm_bf16, ctx->stride_c_bf16, NULL, 0u,
@@ -1063,11 +1453,12 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
                                    NULL, 0u, pnorm, ctx->stride_c_act,
                                    ctx->final_norm, q1_v4_linear_act_spec(&ctx->lm_head),
                                    1u, ctx->cfg.hidden_size);
-            ctx->dops->mem_sync(ctx->ws, ctx->off_norm_act, ctx->stride_c_act, Q1_SYNC_TO_DEVICE);
+            Q1_Status sync = ctx->dops->mem_sync(ctx->ws, ctx->off_norm_act, ctx->stride_c_act, Q1_SYNC_TO_DEVICE);
+            if (sync != Q1_OK) return set_err(sync, "lm_head input sync failed");
         }
         if (st_en) ctx->stats.norm_rope_ns += now_ns() - t0;
 
-        if (st_en) { t0 = now_ns(); hw_b = ctx->stats.perf.hw_submit_ns; fb_b = ctx->stats.perf.cpu_fallback_ns; }
+        if (st_en) t0 = now_ns();
         Q1_V4LinearCall c = make_call(ctx, 1u, Q1_V4_POST_NONE, ctx->off_norm_act, ctx->stride_c_act,
                                       pnorm_bf16, Q1_DTYPE_BF16, ctx->stride_c_bf16,
                                       ctx->off_logits, ctx->stride_v_bf16,
@@ -1075,13 +1466,13 @@ static Q1_Status forward_chunk(struct q1_llm_ctx* ctx,
         Q1_Status st = run_linear(ctx, &ctx->lm_head, &ctx->plan_lm_head, &c, "lm_head");
         if (st != Q1_OK) return st;
         if (!q1_v4_linear_is_cpu(&ctx->lm_head)) {
-            ctx->dops->mem_sync(ctx->ws, ctx->off_logits, ctx->stride_v_bf16, Q1_SYNC_FROM_DEVICE);
+            st = ctx->dops->mem_sync(ctx->ws, ctx->off_logits, ctx->stride_v_bf16, Q1_SYNC_FROM_DEVICE);
+            if (st != Q1_OK) return set_err(st, "logits sync failed");
             const uint16_t* log_bf16 = (const uint16_t*)plogits;
             for (uint32_t v = 0u; v < ctx->cfg.vocab_size; v++)
                 out_logits[v] = q1_bf16_to_f32(log_bf16[v]);
         }
-        if (st_en)
-            q1_v4_linear_account_slice(&ctx->stats.linear_ns, &ctx->stats.perf, now_ns() - t0, hw_b, fb_b);
+        if (st_en) ctx->stats.linear_ns += now_ns() - t0;
     }
     return Q1_OK;
 }
@@ -1105,6 +1496,10 @@ static Q1_Status v4_forward(Q1_LlmCtx ctx, const int32_t* tokens,
     while (done < n_tokens) {
         uint32_t rem   = n_tokens - done;
         uint32_t batch = rem < ctx->cfg.max_batch_len ? rem : ctx->cfg.max_batch_len;
+        /* 切换点与调用方的 chunk 边界无关，保证同一前缀用同一套 Attention。 */
+        uint32_t len = ctx->pos + done + 1;
+        if (len < ctx->attn.first_len && batch > ctx->attn.first_len - len)
+            batch = ctx->attn.first_len - len;
         int is_last    = (done + batch == n_tokens);
         Q1_Status st   = forward_chunk(ctx, tokens + done, batch, ctx->pos + done,
                                        is_last ? out_logits : NULL);
@@ -1363,6 +1758,8 @@ static Q1_Status v4_get_stats(const Q1_LlmCtx ctx, Q1_LlmStats* out_stats) {
     if (!ctx || !out_stats)
         return Q1_EINVAL;
     *out_stats = ctx->stats;
+    if (ctx->dops->submit_ns)
+        out_stats->perf.hw_submit_ns = ctx->dops->submit_ns(ctx->drv);
 
     size_t hw_cnt = 0u;
     if (ctx->dops->perf_read(ctx->drv, out_stats->perf.hw_counters, Q1_MAX_HW_COUNTERS, &hw_cnt) == Q1_OK) {
@@ -1380,12 +1777,8 @@ static void v4_reset_stats(Q1_LlmCtx ctx) {
     if (!ctx)
         return;
     uint64_t load_ns = ctx->stats.load_ns;
-    Q1_Perf saved_perf = ctx->stats.perf;
-    Q1_PerfResetDynamic(&saved_perf);
-
     memset(&ctx->stats, 0, sizeof ctx->stats);
     ctx->stats.load_ns = load_ns;
-    ctx->stats.perf    = saved_perf;
     if (ctx->dops->perf_reset)
         (void)ctx->dops->perf_reset(ctx->drv);
 }

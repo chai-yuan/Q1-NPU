@@ -3,7 +3,7 @@
  *
  * 设计要点（避开 ARM64 /dev/mem Device-nGnRnE SIGBUS 并保证 CPU 端满血性能）：
  * 1. 控制寄存器窗口（默认 0xA000_0000 / 64 KiB）以 O_RDWR | O_SYNC 映射，读写配 dsb sy。
- * 2. 预留连续 DMA 物理内存池（默认 FZ3B buffer@0 @ 0x4000_0000 / 256 MiB）同样以
+ * 2. 预留连续 DMA 物理内存池（默认 FZ3B buffer@0 @ 0x4000_0000 / 1 GiB）同样以
  *    O_RDWR | O_SYNC 映射，确保绕过 CPU Cache、物理内容与 PL DMA 严格一致。
  * 3. 在 ARM64 Linux 4.14 上，no-map 预留区通过 /dev/mem 映射为 MT_DEVICE_nGnRnE：
  *    直接让上层在其上执行非对齐 memcpy 或 glibc memset (DC ZVA) 会触发 SIGBUS，
@@ -16,7 +16,7 @@
  *   Q1_DEVMEM_CSR_BASE   控制寄存器物理基址（默认 0xA0000000）
  *   Q1_DEVMEM_CSR_BYTES  控制寄存器窗口大小（默认 0x10000 = 64 KiB）
  *   Q1_DEVMEM_MEM_BASE   连续 DMA 物理内存池基址（默认 0x40000000）
- *   Q1_DEVMEM_MEM_BYTES  连续 DMA 物理内存池大小（默认 0x10000000 = 256 MiB，最大 1 GiB）
+ *   Q1_DEVMEM_MEM_BYTES  连续 DMA 物理内存池大小（默认 0x40000000 = 1 GiB，最大 1 GiB）
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -38,7 +38,7 @@
 #define DEVMEM_DEFAULT_CSR_BASE  0xA0000000ULL
 #define DEVMEM_DEFAULT_CSR_SIZE  0x00010000UL
 #define DEVMEM_DEFAULT_MEM_BASE  0x40000000ULL
-#define DEVMEM_DEFAULT_MEM_SIZE  0x10000000UL /* 256 MiB */
+#define DEVMEM_DEFAULT_MEM_SIZE  0x40000000UL /* 1 GiB (FZ3B buffer@0) */
 #define DEVMEM_MIN_MEM_SIZE      0x00400000UL /* 4 MiB */
 #define DEVMEM_MAX_MEM_SIZE      0x40000000UL /* 1 GiB (FZ3B buffer@0) */
 

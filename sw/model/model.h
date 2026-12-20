@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define Q1_MODEL_ABI_VERSION 3u
+#define Q1_MODEL_ABI_VERSION 4u
 #define Q1_MODEL_PKG_SYMBOL  "q1_model_pkg_get"
 
 /* 激活与输出张量的标量元素数据类型（用于残差流、Norm、RoPE、Attention、KV-Cache）。 */
@@ -66,76 +66,21 @@ static inline size_t Q1_DefaultStride(uint32_t cols, Q1_DType dt) {
     return Q1_AlignedStride(cols, dt, Q1_ALIGN);
 }
 
-/* 平台无关的执行统计、CPU 回退归因与底层硬件性能计数器快照（纯软件平台 hw_* 字段为 0）。 */
-#define Q1_MAX_HW_COUNTERS    16u
-#define Q1_MAX_FALLBACK_TYPES 8u
-
-/* 按 GGUF 权重格式汇总的 CPU 回退静态条目。 */
-typedef struct {
-    uint32_t gguf_type;    /* Q1_GgufType 枚举值，可通过 Q1_FormatName() 格式化 */
-    uint32_t weight_count; /* 该格式回退到 CPU 执行的线性层权重张量数 */
-} Q1_FallbackTypeStat;
+/* 平台无关的执行统计与底层硬件性能计数器快照（纯软件平台 hw_* 字段为 0）。 */
+#define Q1_MAX_HW_COUNTERS 16u
 
 typedef struct {
     uint64_t submit_calls; /* 硬件指令流提交次数（纯软件平台为 0） */
-    uint64_t matmul_ops;   /* 累计执行的逻辑线性层/MatMul 总算子个数（hw + cpu_fallback） */
-    uint64_t logical_macs; /* 累计逻辑总乘加数 sum(M * N * K)（hw + cpu_fallback） */
+    uint64_t matmul_ops;   /* 累计执行的逻辑线性层/MatMul 总算子个数 */
+    uint64_t logical_macs; /* 累计逻辑总乘加数 sum(M * N * K) */
 
-    /* 硬件平台 NPU 卸载 vs CPU 回退归因（纯软件平台保持为 0） */
-    uint32_t            total_weights;    /* 模型线性层权重张量总数（0 表示未上报） */
-    uint32_t            fallback_weights; /* 装载期回退到 CPU 的线性层权重张量数 */
-    uint32_t            fallback_type_count;
-    Q1_FallbackTypeStat fallback_by_type[Q1_MAX_FALLBACK_TYPES];
-
-    uint64_t cpu_fallback_ops;  /* 动态执行中回退到 CPU 的线性层算子数 */
-    uint64_t cpu_fallback_macs; /* 动态执行中回退到 CPU 的逻辑乘加数 */
-
-    /* Linear 阶段耗时细分（ns，同步模型下三者之和等于 linear_ns） */
-    uint64_t hw_submit_ns;     /* 纯硬件 submit() 阻塞执行耗时 */
-    uint64_t cpu_fallback_ns;  /* 线性层回退到 CPU 执行耗时 */
-    uint64_t cpu_prep_sync_ns; /* CPU 侧激活量化打包、动态指令编译与 DMA Cache 同步耗时 */
-
-    uint64_t hw_insns;  /* 累计提交给硬件执行的指令条数（纯软件平台为 0） */
-    uint64_t hw_cycles; /* 硬件周期计数器累计值（纯软件平台为 0） */
+    uint64_t hw_submit_ns; /* 驱动层 Q1_DrvSubmit 累计阻塞执行耗时（ns，纯软件平台为 0） */
+    uint64_t hw_insns;     /* 累计提交给硬件执行的指令条数（纯软件平台为 0） */
+    uint64_t hw_cycles;    /* 硬件周期计数器累计值（纯软件平台为 0） */
 
     uint32_t       hw_counter_count;                /* 硬件自描述计数器有效条数（纯软件平台为 0） */
     Q1_PerfCounter hw_counters[Q1_MAX_HW_COUNTERS]; /* 底层硬件性能计数器快照（版本无关） */
 } Q1_Perf;
-
-/* 登记一次装载期 CPU 回退权重格式计数（供所有硬件推理包及共用执行器复用）。 */
-static inline void Q1_PerfRecordFallbackWeight(Q1_Perf* perf, uint32_t gguf_type) {
-    if (!perf)
-        return;
-    perf->fallback_weights += 1u;
-    for (uint32_t i = 0u; i < perf->fallback_type_count; i++) {
-        if (perf->fallback_by_type[i].gguf_type == gguf_type) {
-            perf->fallback_by_type[i].weight_count += 1u;
-            return;
-        }
-    }
-    if (perf->fallback_type_count < Q1_MAX_FALLBACK_TYPES) {
-        uint32_t idx = perf->fallback_type_count++;
-        perf->fallback_by_type[idx].gguf_type    = gguf_type;
-        perf->fallback_by_type[idx].weight_count = 1u;
-    }
-}
-
-/* 清零动态执行统计，保留装载期静态权重与回退摘要（供 reset_stats 复用）。 */
-static inline void Q1_PerfResetDynamic(Q1_Perf* perf) {
-    if (!perf)
-        return;
-    uint32_t total_w = perf->total_weights;
-    uint32_t fb_w    = perf->fallback_weights;
-    uint32_t fb_cnt  = perf->fallback_type_count;
-    Q1_FallbackTypeStat fb_types[Q1_MAX_FALLBACK_TYPES];
-    memcpy(fb_types, perf->fallback_by_type, sizeof fb_types);
-
-    memset(perf, 0, sizeof *perf);
-    perf->total_weights       = total_w;
-    perf->fallback_weights    = fb_w;
-    perf->fallback_type_count = fb_cnt;
-    memcpy(perf->fallback_by_type, fb_types, sizeof fb_types);
-}
 
 typedef enum {
     Q1_TASK_UNKNOWN = 0,

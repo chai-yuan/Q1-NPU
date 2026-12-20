@@ -8,9 +8,12 @@
  * 4. 通过 Q1_DrvGetOps() 导出函数表供模型推理包 (.so) 依赖倒置使用。
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "q1-transport.h"
 
 #include <stdlib.h>
+#include <time.h>
 
 /* 通用 AXI4-Lite 控制寄存器偏移（v2 / v3 / v4 兼容基线） */
 #define REG_CTRL_STATUS   0x00u
@@ -91,9 +94,17 @@ struct q1_driver {
     const DrvCounterDesc* counter_descs;
     size_t counter_count;
     uint64_t* perf_accum;
+    uint64_t submit_ns;
     uint32_t submits_since_flush;
     uint32_t last_hw_error;
 };
+
+static uint64_t drv_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0u;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
 
 struct q1_drv_mem {
     Q1_Driver owner;
@@ -403,6 +414,7 @@ Q1_Status Q1_DrvSubmit(Q1_Driver drv,
     }
 
     drv->last_hw_error = 0u;
+    uint64_t t0 = drv_now_ns();
     Q1_Status st;
     if (drv->info.hw_id == Q1_HW_ID_V2)
         st = submit_v2(drv, insn_mem, byte_offset, insn_count);
@@ -413,6 +425,7 @@ Q1_Status Q1_DrvSubmit(Q1_Driver drv,
 
     if (st != Q1_OK)
         return st;
+    drv->submit_ns += drv_now_ns() - t0;
 
     if (out_cycles) {
         Q1_Status fl = drv_perf_flush(drv);
@@ -466,8 +479,13 @@ Q1_Status Q1_DrvPerfReset(Q1_Driver drv) {
         return Q1_EINVAL;
     if (drv->perf_accum && drv->counter_count > 0u)
         memset(drv->perf_accum, 0, drv->counter_count * sizeof(uint64_t));
+    drv->submit_ns           = 0u;
     drv->submits_since_flush = 0u;
     return drv_perf_clear_hw(drv);
+}
+
+uint64_t Q1_DrvSubmitNs(Q1_Driver drv) {
+    return drv ? drv->submit_ns : 0u;
 }
 
 uint32_t Q1_DrvLastError(Q1_Driver drv) {
@@ -485,6 +503,7 @@ static const Q1_DrvOps g_drv_ops = {
     .submit       = Q1_DrvSubmit,
     .perf_read    = Q1_DrvPerfRead,
     .perf_reset   = Q1_DrvPerfReset,
+    .submit_ns    = Q1_DrvSubmitNs,
     .last_error   = Q1_DrvLastError
 };
 

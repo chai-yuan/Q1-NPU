@@ -20,7 +20,6 @@
 #include "driver/q1-driver.h"
 #include "model/img2img.h"
 #include "model/llm.h"
-#include "util/q1-format.h"
 #include "util/q1-imgio.h"
 
 #include <dlfcn.h>
@@ -268,69 +267,21 @@ static int run_from_ids_file(const Q1_LlmOps* ops, Q1_LlmCtx model, const CliArg
     return 0;
 }
 
-static void print_hw_offload_stats(const Q1_ModelPkg* pkg, const Q1_Perf* perf) {
-    if (!pkg || pkg->required_hw_id == Q1_HW_ID_SOFT)
+static void print_device_time_share(const Q1_ModelPkg* pkg, uint64_t total_ns, const Q1_Perf* perf) {
+    if (!pkg || pkg->required_hw_id == Q1_HW_ID_SOFT || total_ns == 0u)
         return;
 
-    if (perf->total_weights > 0u || perf->matmul_ops > 0u) {
-        uint64_t hw_ops  = (perf->matmul_ops >= perf->cpu_fallback_ops)
-                         ? (perf->matmul_ops - perf->cpu_fallback_ops) : 0u;
-        uint64_t hw_macs = (perf->logical_macs >= perf->cpu_fallback_macs)
-                         ? (perf->logical_macs - perf->cpu_fallback_macs) : 0u;
-        uint32_t hw_wgt  = (perf->total_weights >= perf->fallback_weights)
-                         ? (perf->total_weights - perf->fallback_weights) : 0u;
+    uint64_t npu_ns = perf->hw_submit_ns <= total_ns ? perf->hw_submit_ns : total_ns;
+    uint64_t cpu_ns = total_ns - npu_ns;
+    double npu_pct  = 100.0 * (double)npu_ns / (double)total_ns;
+    double cpu_pct  = 100.0 * (double)cpu_ns / (double)total_ns;
 
-        double hw_pct = 0.0;
-        double fb_pct = 0.0;
-        if (perf->logical_macs > 0u) {
-            hw_pct = 100.0 * (double)hw_macs / (double)perf->logical_macs;
-            fb_pct = 100.0 * (double)perf->cpu_fallback_macs / (double)perf->logical_macs;
-        } else if (perf->total_weights > 0u) {
-            hw_pct = 100.0 * (double)hw_wgt / (double)perf->total_weights;
-            fb_pct = 100.0 * (double)perf->fallback_weights / (double)perf->total_weights;
-        }
-
-        if (perf->total_weights > 0u) {
-            fprintf(stderr,
-                    "  NPU Offload       : %5.1f%% MACs (%u/%u weights, %" PRIu64 "/%" PRIu64 " ops)\n"
-                    "  CPU Fallback      : %5.1f%% MACs (%u/%u weights, %" PRIu64 "/%" PRIu64 " ops)",
-                    hw_pct, hw_wgt, perf->total_weights, hw_ops, perf->matmul_ops,
-                    fb_pct, perf->fallback_weights, perf->total_weights,
-                    perf->cpu_fallback_ops, perf->matmul_ops);
-        } else {
-            fprintf(stderr,
-                    "  NPU Offload       : %5.1f%% MACs (%" PRIu64 "/%" PRIu64 " ops)\n"
-                    "  CPU Fallback      : %5.1f%% MACs (%" PRIu64 "/%" PRIu64 " ops)",
-                    hw_pct, hw_ops, perf->matmul_ops,
-                    fb_pct, perf->cpu_fallback_ops, perf->matmul_ops);
-        }
-
-        if (perf->fallback_type_count > 0u) {
-            uint32_t n = perf->fallback_type_count;
-            if (n > Q1_MAX_FALLBACK_TYPES)
-                n = Q1_MAX_FALLBACK_TYPES;
-            fprintf(stderr, " [");
-            for (uint32_t i = 0u; i < n; i++) {
-                fprintf(stderr, "%s%s: %u",
-                        i ? ", " : "",
-                        Q1_FormatName(perf->fallback_by_type[i].gguf_type),
-                        perf->fallback_by_type[i].weight_count);
-            }
-            fprintf(stderr, "]");
-        }
-        fputc('\n', stderr);
+    fprintf(stderr, "  Device Time Share : NPU %5.1f%% (%.2f ms", npu_pct, (double)npu_ns / 1e6);
+    if (perf->hw_submit_ns > 0u && perf->hw_cycles > 0u) {
+        double est_mhz = (double)perf->hw_cycles * 1e3 / (double)perf->hw_submit_ns;
+        fprintf(stderr, ", est. %.1f MHz", est_mhz);
     }
-
-    if (perf->hw_submit_ns > 0u || perf->cpu_prep_sync_ns > 0u || perf->cpu_fallback_ns > 0u) {
-        fprintf(stderr, "  Linear Breakdown  : NPU submit %.2f ms", (double)perf->hw_submit_ns / 1e6);
-        if (perf->hw_submit_ns > 0u && perf->hw_cycles > 0u) {
-            double est_mhz = (double)perf->hw_cycles * 1e3 / (double)perf->hw_submit_ns;
-            fprintf(stderr, " (est. %.1f MHz)", est_mhz);
-        }
-        fprintf(stderr, " | CPU prep+sync %.2f ms | CPU fallback %.2f ms\n",
-                (double)perf->cpu_prep_sync_ns / 1e6,
-                (double)perf->cpu_fallback_ns / 1e6);
-    }
+    fprintf(stderr, ") | CPU %5.1f%% (%.2f ms)\n", cpu_pct, (double)cpu_ns / 1e6);
 }
 
 static void print_hw_counters(const Q1_Perf* perf) {
@@ -400,7 +351,10 @@ static void print_llm_stats(const Q1_ModelPkg* pkg, const Q1_LlmOps* ops, const 
         fprintf(stderr, "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
                 st.perf.hw_insns, st.perf.hw_cycles);
     }
-    print_hw_offload_stats(pkg, &st.perf);
+    uint64_t total_ns = st.prefill_ns + st.decode_ns;
+    if (total_ns == 0u)
+        total_ns = st.linear_ns + st.norm_rope_ns + st.attn_ns + st.embed_ns;
+    print_device_time_share(pkg, total_ns, &st.perf);
     print_hw_counters(&st.perf);
 }
 
@@ -446,7 +400,10 @@ static void print_img2img_stats(const Q1_ModelPkg* pkg, const Q1_Img2ImgOps* ops
         fprintf(stderr, "  HW Insns / Cycles : %" PRIu64 " / %" PRIu64 "\n",
                 st.perf.hw_insns, st.perf.hw_cycles);
     }
-    print_hw_offload_stats(pkg, &st.perf);
+    uint64_t total_ns = st.infer_ns;
+    if (total_ns == 0u)
+        total_ns = st.linear_ns + st.norm_act_ns + st.attn_ns + st.io_ns;
+    print_device_time_share(pkg, total_ns, &st.perf);
     print_hw_counters(&st.perf);
 }
 

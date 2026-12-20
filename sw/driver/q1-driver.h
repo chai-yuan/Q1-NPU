@@ -111,6 +111,7 @@ typedef struct {
                                size_t capacity,
                                size_t* out_count);
     Q1_Status     (*perf_reset)(Q1_Driver drv);
+    uint64_t      (*submit_ns)(Q1_Driver drv);
     uint32_t      (*last_error)(Q1_Driver drv);
 } Q1_DrvOps;
 
@@ -153,8 +154,11 @@ Q1_Status Q1_DrvPerfRead(Q1_Driver drv,
                          size_t capacity,
                          size_t* out_count);
 
-/* 清零驱动 64-bit 累加器及全部硬件性能计数器寄存器。 */
+/* 清零驱动 64-bit 累加器、submit 累计耗时及全部硬件性能计数器寄存器。 */
 Q1_Status Q1_DrvPerfReset(Q1_Driver drv);
+
+/* 返回自上次打开或 perf_reset 以来，Q1_DrvSubmit 阻塞等待硬件执行的累计墙钟时间（ns）。 */
+uint64_t Q1_DrvSubmitNs(Q1_Driver drv);
 
 /* 返回最近一次 Q1_DrvSubmit 硬件报错时锁存的 REG_ERR_CODE (0x1C) 位掩码（无错返回 0）。 */
 uint32_t Q1_DrvLastError(Q1_Driver drv);

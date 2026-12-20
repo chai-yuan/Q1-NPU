@@ -281,7 +281,13 @@ static inline float read_scalar_f32(const uint8_t* row, uint32_t idx, Q1_DType d
     if (dt == Q1_DTYPE_I8)
         return (float)((const int8_t*)row)[idx];
     uint16_t raw = ((const uint16_t*)row)[idx];
-    return dt == Q1_DTYPE_BF16 ? q1_bf16_to_f32(raw) : q1_fp16_to_f32(raw);
+    if (dt == Q1_DTYPE_BF16) {
+        uint32_t bits = (uint32_t)raw << 16;
+        float f;
+        memcpy(&f, &bits, sizeof f);
+        return f;
+    }
+    return q1_fp16_to_f32(raw);
 }
 
 static void quantize_slice_bf16(const uint8_t* src_row, Q1_DType src_dt,

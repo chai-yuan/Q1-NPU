@@ -9,14 +9,24 @@ SHELL := /bin/bash
 COMMON_DIR      ?= ../common
 HW              ?= v3
 HW_DIR          ?= ../../$(HW)
-HW_STA_MK       ?= $(HW_DIR)/sta.mk
+HW_FPGA_MK      ?= $(HW_DIR)/fpga.mk
 RTL_DIR         ?= $(HW_DIR)/rtl
 
-# Extract PKG_SV ordering from hw/<HW>/sta.mk without clobbering board variables.
-PKG_SV          := $(if $(wildcard $(HW_STA_MK)),$(shell awk -F'\\?=' '/^PKG_SV/{gsub(/^[ \t]+|[ \t]+$$/,"",$$2); print $$2}' $(HW_STA_MK)))
+# Load per-version FPGA target manifest (defines PKG_SV, RTL_SUBDIRS, PL_FREQ_MHZ, ...).
+# Command-line variables are preserved because the manifest uses ?= assignments.
+ifneq ($(wildcard $(HW_FPGA_MK)),)
+include $(HW_FPGA_MK)
+endif
+
+# Fallbacks for projects without a fpga.mk; the per-project manifest wins when present.
+PL_FREQ_MHZ     ?= 100
+GMEM_ADDR_WIDTH ?= 40
+GMEM_DATA_WIDTH ?= 64
+HP_PORT         ?= hp0
+HP_DATA_WIDTH   ?= $(if $(and $(filter hp0,$(HP_PORT)),$(filter 64,$(GMEM_DATA_WIDTH))),64,128)
 
 PKG_SV_PATHS    := $(foreach f,$(PKG_SV),$(RTL_DIR)/$(f))
-ALL_SV          := $(sort $(wildcard $(RTL_DIR)/*.sv))
+ALL_SV          := $(sort $(wildcard $(RTL_DIR)/*.sv) $(foreach d,$(RTL_SUBDIRS),$(wildcard $(RTL_DIR)/$(d)/*.sv)))
 RTL_SV_FILES    := $(PKG_SV_PATHS) $(filter-out $(PKG_SV_PATHS),$(ALL_SV))
 WRAP_V_FILE     := $(COMMON_DIR)/q1_soc_v_wrap.v
 

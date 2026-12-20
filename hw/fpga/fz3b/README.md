@@ -27,7 +27,7 @@
 
 ## 2. 服务器端编译命令
 
-流程采用**单 Vivado 进程顺序执行**（关闭 per-IP OOC 并行子进程），默认 `JOBS=4`，对小内存服务器友好：
+流程采用**单 Vivado 进程顺序执行**（关闭 per-IP OOC 并行子进程），默认 `JOBS=4`，对小内存服务器友好。频率、HP 口、位宽和 SV 文件收集由 `hw/<HW>/fpga.mk` 提供，可用 `make -C hw/fpga/fz3b HW=<HW> print-config` 查看解析结果：
 
 ```bash
 # 1. 推荐首次上板先编轻量探针核（~1K LUT，编译快，用于验证热加载/MMIO/DMA）

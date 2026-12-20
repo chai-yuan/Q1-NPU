@@ -73,7 +73,7 @@
 - `TARGET_SIM` 使用完整行为模型，1RW SRAM 同步读延迟为 1 拍。
 - `TARGET_ASIC_STUB` 用单寄存器替代每个 1RW SRAM，仅用于评估纯逻辑面积与时序。FIFO 和小型 RAM 保留完整功能。
 - `TARGET_ASIC` 直接例化 ICS55 同步 1RW 整字写宏（`*_m4_ww`）。默认配置为 Act `2×1024×128` + `2×128×33`、Wgt `8×128×128` + `2×64×128`、Acc `8×256×96`、VSP `4×512×128`、IMEM `1×128×33` 和 PWL `8×256×32`，共 35 颗。`VSP_DEPTH=256` 时改用 `4×256×128`。
-- `TARGET_FPGA` 使用同步读写推断模板。
+- `TARGET_FPGA` 显式例化 Xilinx `xpm_memory_spram`（`DEPTH<=128` 映射 distributed LUTRAM，其余映射 block RAM），`READ_LATENCY_A=1`。
 
 在仓库根目录运行 `make -C hw/sta HW=v4`，默认按 [sta.mk](sta.mk) 从 `hw/icsprout55-pdk/IP/SRAM/` 读取宏接口及对应工艺角的 Liberty。仅评估逻辑时追加 `SRAM_MODE=stub`。
 

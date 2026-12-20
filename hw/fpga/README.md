@@ -23,6 +23,8 @@ hw/fpga/
         └── build.tcl          # 单进程顺序综合、实现、导出 .bit 与双视图报告
 ```
 
+各硬件版本的 FPGA 配置放在 `hw/<HW>/fpga.mk`，与 `hw/<HW>/sta.mk` 平行。该文件由 `common.mk` 自动加载，集中定义构建文件选择（`PKG_SV`、`RTL_SUBDIRS`）、频率（`PL_FREQ_MHZ`）和 AXI 数据口几何（`GMEM_*`、`HP_*`）。命令行变量优先级最高，例如 `make -C hw/fpga HW=v4 PL_FREQ_MHZ=150 HP_PORT=hp3`。
+
 ## 快速开始
 
 ```bash

@@ -26,11 +26,8 @@ COMMON_DIR      := ../common
 include $(COMMON_DIR)/common.mk
 
 PART            ?= xczu3eg-sfvc784-1-i
-PL_FREQ_MHZ     ?= 100
-GMEM_ADDR_WIDTH ?= $(if $(filter v2,$(HW)),32,40)
-GMEM_DATA_WIDTH ?= $(if $(filter v2 v3 probe,$(HW)),64,128)
-HP_PORT         ?= $(if $(filter 128,$(GMEM_DATA_WIDTH)),hp1,hp0)
-HP_DATA_WIDTH   ?= $(if $(and $(filter hp0,$(HP_PORT)),$(filter 64,$(GMEM_DATA_WIDTH))),64,128)
+
+# PL_FREQ_MHZ, GMEM_* and HP_* are defined in hw/<HW>/fpga.mk (loaded via common.mk).
 
 RUN             ?= $(HW)-$(PL_FREQ_MHZ)m-$(shell date +%Y%m%d-%H%M%S)
 PROJ_DIR        := build/proj-$(HW)
@@ -134,7 +131,10 @@ print-config:
 	@printf '%s\n' \
 		'BOARD=$(BOARD)' \
 		'HW=$(HW)' \
+		'HW_FPGA_MK=$(HW_FPGA_MK)' \
 		'RTL_DIR=$(RTL_DIR)' \
+		'PKG_SV=$(PKG_SV)' \
+		'RTL_SUBDIRS=$(RTL_SUBDIRS)' \
 		'PART=$(PART)' \
 		'PL_FREQ_MHZ=$(PL_FREQ_MHZ)' \
 		'GMEM_ADDR_WIDTH=$(GMEM_ADDR_WIDTH)' \
@@ -171,6 +171,9 @@ help:
 		'make print-config      Show resolved paths, part, clock, and RTL file list' \
 		'make clean             Remove build/ and .Xil/' \
 		'make distclean         Remove build/, .Xil/, and reports/' \
+		'' \
+		'Per-project config:' \
+		'  hw/<HW>/fpga.mk    PKG_SV, RTL_SUBDIRS, PL_FREQ_MHZ, GMEM_*, HP_*' \
 		'' \
 		'Common overrides:' \
 		'  HW=v4|v3|probe|v2  PL_FREQ_MHZ=100  HP_PORT=hp0|hp1|hp2|hp3  GMEM_DATA_WIDTH=64|128  JOBS=4'

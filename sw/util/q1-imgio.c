@@ -1,6 +1,7 @@
 #include "q1-imgio.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,4 +143,137 @@ int Q1_ImgSaveRGB8(const char* path, const uint8_t* rgb, uint32_t w, uint32_t h)
     if (has_ext_ci(path, ".jpg") || has_ext_ci(path, ".jpeg"))
         return stbi_write_jpg(path, (int)w, (int)h, 3, rgb, 95) ? 0 : -1;
     return stbi_write_png(path, (int)w, (int)h, 3, rgb, (int)(w * 3u)) ? 0 : -1;
+}
+
+typedef struct {
+    uint8_t* data;
+    size_t   len;
+    size_t   cap;
+    int      oom;
+} KittyMemBuf;
+
+static void kitty_membuf_write(void* ctx, void* data, int size) {
+    KittyMemBuf* b = (KittyMemBuf*)ctx;
+    if (b->oom || size <= 0)
+        return;
+    size_t n = (size_t)size;
+    if (n > SIZE_MAX - b->len) {
+        b->oom = 1;
+        return;
+    }
+    size_t need = b->len + n;
+    if (need > b->cap) {
+        size_t ncap = b->cap ? b->cap : 16384u;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2u;
+        }
+        uint8_t* p = (uint8_t*)realloc(b->data, ncap);
+        if (!p) {
+            b->oom = 1;
+            return;
+        }
+        b->data = p;
+        b->cap  = ncap;
+    }
+    memcpy(b->data + b->len, data, n);
+    b->len += n;
+}
+
+static size_t kitty_b64_encode(const uint8_t* src, size_t len, char* dst) {
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0u, o = 0u;
+    while (i + 3u <= len) {
+        uint32_t v = ((uint32_t)src[i] << 16) |
+                     ((uint32_t)src[i + 1u] << 8) |
+                     (uint32_t)src[i + 2u];
+        dst[o++] = tbl[(v >> 18) & 0x3Fu];
+        dst[o++] = tbl[(v >> 12) & 0x3Fu];
+        dst[o++] = tbl[(v >> 6) & 0x3Fu];
+        dst[o++] = tbl[v & 0x3Fu];
+        i += 3u;
+    }
+    size_t rem = len - i;
+    if (rem == 1u) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        dst[o++] = tbl[(v >> 18) & 0x3Fu];
+        dst[o++] = tbl[(v >> 12) & 0x3Fu];
+        dst[o++] = '=';
+        dst[o++] = '=';
+    } else if (rem == 2u) {
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1u] << 8);
+        dst[o++] = tbl[(v >> 18) & 0x3Fu];
+        dst[o++] = tbl[(v >> 12) & 0x3Fu];
+        dst[o++] = tbl[(v >> 6) & 0x3Fu];
+        dst[o++] = '=';
+    }
+    return o;
+}
+
+int Q1_ImgPrintKittyRGB8(FILE* stream, const uint8_t* rgb, uint32_t w, uint32_t h,
+                         uint32_t cols, uint32_t rows) {
+    if (!stream || !rgb || w == 0u || h == 0u ||
+        w > (uint32_t)(INT_MAX / 3) || h > (uint32_t)INT_MAX)
+        return -1;
+
+    KittyMemBuf png = { NULL, 0u, 0u, 0 };
+    int ok = stbi_write_png_to_func(kitty_membuf_write, &png,
+                                    (int)w, (int)h, 3, rgb, (int)(w * 3u));
+    if (!ok || png.oom || png.len == 0u) {
+        free(png.data);
+        return -1;
+    }
+
+    /* Kitty 规范要求单片 Base64 <= 4096 字节且非末片为 4 的倍数；3072 原始字节恰好编码为 4096 字符 */
+    enum { RAW_CHUNK = 3072u, B64_CHUNK = 4096u };
+    char b64[B64_CHUNK];
+    int rc = 0;
+
+    for (size_t off = 0u; off < png.len; off += RAW_CHUNK) {
+        size_t chunk = png.len - off;
+        if (chunk > RAW_CHUNK)
+            chunk = RAW_CHUNK;
+        int more = (off + chunk < png.len) ? 1 : 0;
+        size_t b64_len = kitty_b64_encode(png.data + off, chunk, b64);
+
+        if (off == 0u) {
+            if (fprintf(stream, "\033_Ga=T,f=100,q=2") < 0) {
+                rc = -1;
+                break;
+            }
+            if (cols > 0u && fprintf(stream, ",c=%u", cols) < 0) {
+                rc = -1;
+                break;
+            }
+            if (rows > 0u && fprintf(stream, ",r=%u", rows) < 0) {
+                rc = -1;
+                break;
+            }
+            if (fprintf(stream, ",m=%d;", more) < 0) {
+                rc = -1;
+                break;
+            }
+        } else {
+            if (fprintf(stream, "\033_Gm=%d;", more) < 0) {
+                rc = -1;
+                break;
+            }
+        }
+
+        if (fwrite(b64, 1u, b64_len, stream) != b64_len ||
+            fwrite("\033\\", 1u, 2u, stream) != 2u) {
+            rc = -1;
+            break;
+        }
+    }
+
+    if (rc == 0 && (fputc('\n', stream) == EOF || fflush(stream) != 0))
+        rc = -1;
+
+    free(png.data);
+    return rc;
 }

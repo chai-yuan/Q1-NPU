@@ -20,6 +20,7 @@
 #include "../util/q1-format.h"
 #include "../util/q1-fp.h"
 #include "../util/q1-gguf.h"
+#include "../util/q1-imgio.h"
 #include "../util/q1-soft-linear.h"
 
 #include <dlfcn.h>
@@ -842,12 +843,159 @@ static void test_v4_extreme_cpu_fallback(void) {
     printf("[PASS] q1_qwen3_q1v4 extreme 100%% CPU fallback (Q4_0) & logits parity\n");
 }
 
+static int b64_val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static size_t decode_kitty_png_frames(const char* stream_buf, size_t stream_len,
+                                      uint8_t** out_png, int* out_chunks) {
+    CHECK(stream_len > 2u && stream_buf[stream_len - 1u] == '\n');
+    size_t pos = 0u;
+    size_t end = stream_len - 1u;
+    int chunks = 0;
+    int last_more = 1;
+
+    uint8_t* png = (uint8_t*)malloc(stream_len);
+    CHECK(png != NULL);
+    size_t png_len = 0u;
+
+    while (pos < end) {
+        CHECK(last_more == 1);
+        CHECK(pos + 3u <= end && stream_buf[pos] == '\033' &&
+              stream_buf[pos + 1u] == '_' && stream_buf[pos + 2u] == 'G');
+        const char* semi = (const char*)memchr(stream_buf + pos + 3u, ';', end - (pos + 3u));
+        CHECK(semi != NULL);
+        size_t hdr_len = (size_t)(semi - (stream_buf + pos + 3u));
+        const char* hdr = stream_buf + pos + 3u;
+
+        if (chunks == 0) {
+            CHECK(hdr_len >= 13u && strncmp(hdr, "a=T,f=100,q=2", 13u) == 0);
+        } else {
+            CHECK(hdr_len == 3u && (strncmp(hdr, "m=1", 3u) == 0 || strncmp(hdr, "m=0", 3u) == 0));
+        }
+        CHECK(hdr_len >= 3u && hdr[hdr_len - 3u] == 'm' && hdr[hdr_len - 2u] == '=');
+        last_more = (hdr[hdr_len - 1u] == '1') ? 1 : 0;
+
+        const char* payload = semi + 1;
+        size_t rem = (size_t)((stream_buf + end) - payload);
+        const char* st = NULL;
+        for (size_t i = 0u; i + 1u < rem; i++) {
+            if (payload[i] == '\033' && payload[i + 1u] == '\\') {
+                st = payload + i;
+                break;
+            }
+        }
+        CHECK(st != NULL);
+        size_t b64_len = (size_t)(st - payload);
+        CHECK(b64_len > 0u && b64_len <= 4096u && (b64_len % 4u) == 0u);
+        if (last_more)
+            CHECK(b64_len == 4096u);
+
+        for (size_t i = 0u; i < b64_len; i += 4u) {
+            int v0 = b64_val(payload[i]);
+            int v1 = b64_val(payload[i + 1u]);
+            int p2 = (payload[i + 2u] == '=');
+            int p3 = (payload[i + 3u] == '=');
+            int v2 = p2 ? 0 : b64_val(payload[i + 2u]);
+            int v3 = p3 ? 0 : b64_val(payload[i + 3u]);
+            CHECK(v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0);
+            png[png_len++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+            if (!p2) png[png_len++] = (uint8_t)(((v1 & 0x0F) << 4) | (v2 >> 2));
+            if (!p3) png[png_len++] = (uint8_t)(((v2 & 0x03) << 6) | v3);
+        }
+
+        chunks++;
+        pos = (size_t)((st + 2) - stream_buf);
+    }
+
+    CHECK(last_more == 0);
+    CHECK(png_len >= 8u &&
+          png[0] == 0x89u && png[1] == 'P' && png[2] == 'N' && png[3] == 'G' &&
+          png[4] == 0x0Du && png[5] == 0x0Au && png[6] == 0x1Au && png[7] == 0x0Au);
+    *out_png = png;
+    *out_chunks = chunks;
+    return png_len;
+}
+
+static void verify_kitty_roundtrip(uint32_t w, uint32_t h, uint32_t cols, uint32_t rows, int min_chunks) {
+    size_t nbytes = (size_t)w * h * 3u;
+    uint8_t* rgb = (uint8_t*)malloc(nbytes);
+    CHECK(rgb != NULL);
+    uint32_t rng = 0x12345678u ^ (w * 97u + h);
+    for (size_t i = 0u; i < nbytes; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        rgb[i] = (uint8_t)(rng >> 24);
+    }
+
+    FILE* fp = tmpfile();
+    CHECK(fp != NULL);
+    CHECK(Q1_ImgPrintKittyRGB8(fp, rgb, w, h, cols, rows) == 0);
+    long sz = ftell(fp);
+    CHECK(sz > 0);
+    rewind(fp);
+
+    char* buf = (char*)malloc((size_t)sz + 1u);
+    CHECK(buf != NULL);
+    CHECK(fread(buf, 1u, (size_t)sz, fp) == (size_t)sz);
+    buf[sz] = '\0';
+    fclose(fp);
+
+    if (cols > 0u) {
+        char needle[32];
+        snprintf(needle, sizeof needle, ",c=%u", cols);
+        CHECK(strstr(buf, needle) != NULL);
+    }
+    if (rows > 0u) {
+        char needle[32];
+        snprintf(needle, sizeof needle, ",r=%u", rows);
+        CHECK(strstr(buf, needle) != NULL);
+    }
+
+    uint8_t* png = NULL;
+    int chunks = 0;
+    size_t png_len = decode_kitty_png_frames(buf, (size_t)sz, &png, &chunks);
+    CHECK(chunks >= min_chunks);
+
+    char png_path[] = "/tmp/q1_kitty_test_XXXXXX";
+    int fd = mkstemp(png_path);
+    CHECK(fd >= 0);
+    FILE* pfp = fdopen(fd, "wb");
+    CHECK(pfp != NULL);
+    CHECK(fwrite(png, 1u, png_len, pfp) == png_len);
+    fclose(pfp);
+
+    uint8_t* dec_rgb = NULL;
+    uint32_t dw = 0u, dh = 0u;
+    CHECK(Q1_ImgLoadRGB8(png_path, 0u, 0u, &dec_rgb, &dw, &dh) == 0);
+    CHECK(dw == w && dh == h);
+    CHECK(memcmp(rgb, dec_rgb, nbytes) == 0);
+
+    unlink(png_path);
+    free(dec_rgb);
+    free(png);
+    free(buf);
+    free(rgb);
+}
+
+static void test_imgio_kitty(void) {
+    /* 单片小图（含 c/r 参数）与多片噪声大图（测试 4096 分片与无损 PNG 回读） */
+    verify_kitty_roundtrip(8u, 8u, 40u, 10u, 1);
+    verify_kitty_roundtrip(96u, 96u, 0u, 0u, 3);
+    printf("[PASS] util/q1-imgio Kitty Graphics Protocol (PNG + chunked Base64 roundtrip)\n");
+}
+
 int main(void) {
     test_driver_ops();
     test_fp_conv();
     test_format_and_soft_linear();
     test_v4_fmt_and_cmd();
     test_gguf_roundtrip();
+    test_imgio_kitty();
     test_model_packages();
     test_v4_extreme_cpu_fallback();
     printf("All Q1-NPU software framework tests passed.\n");

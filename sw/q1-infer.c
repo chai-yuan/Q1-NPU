@@ -53,6 +53,8 @@ typedef struct {
     const char* grid_path;
     float mask_ratio;
     int composite_visible;
+    int kitty;
+    uint32_t kitty_cols;
     int show_stats;
 } CliArgs;
 
@@ -77,8 +79,10 @@ static void print_usage(const char* prog) {
             "  --rep-penalty FLOAT   Repetition penalty, 1.0 to disable (default: 1.1)\n"
             "Img2Img options (Q1_TASK_IMG2IMG):\n"
             "  --input FILE          Input image (PNG/JPG/BMP/PPM)\n"
-            "  --output FILE         Output image path (default: mae_out.png)\n"
-            "  --grid FILE           Optional side-by-side Original|Masked|Output image\n"
+            "  --output FILE         Save output image to path (optional; omitted = no file saved)\n"
+            "  --grid FILE           Save side-by-side Original|Masked|Output image (optional)\n"
+            "  --kitty               Display image in terminal via Kitty Graphics Protocol\n"
+            "  --kitty-cols N        Kitty display width in terminal columns (default: auto)\n"
             "  --mask-ratio FLOAT    Random patch mask ratio in [0, 1) (default: 0.5)\n"
             "  --no-composite        Output pure model prediction without visible-patch copy\n",
             prog);
@@ -120,6 +124,10 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
             a->show_stats = 1;
         } else if (strcmp(arg, "--no-composite") == 0) {
             a->composite_visible = 0;
+        } else if (strcmp(arg, "--kitty") == 0) {
+            a->kitty = 1;
+        } else if (strcmp(arg, "--kitty-cols") == 0 && i + 1 < argc) {
+            if (!parse_u32(argv[++i], &a->kitty_cols)) return 0;
         } else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
             a->backend = argv[++i];
         } else if (strcmp(arg, "--prompt") == 0 && i + 1 < argc) {
@@ -455,8 +463,12 @@ static int run_llm_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* 
     return rc;
 }
 
-static int save_comparison_grid(const char* path, const uint8_t* in_rgb, const uint8_t* out_rgb,
-                                const uint8_t* mask, const Q1_Img2ImgConfig* cfg) {
+static uint8_t* build_comparison_grid(const uint8_t* in_rgb, const uint8_t* out_rgb,
+                                      const uint8_t* mask, const Q1_Img2ImgConfig* cfg) {
+    if (!in_rgb || !out_rgb || !cfg ||
+        cfg->in_width != cfg->out_width || cfg->in_height != cfg->out_height)
+        return NULL;
+
     uint32_t W = cfg->out_width;
     uint32_t H = cfg->out_height;
     uint32_t P = cfg->mask_granularity;
@@ -464,7 +476,7 @@ static int save_comparison_grid(const char* path, const uint8_t* in_rgb, const u
 
     uint8_t* grid = malloc((size_t)W * 3u * H * 3u);
     if (!grid)
-        return -1;
+        return NULL;
 
     for (uint32_t y = 0; y < H; y++) {
         for (uint32_t x = 0; x < W; x++) {
@@ -487,10 +499,7 @@ static int save_comparison_grid(const char* path, const uint8_t* in_rgb, const u
             }
         }
     }
-
-    int rc = Q1_ImgSaveRGB8(path, grid, W * 3u, H);
-    free(grid);
-    return rc;
+    return grid;
 }
 
 static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* drv_ops, const CliArgs* args) {
@@ -578,21 +587,43 @@ static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvO
             }
         }
 
-        const char* out_path = args->output_path ? args->output_path : "mae_out.png";
-        if (Q1_ImgSaveRGB8(out_path, out_rgb, cfg.out_width, cfg.out_height) != 0) {
-            fprintf(stderr, "error: failed saving output image '%s'\n", out_path);
-            rc = 1;
-        } else {
-            printf("Saved output: %s\n", out_path);
+        if (args->output_path) {
+            if (Q1_ImgSaveRGB8(args->output_path, out_rgb, cfg.out_width, cfg.out_height) != 0) {
+                fprintf(stderr, "error: failed saving output image '%s'\n", args->output_path);
+                rc = 1;
+            } else {
+                printf("Saved output: %s\n", args->output_path);
+            }
         }
+
+        int same_dims = (cfg.in_width == cfg.out_width && cfg.in_height == cfg.out_height);
+        int want_kitty_grid = args->kitty && same_dims && used_mask && cfg.mask_granularity > 0u;
+        uint8_t* grid_rgb = NULL;
+        if (rc == 0 && (args->grid_path || want_kitty_grid)) {
+            grid_rgb = build_comparison_grid(in_rgb, out_rgb, used_mask, &cfg);
+            if (!grid_rgb) {
+                fprintf(stderr, "error: failed building comparison grid image\n");
+                rc = 1;
+            }
+        }
+
         if (rc == 0 && args->grid_path) {
-            if (save_comparison_grid(args->grid_path, in_rgb, out_rgb, used_mask, &cfg) != 0) {
+            if (Q1_ImgSaveRGB8(args->grid_path, grid_rgb, cfg.out_width * 3u, cfg.out_height) != 0) {
                 fprintf(stderr, "error: failed saving grid image '%s'\n", args->grid_path);
                 rc = 1;
             } else {
                 printf("Saved grid  : %s\n", args->grid_path);
             }
         }
+        if (rc == 0 && args->kitty) {
+            const uint8_t* disp = grid_rgb ? grid_rgb : out_rgb;
+            uint32_t disp_w = grid_rgb ? (cfg.out_width * 3u) : cfg.out_width;
+            if (Q1_ImgPrintKittyRGB8(stdout, disp, disp_w, cfg.out_height, args->kitty_cols, 0u) != 0) {
+                fprintf(stderr, "error: failed writing Kitty image to stdout\n");
+                rc = 1;
+            }
+        }
+        free(grid_rgb);
         if (rc == 0 && args->show_stats)
             print_img2img_stats(pkg, ops, model);
     }

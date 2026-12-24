@@ -6,6 +6,7 @@
  */
 
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,14 @@ int Q1_ImgLoadRGB8(const char* path, uint32_t target_w, uint32_t target_h,
  * 返回 0 表示成功。
  */
 int Q1_ImgSaveRGB8(const char* path, const uint8_t* rgb, uint32_t w, uint32_t h);
+
+/*
+ * 通过 Kitty Graphics Protocol (PNG, f=100, q=2) 将 RGB8 (HWC) 图像输出到终端流。
+ * cols / rows 指定显示占用的终端字符列/行数，传 0 表示由终端按图像像素尺寸自动决定。
+ * 返回 0 表示成功。
+ */
+int Q1_ImgPrintKittyRGB8(FILE* stream, const uint8_t* rgb, uint32_t w, uint32_t h,
+                         uint32_t cols, uint32_t rows);
 
 #ifdef __cplusplus
 }

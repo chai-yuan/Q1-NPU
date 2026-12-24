@@ -59,7 +59,7 @@ ISA_V4_EXEC_SRCS := \
 HOST_SRCS := q1-infer.c $(DRIVER_SRCS) $(UTIL_FP_SRCS) $(UTIL_IMGIO_SRCS)
 HOST_OBJS := $(addprefix $(OBJ_DIR)/,$(HOST_SRCS:.c=.o))
 
-TEST_SRCS := tests/test_sw_framework.c $(DRIVER_SRCS) $(UTIL_SOFT_SRCS) $(ISA_V4_SRCS)
+TEST_SRCS := tests/test_sw_framework.c $(DRIVER_SRCS) $(UTIL_SOFT_SRCS) $(UTIL_IMGIO_SRCS) $(ISA_V4_SRCS)
 TEST_OBJS := $(addprefix $(OBJ_DIR)/,$(TEST_SRCS:.c=.o))
 TEST_BIN  := $(BUILD_DIR)/tests/test_sw_framework
 

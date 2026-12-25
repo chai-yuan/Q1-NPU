@@ -19,7 +19,7 @@
 | **C11 软件栈 (`sw`)** | 进行中 | 完成 `driver / isa / accel / model` 分层、软硬统一后端，支持 Qwen3 与 MAE 推理包；待补充 FPGA 真机驱动（Linux DMA/MMIO） |
 | **55nm ASIC 评估 (`hw/sta`)** | 已完成（综合后） | 完成 `v3.1` Yosys + OpenSTA 综合后时序与真实 SRAM 面积评估（SS `194.2 MHz` / TT `419.1 MHz`，总面积 `1.7217 mm²`）；尚未开展 P&R 与流片级签核 |
 | **FPGA 实现 (`hw/fpga`)** | 进行中 | 完成 `xczu3eg` 非工程模式 OOC 综合与布局布线评估（`198.4 MHz`，`46.7K LUT / 35.6K FF / 41 BRAM / 72 DSP`）；**下一步集成 SoC Block Design 生成比特流并完成板级实测** |
-| **模型训练与工具 (`train`, `tools`)** | 已完成 | 提供 Qwen3 / MAE 训练导出、NumPy 参考与精度比对脚本 |
+| **工具与模型契约 (`tools`, `sw/tools`)** | 已完成 | 提供 GGUF 结构声明与随机合法模型生成、单文件纯 CPU 校验工具（`q1-infer-soft --check`）、NumPy 参考与精度比对脚本；训练任务已解耦出本仓库 |
 | **下一代架构构想 (`hw/v4`)** | 规划中 | 已归档 v3 未完成优化、位平面 `W2/W4/W8` 混合精度、KV-Cache Attention 与片上流式归约等设想（见 [`hw/v4/IDEAS.md`](hw/v4/IDEAS.md)） |
 
 ---
@@ -40,8 +40,8 @@
 ## 目录导航与文档
 
 - [`hw/`](hw/README.md)：硬件 RTL（[`v3/SPEC.md`](hw/v3/SPEC.md)、[`v3/BENCHMARKS.md`](hw/v3/BENCHMARKS.md)、[`v4/IDEAS.md`](hw/v4/IDEAS.md)）、仿真框架（`sim/`）、55nm STA（[`sta/`](hw/sta/README.md)）与 FPGA 评估（[`fpga/`](hw/fpga/README.md)）
-- [`sw/`](sw/README.md)：C11 驱动、ISA 编码、加速库与插件化推理引擎（`q1-infer`）
-- [`train/`](train/) & [`tools/`](tools/)：模型训练导出、数值参考与精度分析工具
+- [`sw/`](sw/README.md)：C11 驱动、ISA 编码、插件化推理引擎（`q1-infer`）、单文件纯 CPU 校验/推理工具（`q1-infer-soft`）及各模型 GGUF 结构声明（`gguf_spec.py`）
+- [`tools/`](tools/)：板级运维（`board/`）、NumPy 数值参考与精度分析工具（`precision/`）
 
 ---
 

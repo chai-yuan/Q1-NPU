@@ -99,8 +99,29 @@ typedef struct {
 
 typedef const Q1_ModelPkg* (*Q1_ModelPkgGetFn)(void);
 
-/* 推理包唯一导出入口（静态链接或 dlsym 获取）。 */
+/*
+ * 推理包导出入口：
+ * - 默认构建（动态 .so 插件或单包静态链接）：同时导出包专属符号与通用入口 q1_model_pkg_get()；
+ * - 定义 Q1_MODEL_STATIC_ONLY（多包静态合编入单一可执行文件，如 q1-infer-soft）：
+ *   仅导出包专属符号（如 q1_pkg_qwen3_soft_get），避免多包符号冲突。
+ */
+#ifndef Q1_MODEL_STATIC_ONLY
 const Q1_ModelPkg* q1_model_pkg_get(void);
+#define Q1_MODEL_PKG_EXPORT(unique_fn, pkg_var) \
+    const Q1_ModelPkg* unique_fn(void);         \
+    const Q1_ModelPkg* unique_fn(void) {        \
+        return &(pkg_var);                      \
+    }                                           \
+    const Q1_ModelPkg* q1_model_pkg_get(void) { \
+        return &(pkg_var);                      \
+    }
+#else
+#define Q1_MODEL_PKG_EXPORT(unique_fn, pkg_var) \
+    const Q1_ModelPkg* unique_fn(void);         \
+    const Q1_ModelPkg* unique_fn(void) {        \
+        return &(pkg_var);                      \
+    }
+#endif
 
 #ifdef __cplusplus
 }

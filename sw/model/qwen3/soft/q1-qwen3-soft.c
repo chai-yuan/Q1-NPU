@@ -13,6 +13,7 @@
 #include "../../../util/q1-bpe.h"
 #include "../../../util/q1-fp.h"
 #include "../../../util/q1-gguf.h"
+#include "../../../util/q1-os.h"
 #include "../../../util/q1-soft-linear.h"
 
 #include <math.h>
@@ -20,7 +21,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define QWEN3_MAX_LAYERS 128u
 #define QWEN3_MAX_HEADS  256u
@@ -38,18 +38,11 @@ static Q1_Status set_err(Q1_Status st, const char* fmt, ...) {
 }
 
 static uint64_t now_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return q1_now_ns();
 }
 
 static void* alloc_aligned_64(size_t bytes) {
-    size_t sz = Q1_ALIGN_UP(bytes ? bytes : 1u, 64u);
-    void* p = NULL;
-    if (posix_memalign(&p, 64u, sz) != 0)
-        return NULL;
-    return p;
+    return q1_aligned_alloc(64u, bytes);
 }
 
 /* ---------------- 元素读写适配（兼容 F32 / F16 / BF16 激活工作区） ---------------- */
@@ -431,7 +424,7 @@ static void soft_close(Q1_LlmCtx m) {
     }
     Q1_SoftWeightFree(&m->lm_head);
     Q1_SoftScratchFree(&m->linear_scratch);
-    free(m->ws);
+    q1_aligned_free(m->ws);
     free(m->emb_raw);
     free(m->emb_row_f32);
     free(m->final_norm);
@@ -1243,6 +1236,4 @@ static const Q1_ModelPkg g_qwen3_soft_pkg = {
     .ops            = &g_qwen3_soft_llm_ops
 };
 
-const Q1_ModelPkg* q1_model_pkg_get(void) {
-    return &g_qwen3_soft_pkg;
-}
+Q1_MODEL_PKG_EXPORT(q1_pkg_qwen3_soft_get, g_qwen3_soft_pkg)

@@ -2,6 +2,7 @@
 
 #include "q1-soft-linear.h"
 #include "q1-fp.h"
+#include "q1-os.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -148,11 +149,7 @@ static inline int32_t dot_lut4_g64(const uint8_t* w, const int16_t* lut) {
 /* ---------------- 权重重排与生命周期 ---------------- */
 
 static void* aligned_alloc_64(size_t bytes) {
-    size_t sz = Q1_ALIGN_UP(bytes ? bytes : 1u, 64u);
-    void* ptr = NULL;
-    if (posix_memalign(&ptr, 64u, sz) != 0)
-        return NULL;
-    return ptr;
+    return q1_aligned_alloc(64u, bytes);
 }
 
 static int soft_type_supported(uint32_t gguf_type) {
@@ -207,8 +204,8 @@ Q1_Status Q1_SoftWeightInit(Q1_SoftWeight* w,
         uint8_t* bits = aligned_alloc_64(bits_bytes);
         float* scales = aligned_alloc_64(scales_bytes);
         if (!bits || !scales) {
-            free(bits);
-            free(scales);
+            q1_aligned_free(bits);
+            q1_aligned_free(scales);
             memset(w, 0, sizeof *w);
             return Q1_ENOMEM;
         }
@@ -241,8 +238,8 @@ Q1_Status Q1_SoftWeightInit(Q1_SoftWeight* w,
 void Q1_SoftWeightFree(Q1_SoftWeight* w) {
     if (!w)
         return;
-    free(w->packed_data);
-    free(w->packed_scales);
+    q1_aligned_free(w->packed_data);
+    q1_aligned_free(w->packed_scales);
     memset(w, 0, sizeof *w);
 }
 

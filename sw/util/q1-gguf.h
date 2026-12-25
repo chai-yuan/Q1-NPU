@@ -83,6 +83,8 @@ Q1_Status Q1_GgufGetU32Array(const Q1_Gguf* gguf, const char* key,
 
 /* ---------------- 张量定位与流式读取 ---------------- */
 
+size_t Q1_GgufTensorCount(const Q1_Gguf* gguf);
+const Q1_GgufTensor* Q1_GgufTensorAt(const Q1_Gguf* gguf, size_t index);
 const Q1_GgufTensor* Q1_GgufFindTensor(const Q1_Gguf* gguf, const char* name);
 
 /*

@@ -9,10 +9,14 @@
   - `q1-format`：全栈共享的 GGUF 张量格式 Trait 表与行反量化（单一事实来源，硬件包可直接链接）；
   - `q1-soft-linear`：纯 C11 软件线性层参考内核（供 `*_soft.so`、单测及 `q1-v4-linear` CPU 回退路径复用，权重与激活量化粒度解耦）；
   - `q1-gguf`：流式只读 GGUF v3 读取器；
+  - `q1-os`：极薄跨平台 OS 内联封装（POSIX / Windows 对齐内存与单调计时）；
   - `q1-bpe` / `q1-imgio`：BPE 分词器与图像读写工具。
+- `tools/`：
+  - `gen-random-gguf.py`：零第三方依赖（纯 Python 标准库）工具，读取各模型目录下的 `gguf_spec.py` 结构声明，打印面向训练侧的格式说明（`--describe`）或生成数值安全的随机合法 GGUF v3 文件。
 - `model/`：按 `(模型家族, 目标平台)` 二元组组织的插件化推理包目录：
-  - `model.h`：极薄通用推理包描述符（`Q1_ModelPkg`、`Q1_DType`、`Q1_ActQuant`、`Q1_Perf`，兼容 `.so` 动态加载与静态链接）；
+  - `model.h`：极薄通用推理包描述符（`Q1_ModelPkg`、`Q1_DType`、`Q1_ActQuant`、`Q1_Perf`，支持 `.so` 动态加载及 `Q1_MODEL_STATIC_ONLY` 多包静态合编）；
   - `llm.h` / `img2img.h`：领域任务统一接口（`Q1_LlmOps` / `Q1_Img2ImgOps`）；
+  - `qwen3/gguf_spec.py` / `mae/gguf_spec.py`：各模型家族的合法 GGUF 结构声明（活文档 + 随机测试模型构造输入，不含重复校验逻辑）；
   - `qwen3/soft/`：纯 C11 软件平台 Qwen3 推理包（`build/models/q1_qwen3_soft.so`，不绑定特定 CPU，兼作精度基线）；
   - `qwen3/q1v3/`：面向 `hw/v3` 的专用硬件 Qwen3 推理包（`build/models/q1_qwen3_q1v3.so`）；
   - `qwen3/q1v4/`：面向 `hw/v4` 的专用硬件 Qwen3 推理包（`build/models/q1_qwen3_q1v4.so`）；
@@ -31,16 +35,32 @@
 # 1. 一键构建宿主程序 q1-infer 与全部推理包 (.so)
 make -C sw
 
-# 2. 纯 C 软件平台推理（宿主依据 required_hw_id == Q1_HW_ID_SOFT 自动免驱动运行）
+# 2. 构建纯 CPU 单文件静态推理/校验工具（零硬件驱动、零 dlopen，适合分发给训练侧）
+make -C sw q1-infer-soft
+./sw/q1-infer-soft --list
+./sw/q1-infer-soft Qwen3-zh-base-sft.gguf --check
+
+# 3. 使用 zig cc 交叉编译多平台单文件分发包（Linux x86_64/aarch64 静态 + Windows x86_64 .exe）
+make -C sw dist-soft
+
+#    亦可使用 zig cc 交叉编译 FPGA 板卡（如 FZ3B ARM64 Ubuntu 18.04 / glibc 2.27）
+make -C sw CC="zig cc -target aarch64-linux-gnu.2.27" TRANSPORT=devmem
+
+# 4. 查看模型合法 GGUF 结构声明 / 生成随机合法 GGUF
+python3 sw/tools/gen-random-gguf.py sw/model/qwen3/gguf_spec.py --describe
+python3 sw/tools/gen-random-gguf.py sw/model/qwen3/gguf_spec.py -o /tmp/qwen3_rand.gguf
+./sw/q1-infer-soft /tmp/qwen3_rand.gguf --check
+
+# 5. 纯 C 软件平台推理（宿主依据 required_hw_id == Q1_HW_ID_SOFT 自动免驱动运行）
 ./sw/q1-infer sw/build/models/q1_qwen3_soft.so Qwen3-zh-base-sft.gguf --prompt "春天" --steps 16 --stats
 
-# 3. 硬件平台推理（宿主依据 required_hw_id 自动打开驱动并校验 CORE_ID 匹配）
+# 6. 硬件平台推理（宿主依据 required_hw_id 自动打开驱动并校验 CORE_ID 匹配）
 ./sw/q1-infer sw/build/models/q1_qwen3_q1v3.so Qwen3-zh-base-sft.gguf --prompt "春天" --steps 8 --stats
 
-# 4. 运行软件栈框架单元测试（纯软件，不依赖硬件仿真）
+# 7. 运行软件栈框架单测 + GGUF 结构契约闭环测试（纯软件，不依赖硬件仿真）
 make -C sw test
 
-# 5. v4 硬件闭环测试与 GEMM 性能回归（独立运行，不纳入默认 test）
+# 8. v4 硬件闭环测试与 GEMM 性能回归（独立运行，不纳入默认 test）
 make -C sw test-remote-v4
 make -C sw test-remote-v4-perf
 ```

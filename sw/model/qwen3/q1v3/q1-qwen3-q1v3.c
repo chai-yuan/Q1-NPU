@@ -1979,6 +1979,4 @@ static const Q1_ModelPkg g_qwen3_q1v3_pkg = {
     .ops            = &g_qwen3_q1v3_llm_ops
 };
 
-const Q1_ModelPkg* q1_model_pkg_get(void) {
-    return &g_qwen3_q1v3_pkg;
-}
+Q1_MODEL_PKG_EXPORT(q1_pkg_qwen3_q1v3_get, g_qwen3_q1v3_pkg)

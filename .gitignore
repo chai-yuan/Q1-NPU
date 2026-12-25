@@ -2,6 +2,7 @@ data/
 local-notes/
 
 sw/q1-infer
+sw/q1-infer-soft
 tools/precision/dump-logits
 build/
 sw/build/

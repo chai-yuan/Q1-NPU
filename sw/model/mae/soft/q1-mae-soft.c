@@ -13,6 +13,7 @@
 #include "../../img2img.h"
 #include "../../../util/q1-fp.h"
 #include "../../../util/q1-gguf.h"
+#include "../../../util/q1-os.h"
 #include "../../../util/q1-soft-linear.h"
 
 #include <math.h>
@@ -20,7 +21,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define MAE_GROUP      128u
 #define MAE_MAX_LAYERS 64u
@@ -37,18 +37,11 @@ static Q1_Status set_err(Q1_Status st, const char* fmt, ...) {
 }
 
 static uint64_t now_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0;
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return q1_now_ns();
 }
 
 static void* alloc_aligned_64(size_t bytes) {
-    size_t sz = Q1_ALIGN_UP(bytes ? bytes : 1u, 64u);
-    void* p = NULL;
-    if (posix_memalign(&p, 64u, sz) != 0)
-        return NULL;
-    return p;
+    return q1_aligned_alloc(64u, bytes);
 }
 
 /* ---------------- 激活元素读写适配（兼容 F32 / F16 / BF16） ---------------- */
@@ -334,12 +327,14 @@ static Q1_Status run_linear(struct q1_img2img_ctx* m,
         const uint8_t* in_ptr  = m->ws + in_off  + (size_t)r * in_stride;
         uint8_t*       out_ptr = m->ws + out_off + (size_t)r * out_stride;
 
-        Q1_SoftPostOp post;
+        Q1_SoftPostOp post = {0};
         post.bias       = bias;
         post.act        = act;
         post.fuse       = fuse;
         post.aux        = (fuse != Q1_SOFT_FUSE_NONE) ? (m->ws + aux_off + (size_t)r * out_stride) : NULL;
         post.aux_stride = out_stride;
+        post.act_quant  = Q1_ACT_QUANT_AUTO;
+        post.quant_mode = Q1_SOFT_QMODE_V4_BF16;
 
         Q1_Status st = Q1_SoftLinear(&m->linear_scratch, w,
                                      in_ptr, dt, in_stride,
@@ -443,7 +438,7 @@ static void mae_close(Q1_Img2ImgCtx m) {
     free(m->decoder_pred_b);
 
     Q1_SoftScratchFree(&m->linear_scratch);
-    free(m->ws);
+    q1_aligned_free(m->ws);
     free(m->enc_pos_embed);
     free(m->dec_pos_embed);
     free(m->attn_scores);
@@ -1119,6 +1114,4 @@ static const Q1_ModelPkg g_mae_soft_pkg = {
     .ops            = &g_mae_soft_ops
 };
 
-const Q1_ModelPkg* q1_model_pkg_get(void) {
-    return &g_mae_soft_pkg;
-}
+Q1_MODEL_PKG_EXPORT(q1_pkg_mae_soft_get, g_mae_soft_pkg)

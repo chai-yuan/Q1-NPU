@@ -20,15 +20,33 @@
 #include "driver/q1-driver.h"
 #include "model/img2img.h"
 #include "model/llm.h"
+#include "util/q1-format.h"
+#include "util/q1-gguf.h"
 #include "util/q1-imgio.h"
 
+#ifndef Q1_INFER_STATIC_SOFT
 #include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef Q1_SW_VERSION
+#define Q1_SW_VERSION "dev"
+#endif
+
+#ifdef Q1_INFER_STATIC_SOFT
+extern const Q1_ModelPkg* q1_pkg_qwen3_soft_get(void);
+extern const Q1_ModelPkg* q1_pkg_mae_soft_get(void);
+
+static const Q1_ModelPkgGetFn g_static_soft_pkgs[] = {
+    q1_pkg_qwen3_soft_get,
+    q1_pkg_mae_soft_get
+};
+#endif
 
 typedef struct {
     const char* pkg_path;
@@ -56,13 +74,34 @@ typedef struct {
     int kitty;
     uint32_t kitty_cols;
     int show_stats;
+    int check_only;
+    int list_pkgs;
 } CliArgs;
+
+static const char* task_kind_name(Q1_TaskKind kind) {
+    switch (kind) {
+    case Q1_TASK_LLM:     return "llm";
+    case Q1_TASK_IMG2IMG: return "img2img";
+    default:              return "unknown";
+    }
+}
 
 static void print_usage(const char* prog) {
     fprintf(stderr,
+#ifdef Q1_INFER_STATIC_SOFT
+            "Usage: %s [MODEL_FAMILY|PKG_NAME] MODEL.gguf [options]\n"
+            "       %s --list\n"
+            "  (Pure-CPU static build: omits PKG to auto-detect from GGUF general.architecture)\n"
+#else
             "Usage: %s PKG.so MODEL.gguf [options]\n"
+#endif
             "Common options:\n"
+            "  --check               Validate GGUF by loading model without running inference\n"
+#ifdef Q1_INFER_STATIC_SOFT
+            "  --list                List built-in pure-CPU model packages and exit\n"
+#else
             "  --backend auto|remote Hardware transport (default: auto by package required_hw_id)\n"
+#endif
             "  --batch N             Max GEMM batch size (default: auto)\n"
             "  --dtype f32|bf16|f16  Activation/output dtype (default: bf16)\n"
             "  --seed N              RNG seed (default: 42)\n"
@@ -71,7 +110,7 @@ static void print_usage(const char* prog) {
             "  --prompt TEXT         Input prompt text (default: \"春天\")\n"
             "  --ids FILE            Read whitespace-separated token IDs from file\n"
             "  --steps N             Max new tokens to generate (default: 40)\n"
-            "  --ctx N               KV cache capacity (default: 1024)\n"
+            "  --ctx N               KV cache capacity (default: auto, min(train_ctx, 1024))\n"
             "  --chat                Wrap prompt with model chat template\n"
             "  --temp FLOAT          Sampling temperature, 0 for greedy (default: 0)\n"
             "  --top-k N             Top-K cutoff when temp > 0, 0 to disable (default: 40)\n"
@@ -85,7 +124,11 @@ static void print_usage(const char* prog) {
             "  --kitty-cols N        Kitty display width in terminal columns (default: auto)\n"
             "  --mask-ratio FLOAT    Random patch mask ratio in [0, 1) (default: 0.5)\n"
             "  --no-composite        Output pure model prediction without visible-patch copy\n",
+#ifdef Q1_INFER_STATIC_SOFT
+            prog, prog);
+#else
             prog);
+#endif
 }
 
 static int parse_u32(const char* s, uint32_t* out) {
@@ -103,7 +146,7 @@ static int parse_u32(const char* s, uint32_t* out) {
 static int parse_args(int argc, char** argv, CliArgs* a) {
     memset(a, 0, sizeof *a);
     a->steps             = 40u;
-    a->ctx_len           = 1024u;
+    a->ctx_len           = 0u;
     a->dtype             = Q1_DTYPE_BF16;
     a->temp              = 0.0f;
     a->top_p             = 0.9f;
@@ -116,9 +159,16 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
     const char* env_be = getenv("Q1_BACKEND");
     a->backend = (env_be && *env_be) ? env_be : "auto";
 
+    const char* pos_args[2] = { NULL, NULL };
+    int pos_count = 0;
+
     for (int i = 1; i < argc; i++) {
         const char* arg = argv[i];
-        if (strcmp(arg, "--chat") == 0) {
+        if (strcmp(arg, "--check") == 0) {
+            a->check_only = 1;
+        } else if (strcmp(arg, "--list") == 0) {
+            a->list_pkgs = 1;
+        } else if (strcmp(arg, "--chat") == 0) {
             a->chat = 1;
         } else if (strcmp(arg, "--stats") == 0) {
             a->show_stats = 1;
@@ -175,17 +225,84 @@ static int parse_args(int argc, char** argv, CliArgs* a) {
             if (!parse_u32(argv[++i], &s32)) return 0;
             a->seed = (uint64_t)s32;
         } else if (arg[0] != '-') {
-            if (!a->pkg_path)
-                a->pkg_path = arg;
-            else if (!a->model_path)
-                a->model_path = arg;
+            if (pos_count < 2)
+                pos_args[pos_count++] = arg;
             else
                 return 0;
         } else {
             return 0;
         }
     }
+
+#ifdef Q1_INFER_STATIC_SOFT
+    if (a->list_pkgs)
+        return pos_count == 0;
+    if (pos_count == 1) {
+        a->pkg_path   = NULL;
+        a->model_path = pos_args[0];
+    } else if (pos_count == 2) {
+        a->pkg_path   = pos_args[0];
+        a->model_path = pos_args[1];
+    } else {
+        return 0;
+    }
+    return a->model_path != NULL && !(a->prompt && a->ids_path);
+#else
+    if (a->list_pkgs)
+        return 0;
+    if (pos_count != 2)
+        return 0;
+    a->pkg_path   = pos_args[0];
+    a->model_path = pos_args[1];
     return a->pkg_path != NULL && a->model_path != NULL && !(a->prompt && a->ids_path);
+#endif
+}
+
+static void print_gguf_check_summary(const char* model_path) {
+    Q1_Gguf* gguf = NULL;
+    if (Q1_GgufOpen(model_path, &gguf) != Q1_OK)
+        return;
+
+    struct {
+        uint32_t type;
+        size_t   count;
+        uint64_t bytes;
+    } buckets[32];
+    size_t n_buckets = 0u;
+    size_t n_tensors = Q1_GgufTensorCount(gguf);
+    uint64_t total_bytes = 0u;
+
+    for (size_t i = 0; i < n_tensors; i++) {
+        const Q1_GgufTensor* t = Q1_GgufTensorAt(gguf, i);
+        if (!t)
+            continue;
+        total_bytes += (uint64_t)t->bytes;
+        size_t b = 0u;
+        for (; b < n_buckets; b++) {
+            if (buckets[b].type == t->type)
+                break;
+        }
+        if (b < n_buckets) {
+            buckets[b].count++;
+            buckets[b].bytes += (uint64_t)t->bytes;
+        } else if (n_buckets < 32u) {
+            buckets[n_buckets].type  = t->type;
+            buckets[n_buckets].count = 1u;
+            buckets[n_buckets].bytes = (uint64_t)t->bytes;
+            n_buckets++;
+        }
+    }
+
+    printf("  GGUF Tensors : %zu (%.2f MiB)", n_tensors, (double)total_bytes / (1024.0 * 1024.0));
+    if (n_buckets > 0u) {
+        printf(" [");
+        for (size_t b = 0; b < n_buckets; b++) {
+            printf("%s%s=%zu", b ? ", " : "", Q1_FormatName(buckets[b].type), buckets[b].count);
+        }
+        printf("]");
+    }
+    putchar('\n');
+    Q1_GgufClose(gguf);
 }
 
 static int on_token_stdout(int32_t token_id, const char* bytes, size_t len, void* user) {
@@ -423,7 +540,7 @@ static int run_llm_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* 
     opts.max_seq_len   = args->ctx_len;
     opts.max_batch_len = args->batch_len;
     opts.compute_dtype = args->dtype;
-    opts.enable_stats  = args->show_stats;
+    opts.enable_stats  = args->show_stats || args->check_only;
 
     Q1_LlmCtx model = NULL;
     Q1_Status st = ops->open(drv, drv_ops, args->model_path, &opts, &model);
@@ -431,6 +548,33 @@ static int run_llm_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* 
         fprintf(stderr, "error: model open failed (%s): %s\n",
                 Q1_StatusString(st), ops->last_error ? ops->last_error() : "");
         return 1;
+    }
+
+    if (args->check_only) {
+        Q1_LlmConfig cfg;
+        Q1_LlmStats lst;
+        memset(&cfg, 0, sizeof cfg);
+        memset(&lst, 0, sizeof lst);
+        ops->get_config(model, &cfg);
+        if (ops->get_stats)
+            (void)ops->get_stats(model, &lst);
+        printf("[PASS] GGUF model check succeeded (q1-infer %s)\n"
+               "  Package      : %s (family=%s, task=%s, abi=v%u)\n"
+               "  Model        : %s\n"
+               "  Config       : L=%u C=%u FF=%u H=%u/%u HD=%u V=%u train_ctx=%u\n"
+               "  Load Time    : %.2f ms\n",
+               Q1_SW_VERSION,
+               pkg->pkg_name ? pkg->pkg_name : "unknown",
+               pkg->model_family ? pkg->model_family : "unknown",
+               task_kind_name(pkg->task_kind),
+               pkg->abi_version,
+               args->model_path,
+               cfg.n_layers, cfg.hidden_size, cfg.ffn_size,
+               cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size, cfg.train_ctx_len,
+               (double)lst.load_ns / 1e6);
+        print_gguf_check_summary(args->model_path);
+        ops->close(model);
+        return 0;
     }
 
     int rc = 0;
@@ -503,7 +647,7 @@ static uint8_t* build_comparison_grid(const uint8_t* in_rgb, const uint8_t* out_
 }
 
 static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvOps* drv_ops, const CliArgs* args) {
-    if (!args->input_path) {
+    if (!args->check_only && !args->input_path) {
         fprintf(stderr, "error: --input FILE is required for Q1_TASK_IMG2IMG\n");
         return 1;
     }
@@ -513,7 +657,7 @@ static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvO
     Q1_Img2ImgOptionsInit(&opts);
     opts.max_batch_len = args->batch_len;
     opts.compute_dtype = args->dtype;
-    opts.enable_stats  = args->show_stats;
+    opts.enable_stats  = args->show_stats || args->check_only;
 
     Q1_Img2ImgCtx model = NULL;
     Q1_Status st = ops->open(drv, drv_ops, args->model_path, &opts, &model);
@@ -525,6 +669,31 @@ static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvO
 
     Q1_Img2ImgConfig cfg;
     ops->get_config(model, &cfg);
+
+    if (args->check_only) {
+        Q1_Img2ImgStats ist;
+        memset(&ist, 0, sizeof ist);
+        if (ops->get_stats)
+            (void)ops->get_stats(model, &ist);
+        printf("[PASS] GGUF model check succeeded (q1-infer %s)\n"
+               "  Package      : %s (family=%s, task=%s, abi=v%u)\n"
+               "  Model        : %s\n"
+               "  Config       : %ux%ux%u -> %ux%ux%u (mask_gran=%u, mask_len=%u)\n"
+               "  Load Time    : %.2f ms\n",
+               Q1_SW_VERSION,
+               pkg->pkg_name ? pkg->pkg_name : "unknown",
+               pkg->model_family ? pkg->model_family : "unknown",
+               task_kind_name(pkg->task_kind),
+               pkg->abi_version,
+               args->model_path,
+               cfg.in_width, cfg.in_height, cfg.in_channels,
+               cfg.out_width, cfg.out_height, cfg.out_channels,
+               cfg.mask_granularity, cfg.mask_len,
+               (double)ist.load_ns / 1e6);
+        print_gguf_check_summary(args->model_path);
+        ops->close(model);
+        return 0;
+    }
 
     uint8_t* in_rgb = NULL;
     uint32_t in_w = 0u, in_h = 0u;
@@ -561,7 +730,7 @@ static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvO
                 Q1_StatusString(st), ops->last_error ? ops->last_error() : "");
         rc = 1;
     } else {
-        /* 计算掩码区域 MSE / PSNR（[-1, 1] 空间与 [0, 1] PSNR，对齐 train/MAE） */
+        /* 计算掩码区域 MSE / PSNR（[-1, 1] 空间与 [0, 1] PSNR） */
         if (cfg.in_width == cfg.out_width && cfg.in_height == cfg.out_height && used_mask && cfg.mask_granularity > 0u) {
             uint32_t W = cfg.out_width, H = cfg.out_height, P = cfg.mask_granularity, gw = W / P;
             double mse_sum = 0.0;
@@ -635,6 +804,65 @@ static int run_img2img_task(const Q1_ModelPkg* pkg, Q1_Driver drv, const Q1_DrvO
     return rc;
 }
 
+#ifdef Q1_INFER_STATIC_SOFT
+static void list_static_packages(void) {
+    size_t n = sizeof(g_static_soft_pkgs) / sizeof(g_static_soft_pkgs[0]);
+    printf("q1-infer-soft (%s, ABI v%u) built-in pure-CPU packages:\n",
+           Q1_SW_VERSION, Q1_MODEL_ABI_VERSION);
+    for (size_t i = 0; i < n; i++) {
+        const Q1_ModelPkg* p = g_static_soft_pkgs[i]();
+        if (!p)
+            continue;
+        printf("  %-16s family=%-10s task=%s\n",
+               p->pkg_name ? p->pkg_name : "unknown",
+               p->model_family ? p->model_family : "unknown",
+               task_kind_name(p->task_kind));
+    }
+}
+
+static const Q1_ModelPkg* resolve_static_package(const char* selector, const char* model_path) {
+    size_t n = sizeof(g_static_soft_pkgs) / sizeof(g_static_soft_pkgs[0]);
+    const char* key = selector;
+    Q1_Gguf* gguf = NULL;
+
+    if (!key) {
+        Q1_Status st = Q1_GgufOpen(model_path, &gguf);
+        if (st != Q1_OK) {
+            fprintf(stderr, "error: failed to open GGUF '%s' (%s)\n",
+                    model_path, Q1_StatusString(st));
+            return NULL;
+        }
+        const char* arch = NULL;
+        if (Q1_GgufGetStr(gguf, "general.architecture", &arch) != Q1_OK || !arch || !*arch) {
+            fprintf(stderr, "error: GGUF '%s' is missing string key 'general.architecture'\n",
+                    model_path);
+            Q1_GgufClose(gguf);
+            return NULL;
+        }
+        key = arch;
+    }
+
+    const Q1_ModelPkg* found = NULL;
+    for (size_t i = 0; i < n; i++) {
+        const Q1_ModelPkg* p = g_static_soft_pkgs[i]();
+        if (!p)
+            continue;
+        if ((p->pkg_name && strcmp(p->pkg_name, key) == 0) ||
+            (p->model_family && strcmp(p->model_family, key) == 0)) {
+            found = p;
+            break;
+        }
+    }
+
+    if (!found) {
+        fprintf(stderr, "error: unsupported model package/architecture '%s' (use --list to see built-in models)\n",
+                key);
+    }
+    Q1_GgufClose(gguf);
+    return found;
+}
+#endif
+
 int main(int argc, char** argv) {
     CliArgs args;
     if (!parse_args(argc, argv, &args)) {
@@ -642,6 +870,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+#ifdef Q1_INFER_STATIC_SOFT
+    if (args.list_pkgs) {
+        list_static_packages();
+        return 0;
+    }
+
+    const Q1_ModelPkg* pkg = resolve_static_package(args.pkg_path, args.model_path);
+    if (!pkg || pkg->abi_version != Q1_MODEL_ABI_VERSION || !pkg->ops ||
+        pkg->required_hw_id != Q1_HW_ID_SOFT ||
+        (pkg->task_kind != Q1_TASK_LLM && pkg->task_kind != Q1_TASK_IMG2IMG)) {
+        if (pkg)
+            fprintf(stderr, "error: incompatible built-in package '%s'\n",
+                    pkg->pkg_name ? pkg->pkg_name : "unknown");
+        return 1;
+    }
+
+    if (pkg->task_kind == Q1_TASK_LLM)
+        return run_llm_task(pkg, NULL, NULL, &args);
+    return run_img2img_task(pkg, NULL, NULL, &args);
+#else
     /* 1. 加载推理包 .so 并校验 ABI 与任务类型 */
     void* dl = dlopen(args.pkg_path, RTLD_NOW | RTLD_LOCAL);
     if (!dl) {
@@ -725,4 +973,5 @@ int main(int argc, char** argv) {
         fprintf(stderr, "warning: Q1_DrvClose reported busy resources\n");
     dlclose(dl);
     return rc;
+#endif
 }

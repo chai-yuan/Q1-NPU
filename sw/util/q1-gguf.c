@@ -12,7 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #define GGUF_READ_BUF_BYTES 65536u
 
@@ -112,7 +116,11 @@ static int sr_refill(StreamReader* sr) {
     sr->buf_pos = 0;
     sr->buf_len = 0;
     for (;;) {
+#ifdef _WIN32
+        int n = _read(sr->fd, sr->buf, (unsigned int)sr->buf_cap);
+#else
         ssize_t n = read(sr->fd, sr->buf, sr->buf_cap);
+#endif
         if (n > 0) {
             sr->buf_len = (size_t)n;
             return 1;
@@ -488,6 +496,17 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
     if (!path)
         return Q1_EINVAL;
 
+#ifdef _WIN32
+    int fd = _open(path, _O_RDONLY | _O_BINARY);
+    if (fd < 0)
+        return Q1_EIO;
+
+    struct __stat64 st;
+    if (_fstat64(fd, &st) != 0 || st.st_size <= 24) {
+        _close(fd);
+        return Q1_EIO;
+    }
+#else
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return Q1_EIO;
@@ -497,11 +516,16 @@ Q1_Status Q1_GgufOpen(const char* path, Q1_Gguf** out_gguf) {
         close(fd);
         return Q1_EIO;
     }
+#endif
     uint64_t file_size = (uint64_t)st.st_size;
 
     Q1_Gguf* g = calloc(1, sizeof *g);
     if (!g) {
+#ifdef _WIN32
+        _close(fd);
+#else
         close(fd);
+#endif
         return Q1_ENOMEM;
     }
     g->fd        = fd;
@@ -670,8 +694,13 @@ void Q1_GgufClose(Q1_Gguf* gguf) {
     for (size_t i = 0; i < gguf->tensor_count; i++)
         free((void*)gguf->tensors[i].name);
     free(gguf->tensors);
-    if (gguf->fd >= 0)
+    if (gguf->fd >= 0) {
+#ifdef _WIN32
+        _close(gguf->fd);
+#else
         close(gguf->fd);
+#endif
+    }
     free(gguf);
 }
 
@@ -754,6 +783,16 @@ Q1_Status Q1_GgufGetU32Array(const Q1_Gguf* gguf, const char* key,
     return Q1_OK;
 }
 
+size_t Q1_GgufTensorCount(const Q1_Gguf* gguf) {
+    return gguf ? gguf->tensor_count : 0u;
+}
+
+const Q1_GgufTensor* Q1_GgufTensorAt(const Q1_Gguf* gguf, size_t index) {
+    if (!gguf || index >= gguf->tensor_count)
+        return NULL;
+    return &gguf->tensors[index];
+}
+
 const Q1_GgufTensor* Q1_GgufFindTensor(const Q1_Gguf* gguf, const char* name) {
     if (!gguf || !name)
         return NULL;
@@ -781,6 +820,22 @@ Q1_Status Q1_GgufReadTensorRange(const Q1_Gguf* gguf, const Q1_GgufTensor* tenso
     uint8_t* out = (uint8_t*)dst;
     uint64_t file_off = tensor->offset + byte_offset;
     size_t done = 0;
+#ifdef _WIN32
+    if (_lseeki64(gguf->fd, (__int64)file_off, SEEK_SET) < 0)
+        return Q1_EIO;
+    while (done < bytes) {
+        size_t rem = bytes - done;
+        unsigned int chunk = rem > 0x40000000u ? 0x40000000u : (unsigned int)rem;
+        int n = _read(gguf->fd, out + done, chunk);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        return Q1_EIO;
+    }
+#else
     while (done < bytes) {
         ssize_t n = pread(gguf->fd, out + done, bytes - done, (off_t)(file_off + done));
         if (n > 0) {
@@ -791,6 +846,7 @@ Q1_Status Q1_GgufReadTensorRange(const Q1_Gguf* gguf, const Q1_GgufTensor* tenso
             continue;
         return Q1_EIO;
     }
+#endif
     return Q1_OK;
 }
 

@@ -1,0 +1,3 @@
+obj-m := q1_npu.o
+q1_npu-y := q1_npu_drv.o
+ccflags-y := -I$(src) -Wall
